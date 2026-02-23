@@ -1,7 +1,16 @@
 [font]
-size = 12
+size = 18
+normal = {family = "Terminus (TTF)"}
+
+[window]
+decorations = "None"
 
 [keyboard]
 bindings = [
   { key = "Return", mods = "Shift", chars = "\u001b[13;2u" }
 ]
+
+# [[keyboard.bindings]]
+# key = "Return"
+# mods = "Shift"
+# chars = "\u001b\r"

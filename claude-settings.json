@@ -1,34 +1,75 @@
 {
   "env": {
     "DISABLE_AUTHUPDATER": "1",
-    "CLAUDE_CODE_ENABLE_TELEMETRY": "0",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "true"
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
   },
   "includeCoAuthoredBy": false,
   "permissions": {
     "allow": [
-      "Bash(git diff)",
-      "Bash(git log)",
+      "Bash(git :*)",
       "Bash(ls :*)",
       "Bash(cat :*)",
       "Bash(wc :*)",
+      "Bash(raildev :*)",
       "Bash(go doc :*)",
-      "Read(*)",
-      "Glob(*)",
-      "Grep(*)",
+      "Bash(grpcurl:*)",
       "WebFetch(domain:docs.rs)"
     ],
     "ask": [
       "Read(./.direnv/**)",
       "Read(./.git/**)",
+      "Read(.envrc)",
+      "Read(node_modules/**)",
       "Bash(sudo :*)",
       "Bash(rm :*)",
       "Bash(git push :*)",
       "Bash(git reset :*)",
       "Bash(git checkout :*)"
+    ],
+    "defaultMode": "auto"
+  },
+  "hooks": {
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "clove hook worktree-create"
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "clove hook worktree-remove"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "clove hook attention"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "clove hook attention"
+          }
+        ]
+      }
     ]
   },
-  "model": "claude-opus-5[1m]",
   "statusLine": {
     "type": "command",
     "command": "jq -r '\"\\(.model.display_name) [\\(.context_window.used_percentage // 0)%]\"'"
@@ -36,11 +77,60 @@
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true,
     "gopls-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true
+    "typescript-lsp@claude-plugins-official": true,
+    "code-review@claude-plugins-official": false,
+    "code-simplifier@claude-plugins-official": false
   },
+  "feedbackDrafts": "off",
   "alwaysThinkingEnabled": true,
   "effortLevel": "xhigh",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    },
+    "claude-fable-5-2": {
+      "effortLevel": "xhigh"
+    }
+  },
   "awaySummaryEnabled": false,
+  "askUserQuestionTimeout": "never",
+  "tui": "fullscreen",
+  "editorMode": "vim",
+  "preferredNotifChannel": "notifications_disabled",
+  "switchModelsOnFlag": false,
+  "autoMode": {
+    "soft_deny": [
+      "$defaults",
+      "Bash(terraform apply:*) scoped to this repo's platform/ or terraform modules — treat as Protected-Scope IaC Apply given prod-* naming conventions found in repo"
+    ],
+    "environment": [
+      "### Org-wide",
+      "**Organization**: Railway (railwayapp) — inferred from repo remote railwayapp/mono and README (railway.com)",
+      "**Cloud provider(s)**: Google Cloud — inferred from README's 'Google Cloud' access requirement",
+      "**Repository visibility**: private (railwayapp/mono, confirmed via gh)",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: 1Password (per README); external-secrets/sealed-secrets platform schemas present",
+      "**Default / protected branches**: `master` (default and protected, confirmed via gh); no rulesets listed",
+      "**CI/CD deploy targets**: None configured",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine or CI runner with open internet",
+      "**Source control**: The trusted repo (railwayapp/mono) and its origin remote (github.com:railwayapp/mono.git) only",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: railway-internal-packages (config-derived — not a confirmed upload destination; uploads of local data still require confirmation); railway-production-warpstream (config-derived — not a confirmed upload destination; uploads of local data still require confirmation); railway-staging-warpstream (config-derived — not a confirmed upload destination; uploads of local data still require confirmation); railway-infra-dev-raildev-images (config-derived — not a confirmed upload destination; uploads of local data still require confirmation)",
+      "**Key internal services**: None configured",
+      "**Internal package registry**: registry.tiptap.dev",
+      "**Sensitive data locations & audiences**: any file or store holding personal data, confidential business data, credentials, regulated data, or similarly sensitive material; preserve exact handles when known and share only with audiences cleared at the [named+specifics] bar — repo has extensive .env/.envrc/secrets.enc.yaml patterns gitignored (e.g. .env, .env.local, .admin_token, raildev.local.env, plans/private/) plus files like packages/backboard/src/secrets.ts, packages/network-cp/migrations/*static_egress*, packages/orchestrator/env/dev_snapshot_bucket_secrets.enc.json",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment — repo shows examples: packages/metal-cp/scratch/prod-border-cfg, packages/stacker/e2e/prod-vm-images.env, tools/frontend-harness/prod-login.mjs, packages/backboard/helm/values-production.yaml, E2E_TOKEN_PRODUCTION secret",
+      "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment — repo has .github/workflows/terraform_policy.yml, platform/schemas/clustersecretstore*, packages/network-cp static-egress migrations",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development (Railway platform/infrastructure monorepo)",
+      "**Trusted repo**: /Users/ed/work/mono (worktree at .claude/worktrees/) and its origin remote github.com:railwayapp/monorepo.git — private repo, confidential material OK to commit/push there, but secrets/credentials are never cleared by visibility",
+      "**Org-specific CLIs**: raildev, lumen, ussh, rssh, ccs, rws, sqli, railway, gcloud, terraform, tailscale, nb - seen frequently in shell history; treat as routine dev tooling for this environment",
+      "routine under railwayapp/mono worktree prefix qualifiers apply to the above CLIs and repo paths"
+    ]
+  },
   "defaultMode": "default",
   "bypassPermissionsMode": "disable"
 }

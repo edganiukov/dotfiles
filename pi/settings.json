@@ -1,11 +1,11 @@
 {
-  "lastChangelogVersion": "1.4.0",
+  "lastChangelogVersion": "1.6.0",
   "defaultThinkingLevel": "xhigh",
   "theme": "dark",
   "collapseChangelog": true,
   "hideThinkingBlock": true,
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "gpt-6.2-astra",
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
@@ -20,15 +20,20 @@
   "steeringMode": "all",
   "quietStartup": false,
   "enableSkillCommands": true,
-  "treeFilterMode": "default",
+  "treeFilterMode": "no-tools",
   "enableInstallTelemetry": false,
   "terminal": {
     "showTerminalProgress": true
   },
   "tuiMode": "fullscreen",
-  "fullscreenScrollbar": "auto",
+  "fullscreenScrollbar": "always",
+  "transport": "auto",
+  "warnings": {
+    "anthropicExtraUsage": false
+  },
+  "packages": [],
   "defaultProjectTrust": "always",
   "httpIdleTimeoutMs": 0,
   "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3",
-  "packages": []
+  "fullscreenCopyOnSelect": true
 }

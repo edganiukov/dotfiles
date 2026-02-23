@@ -1,0 +1,113 @@
+# This is a demo config to showcase some of the most important commands.
+# It is meant to be changed and configured, as it is intentionally kept sparse.
+# For a (much) more advanced configuration example see my dotfiles:
+# https://github.com/FelixKratz/dotfiles
+
+PLUGIN_DIR="$CONFIG_DIR/plugins"
+
+##### Bar Appearance #####
+# Configuring the general appearance of the bar.
+# These are only some of the options available. For all options see:
+# https://felixkratz.github.io/SketchyBar/config/bar
+# If you are looking for other colors, see the color picker:
+# https://felixkratz.github.io/SketchyBar/config/tricks#color-picker
+
+# This bar covers the native macOS menu bar instead of replacing it:
+# - topmost=on puts it one window level above the menu bar.
+# - The menu bar must be set to never auto-hide (System Settings > Menu Bar).
+#   While auto-hidden, macOS keeps a window at this bar's level that ends up
+#   in front of it, taking its clicks and popping the menu bar up.
+# Hiding this bar (cmd - b in skhdrc) uncovers the native menu bar.
+# height=34 is what macOS reserves for the menu bar on the built-in display,
+# so windows start exactly at this bar's bottom edge there.
+sketchybar --bar sticky=on topmost=on position=top height=34 blur_radius=10 color=0xff181818
+
+##### Changing Defaults #####
+# We now change some default values, which are applied to all further items.
+# For a full list of all available item properties see:
+# https://felixkratz.github.io/SketchyBar/config/items
+
+default=(
+  padding_left=2
+  padding_right=2
+  icon.font="Hack Nerd Font:Bold:12.0"
+  label.font="Hack Nerd Font:Bold:12.0"
+  icon.color=0xffffffff
+  label.color=0xffffffff
+  background.padding_left=5
+  background.padding_right=5
+  icon.padding_left=5
+  icon.padding_right=5
+  label.padding_left=5
+  label.padding_right=5
+)
+sketchybar --default "${default[@]}"
+
+##### Adding Rift Workspace Indicators #####
+# Rift's virtual workspaces are not mission control spaces, so these are plain
+# items. Rift gives every display its own workspaces, so each display gets its
+# own set of tags, named space.<display>.<n>. Rift counts workspaces from 0.
+
+sketchybar --add event rift_workspace_changed
+
+SPACE_ICONS=("1" "2" "3" "4" "5" "6" "7" "8" "9")
+for d in 1 2
+do
+  for i in "${!SPACE_ICONS[@]}"
+  do
+    sid="$(($i+1))"
+    space=(
+      display="$d"
+      icon="${SPACE_ICONS[i]}"
+      background.color=0x40ffffff
+      background.corner_radius=0
+      background.height=25
+      label.drawing=off
+      click_script="$PLUGIN_DIR/space.sh $d $i"
+    )
+    sketchybar --add item space."$d"."$sid" left --set space."$d"."$sid" "${space[@]}"
+  done
+done
+
+# Hidden item that redraws every tag when rift triggers rift_workspace_changed
+# (see run_on_start in rift's config) or the displays change.
+sketchybar --add item spaces left \
+           --set spaces drawing=off updates=on script="$PLUGIN_DIR/space.sh" \
+           --subscribe spaces rift_workspace_changed display_change
+
+##### Adding Left Items #####
+# We add some regular items to the left side of the bar, where
+# only the properties deviating from the current defaults need to be set
+
+sketchybar --add item chevron left \
+           --set chevron icon= label.drawing=off \
+           --add item front_app left \
+           --set front_app icon.drawing=off script="$PLUGIN_DIR/front_app.sh" \
+           --subscribe front_app front_app_switched
+
+##### Adding Right Items #####
+# In the same way as the left items we can add items to the right side.
+# Additional position (e.g. center) are available, see:
+# https://felixkratz.github.io/SketchyBar/config/items#adding-items-to-sketchybar
+
+# Some items refresh on a fixed cycle, e.g. the clock runs its script once
+# every 10s. Other items respond to events they subscribe to, e.g. the
+# volume.sh script is only executed once an actual change in system audio
+# volume is registered. More info about the event system can be found here:
+# https://felixkratz.github.io/SketchyBar/config/events
+
+sketchybar --add item clock right \
+           --set clock update_freq=10 icon=  script="$PLUGIN_DIR/clock.sh" \
+           --add item battery right \
+           --set battery update_freq=120 script="$PLUGIN_DIR/battery.sh" \
+           --subscribe battery system_woke power_source_change \
+           --add item volume right \
+           --set volume script="$PLUGIN_DIR/volume.sh" \
+           --subscribe volume volume_change \
+           --add item keyboard right \
+           --set keyboard icon.drawing=off label.font="$FONT:Semibold:14.0" script="$PLUGIN_DIR/keyboard.sh" \
+           --add event keyboard_change "AppleSelectedInputSourcesChangedNotification" \
+           --subscribe keyboard keyboard_change
+
+##### Force all scripts to run the first time (never do this in a script) #####
+sketchybar --update
