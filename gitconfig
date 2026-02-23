@@ -3,14 +3,8 @@
 
 [user]
 	name = Ed Ganiukov
-	email = ed@gnkv.io
-	# signingkey = 0x7690B0256F1769BB
-
-; [commit]
-; 	gpgsign = true
-
-[gpg]
-	program = gpg2
+	email = ed@railway.com
+	signingkey = /Users/ed/.ssh/id_ed25519_sk.pub
 
 [push]
 	default = simple
@@ -40,3 +34,9 @@
 	d = diff
 [init]
 	defaultBranch = master
+[gpg]
+	format = ssh
+[commit]
+	gpgsign = true
+[tag]
+	gpgsign = true

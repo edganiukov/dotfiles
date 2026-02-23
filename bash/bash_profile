@@ -1,11 +1,8 @@
 #
 # ~/.bash_profile
 #
-
 [[ -f ~/.bashrc ]] && source ~/.bashrc
-[[ -z $DISPLAY && -z $WAYLAND_DISPLAY && "$XDG_VTNR" = 1 ]] \
-	&& exec /usr/local/bin/dwl -s ~/.config/dwl/autostart < <(~/.config/dwl/status)
 
-# >>> railway initialize >>>
-source "$HOME/.railway/env"
-# <<< railway initialize <<<
+# Added by OrbStack: command-line tools and integration
+# This won't be added again if you remove it.
+source ~/.orbstack/shell/init.bash 2>/dev/null || :

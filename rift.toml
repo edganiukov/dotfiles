@@ -1,0 +1,43 @@
+# Rift config. Hotkeys live in ~/.skhdrc.
+
+[settings]
+# Tile every macOS space from the start.
+default_disable = false
+focus_follows_mouse = false
+mouse_follows_focus = false
+# Tell sketchybar to redraw its workspace indicators: on every workspace
+# switch, and once at startup in case sketchybar came up before rift.
+run_on_start = [
+  "rift-cli subscribe cli --event workspace_changed --command sh --args -c --args 'sketchybar --trigger rift_workspace_changed'",
+  "sketchybar --trigger rift_workspace_changed",
+]
+
+[settings.layout]
+mode = "bsp"
+
+# sketchybar is 34px tall and covers the native menu bar. Rift already tiles
+# below the menu bar, so the top gap only makes up the difference: 3px on an
+# external display, where the menu bar is 31px...
+[settings.layout.gaps.outer]
+top = 3
+
+# ...and nothing on the built-in display, where it is 34px.
+[settings.layout.gaps.per_display."37D8832A-2D66-02CA-B9F7-8F30A301B230".outer]
+top = 0
+
+# "Maximize" mode (cmd - m in skhdrc) is the stack layout with every window
+# full size, exactly on top of the others, and no tab strip beside them.
+[settings.layout.stack]
+stack_offset = 0.0
+
+[settings.ui.stack_line]
+enabled = false
+
+[virtual_workspaces]
+# Each display gets its own workspaces 1-9. The default ("global") puts every
+# display's workspaces in one list, so next/prev would not wrap at 9.
+mode = "per_display"
+default_workspace_count = 9
+
+# Required table. Empty because skhd owns the hotkeys.
+[keys]

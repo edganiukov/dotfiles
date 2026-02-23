@@ -15,6 +15,7 @@ Create a git commit for the current changes using a concise Conventional Commits
 
 ## Notes
 
+- NEVER commit to master, always create branch in format `<type>/<scope>-<short>-<desc>`.
 - Body is mandatory. Add a blank line after the subject and write short paragraphs, <= 72 chars, no trailing period
 - Do NOT include breaking-change markers or footers.
 - Do NOT add sign-offs (no `Signed-off-by`).
@@ -24,6 +25,7 @@ Create a git commit for the current changes using a concise Conventional Commits
   - Freeform instructions should influence scope, summary, and body.
   - File paths or globs should limit which files to commit. If files are specified, only stage/commit those unless the user explicitly asks otherwise.
   - If arguments combine files and instructions, honor both.
+- Keep max line length at 72 characters
 
 ## Steps
 

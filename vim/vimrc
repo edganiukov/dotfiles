@@ -17,6 +17,11 @@ plug#end()
 
 filetype plugin indent on
 syntax on
+set re=0
+
+set t_Co=256
+set t_ut=
+
 colorscheme off
 
 set wildignore+=.git/,.direnv/
@@ -28,6 +33,7 @@ set t_vb=
 
 set modelines=0
 set mouse=a
+set ttymouse=xterm2
 
 set autoread
 set ignorecase
@@ -51,7 +57,8 @@ set colorcolumn=100
 set cursorline
 set cursorcolumn
 
-set clipboard=unnamedplus
+set clipboard=unnamed
+set nopaste
 
 set listchars=tab:>\ ,nbsp:.,trail:.
 set list
@@ -275,7 +282,6 @@ def g:Rg()
 		output = system('fzf --height=40% --ansi --disabled --print-query --bind "ctrl-left:backward-word,ctrl-right:forward-word" --bind "change:reload(rg --line-number --column --no-heading --color=always {q} || true)" | tail -1')
 	catch /Vim:Interrupt/
 	endtry
-
 	redraw!
 	output = trim(output, "\n")
 	if v:shell_error == 0 && !empty(output)
@@ -309,11 +315,14 @@ g:NERDTreeDirArrowExpandable = '+'
 g:NERDTreeDirArrowCollapsible = '-'
 g:NERDTreeIgnore = [
 	'^\.git$',
+	'^\.jj',
 	'^\.direnv$',
 	'^\.zig-*',
 	'^\.localdev-tmp',
 	'^\.stfolder',
 	'^\.turbo',
+	'^\.vscode',
+	'^\.cursor',
 ]
 
 nnoremap <F2> :NERDTreeToggle<CR>
@@ -355,9 +364,8 @@ g:mucomplete#can_complete = {
 # mucomplete + vim-lsp
 augroup lsp_completion
 	autocmd!
-	autocmd FileType go,rust,zig setlocal omnifunc=lsp#complete
+	autocmd FileType go,rust,zig,typescript setlocal omnifunc=lsp#complete
 augroup END
-inoremap <leader>c <C-x><C-o>
 
 
 # Plug 'prabirshrestha/vim-lsp'
@@ -371,7 +379,7 @@ var gols = {
 			staticcheck: v:false,
 		},
 	},
-	allowlist: ['go'],
+	allowlist: ['go', 'gomod'],
 }
 au User lsp_setup lsp#register_server(gols)
 
@@ -394,6 +402,16 @@ var zls = {
 	allowlist: ['zig'],
 }
 au User lsp_setup lsp#register_server(zls)
+
+var tsls = {
+	name: 'tsls',
+	cmd: (server_info) => ['typescript-language-server', '--stdio'],
+	root_uri: (server_info) => lsp#utils#path_to_uri(
+		lsp#utils#find_nearest_parent_file_directory(lsp#utils#get_buffer_path(), ['tsconfig.json'])
+	),
+	allowlist: ['typescript', 'typescript.tsx', 'typescriptreact'],
+}
+au User lsp_setup lsp#register_server(tsls)
 
 g:lsp_fold_enabled = 0
 g:lsp_text_edit_enabled = 0
@@ -431,7 +449,7 @@ augroup autoformat
 	autocmd BufWritePre *.go g:Format('gofmt')
 	autocmd BufWritePre *.zig g:Format('zig fmt --stdin')
 	autocmd BufWritePre *.rs g:Format('rustfmt --config max_width=100 --edition=2024')
-	autocmd BufWritePre *.proto g:Format('clang-format -assume-filename=foobar.proto')
+	# autocmd BufWritePre *.proto g:Format('clang-format -assume-filename=foobar.proto')
 	# autocmd BufWritePre *.c,*.cpp,*.hpp g:Format('clang-format')
 augroup END
 

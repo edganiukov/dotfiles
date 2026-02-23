@@ -1,8 +1,7 @@
 {
   "env": {
     "DISABLE_AUTHUPDATER": "1",
-    "CLAUDE_CODE_ENABLE_TELEMETRY": "0",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "true"
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
   },
   "includeCoAuthoredBy": false,
   "permissions": {
@@ -17,6 +16,16 @@
       "Workflow",
       "Skill",
       "NotebookEdit"
+    ],
+    "ask": [
+      "Read(./.direnv/**)",
+      "Read(./.git/**)",
+      "Read(.envrc)",
+      "Read(node_modules/**)",
+      "Bash(sudo :*)",
+      "Bash(git push :*)",
+      "Bash(git reset :*)",
+      "Bash(git checkout :*)"
     ],
     "defaultMode": "auto"
   },
@@ -62,7 +71,6 @@
       }
     ]
   },
-  "model": "claude-opus-5[1m]",
   "statusLine": {
     "type": "command",
     "command": "jq -r '\"\\(.model.display_name) [\\(.context_window.used_percentage // 0)%]\"'"
@@ -70,11 +78,13 @@
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": true,
     "gopls-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true
+    "typescript-lsp@claude-plugins-official": true,
+    "code-review@claude-plugins-official": false,
+    "code-simplifier@claude-plugins-official": false
   },
+  "feedbackDrafts": "off",
   "alwaysThinkingEnabled": true,
   "effortLevel": "xhigh",
-  "awaySummaryEnabled": false,
   "modelSettings": {
     "claude-opus-5-5": {
       "effortLevel": "xhigh",
@@ -104,6 +114,7 @@
     ],
     "environment": []
   },
-  "defaultMode": "default",
-  "bypassPermissionsMode": "disable"
+  "defaultMode": "auto",
+  "bypassPermissionsMode": "disable",
+  "model": "claude-mythos-5-2"
 }

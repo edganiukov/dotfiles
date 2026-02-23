@@ -60,16 +60,20 @@ shopt -s checkwinsize
 export EDITOR=vim
 export CLICOLOR=YES
 
-export WMENU_FONT="monospace 14"
 export GPG_TTY=$(tty)
-export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/ssh-agent.socket"
 
 export GOPATH=$HOME/.go
-export PATH="$HOME/.local/bin:$HOME/.go/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$HOME/.go/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.raildev:$PATH"
 
 export RUSTUP_TOOLCHAIN=stable
 export RIPGREP_CONFIG_PATH=$HOME/.ripgreprc
-export GRIM_DEFAULT_DIR=$HOME/tmp
+export CLICOLOR=YES
+export LANG=en_US.UTF-8
+export LC_ALL=en_US.UTF-8
+
+export AWS_CONFIG_FILE="$HOME/.aws/config"
+export AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/credentials"
+export SSH_AUTH_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 
 # alias
 alias ..="cd .."
@@ -78,19 +82,26 @@ alias ll='ls --color -hl'
 alias grep="grep --colour"
 alias curl="curl -s"
 alias diff="diff -u --color"
-alias img="swayimg"
 alias ussh="ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+alias k="kubectl"
+alias vi="/opt/homebrew/bin/vim"
+alias rwd="RAILWAY_ENV=develop railway"
+alias rws="RAILWAY_ENV=staging railway"
+alias rw="RAILWAY_ENV=production railway"
 
 # plugins
 # https://github.com/scop/bash-completion
-[ -f /usr/share/bash-completion/bash_completion ] && source /usr/share/bash-completion/bash_completion
+export BASH_COMPLETION_COMPAT_DIR="$(brew --prefix)/etc/bash_completion.d"
+[ -s "$(brew --prefix)/etc/profile.d/bash_completion.sh" ] && . $(brew --prefix)/etc/profile.d/bash_completion.sh
+
 # dircolors
-[ -f $HOME/.dir_colors ] && eval "$(dircolors $HOME/.dir_colors)"
+# [ -f $HOME/.dir_colors ] && eval "$(dircolors $HOME/.dir_colors)"
+eval "$(direnv hook bash)"
 
 [ -f $HOME/.railway/env ] && source "$HOME/.railway/env"
 
 # taugres shell integration (added by `tau setup`)
-# eval "$(tau hook bash)"
+eval "$(tau hook bash)"
 
 # functions
 # n - start nnn file manager
@@ -108,7 +119,6 @@ n() {
 
 	NNN_CTXMAX=1 \
 	NNN_BMS="h:~;t:~/tmp"  \
-	NNN_TRASH=1 \
 	NNN_PLUG="d:diffs;m:nmount;n:notes;v:imgview" \
 	NNN_COLORS="4444" \
 	NNN_COPIER="xargs -0 < \"$SELECTION\" | wl-copy" \
@@ -128,13 +138,22 @@ t() {
 		tmux $CHANGE -t "$SESSION" || echo "No sessions found."
 }
 
-p() {
-	local PASS_STORE="${PASSWORD_STORE_DIR:-$HOME/.password-store/}"
-	rg --files --glob="*.gpg" $PASS_STORE | sed -e "s#${PASS_STORE}##g" -e "s#.gpg##g" \
-		| fzf --height=~40% --layout reverse --prompt="pass show > " \
-		| xargs --no-run-if-empty pass show
-}
+# p() {
+# 	local PASS_STORE="${PASSWORD_STORE_DIR:-$HOME/.password-store/}"
+# 	rg --files --glob="*.gpg" $PASS_STORE | sed -e "s#${PASS_STORE}##g" -e "s#.gpg##g" \
+# 		| fzf --height=~40% --layout reverse --prompt="pass show > " \
+# 		| xargs --no-run-if-empty pass show
+# }
 
 f() {
 	rg --files | fzf --height=~40% --layout reverse --prompt="vim > " | xargs --no-run-if-empty -o vim
 }
+
+# pnpm
+export PNPM_HOME="/Users/ed/Library/pnpm"
+case ":$PATH:" in
+  *":$PNPM_HOME:"*) ;;
+  *) export PATH="$PNPM_HOME:$PATH" ;;
+esac
+# pnpm end
+. "$HOME/.cargo/env"

@@ -12,7 +12,7 @@
 
 # program to invoke for selected URL
 # if this is unset, it'll be overridden by $BROWSER
-COMMAND xdg-open %s
+COMMAND open %s
 
 # argument:    run         sh -c 'COMMAND URL'
 # environment: run URL=URL sh -c 'COMMAND'

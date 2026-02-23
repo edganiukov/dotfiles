@@ -333,7 +333,7 @@ class UsageComponent {
 			Promise.race([p, new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
 
 		// Fetch usage and status in parallel
-		const [claude,  codex, claudeStatus, codexStatus] = await Promise.all([
+		const [claude, codex, claudeStatus, codexStatus] = await Promise.all([
 			timeout(fetchClaudeUsage(), 6000, { provider: "anthropic", displayName: "Claude", windows: [], error: "Timeout" }),
 			timeout(fetchCodexUsage(this.modelRegistry), 6000, { provider: "codex", displayName: "Codex", windows: [], error: "Timeout" }),
 			timeout(fetchProviderStatus("anthropic"), 3000, { indicator: "unknown" as const }),
