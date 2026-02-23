@@ -1,0 +1,19 @@
+[user]
+name = "Ed Ganiukov"
+email = "ed@railway.com"
+
+[aliases]
+lg = ["log", "-r", "..@"]
+
+[ui]
+editor = "vim"
+diff-formatter = ":git"
+merge-editor = "vimdiff"
+
+[merge-tools.vimdiff]
+merge-args = [
+	"-f", "-d", "$output", "-M", "$left", "$base", "$right",
+	"-c", "wincmd J", "-c", "set modifiable", "-c", "set write"
+]
+program = "vim"
+merge-tool-edits-conflict-markers = true

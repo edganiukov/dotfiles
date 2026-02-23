@@ -47,6 +47,7 @@ swayimg:
 git:
 	ln -sf $(CWD)/gitconfig $(HOME)/.gitconfig
 	ln -sf $(CWD)/tigrc $(HOME)/.tigrc
+	ln -sf $(CWD)/jj.toml $(HOME)/.config/jj/config.toml
 
 shell:
 	ln -sf $(CWD)/dir_colors $(HOME)/.dir_colors
