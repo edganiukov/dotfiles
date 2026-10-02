@@ -44,7 +44,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		setState();
-		publishName("pi");
+		await publishName("pi");
 		publishSession(sessionLabel(ctx));
 	});
 
@@ -54,7 +54,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		setState();
-		publishName();
+		await publishName();
 		publishSession();
 	});
 

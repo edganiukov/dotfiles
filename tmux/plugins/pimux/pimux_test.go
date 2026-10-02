@@ -19,7 +19,7 @@ func TestParseWorktrees(t *testing.T) {
 		"worktree " + linked + "\x00HEAD def\x00branch refs/heads/task\x00locked reason\x00\x00" +
 		"worktree /tmp/detached\x00HEAD abc\x00detached\x00\x00"
 	got := parseWorktrees(text)
-	want := []worktree{{main, "main"}, {linked, "task"}, {"/tmp/detached", ""}}
+	want := []worktree{{Path: main, Branch: "main"}, {Path: linked, Branch: "task", Locked: true, LockReason: "reason"}, {Path: "/tmp/detached"}}
 	if len(got) != len(want) {
 		t.Fatalf("got %#v, want %#v", got, want)
 	}
@@ -46,9 +46,29 @@ func TestWithin(t *testing.T) {
 	}
 }
 
+func TestWorkspaceInUse(t *testing.T) {
+	root := "/repo/.worktrees/task"
+	for _, tc := range []struct {
+		p      pane
+		except string
+		want   bool
+	}{
+		{pane{ID: "%1", Path: root + "/src"}, "", true},
+		{pane{ID: "%1", Path: "/elsewhere", Workspace: root}, "", true},
+		{pane{ID: "%1", Path: "/elsewhere", AgentWorkspace: root, Pi: true}, "", true},
+		{pane{ID: "%1", Path: "/elsewhere", AgentWorkspace: root}, "", false},
+		{pane{ID: "%1", Workspace: root}, "%1", false},
+		{pane{ID: "%2", Workspace: root}, "%1", true},
+	} {
+		if got := workspaceInUse(root, []pane{tc.p}, tc.except); got != tc.want {
+			t.Errorf("workspaceInUse(%#v, %q) = %v, want %v", tc.p, tc.except, got, tc.want)
+		}
+	}
+}
+
 func TestParsePane(t *testing.T) {
-	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1"}, sep))
-	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" {
+	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", ""}, sep))
+	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" || p.Workspace != "/repo/.worktrees/task" {
 		t.Fatalf("pane = %#v, err = %v", p, err)
 	}
 	p.Title = "Refactor auth"

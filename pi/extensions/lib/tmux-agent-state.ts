@@ -35,15 +35,24 @@ export function publish(state?: AgentState) {
 	execFile("tmux", args, () => execFile("tmux", ["refresh-client", "-S"], () => {}));
 }
 
-/** Name this pane's window after the agent, or hand naming back to tmux. */
-export function publishName(name?: string) {
+/** Publish the agent identity and register/release its worktree protection. */
+export async function publishName(name?: string) {
 	if (!pane) return;
 
 	const args = name
 		? ["set-option", "-p", "-t", pane, "@agent_name", name]
 		: ["set-option", "-pu", "-t", pane, "@agent_name"];
 
-	execFile("tmux", args, () => {});
+	await new Promise<void>((resolve, reject) => {
+		execFile("tmux", args, (tmuxError) => {
+			if (tmuxError) return resolve();
+			execFile("pimux", [name === "pi" ? "protect" : "release", pane], { timeout: 10_000 }, (error) => {
+				// State publishing still works when pimux is not installed.
+				if (error && error.code !== "ENOENT") reject(error);
+				else resolve();
+			});
+		});
+	});
 }
 
 /** Label this pane's agent session for the agent list, or clear it. */

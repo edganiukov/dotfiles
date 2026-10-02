@@ -1,6 +1,7 @@
 # pimux
 
-`prefix + a` opens a popup of running Pi panes and stopped managed workspaces.
+`prefix + a` opens a popup of running Pi panes, pimux-created tmux sessions
+(even without Pi running), and stopped managed workspaces.
 The list checks for updates in the background every second and redraws only
 when something changes, preserving your query and selected row.
 
@@ -12,7 +13,7 @@ so a heading would look selected along with the row under it.
 
 | Key | Action |
 | --- | --- |
-| Enter | Jump to a running Pi pane or resume a stopped workspace |
+| Enter | Jump to a Pi pane or existing pimux session, or resume a stopped workspace |
 | Ctrl-N | Create a new session, even when the list is empty or the filter has no matches |
 | Ctrl-O | Open a shell window in the selected agent's worktree |
 | Ctrl-X | Stop the selected Pi pane, after confirmation |
@@ -42,8 +43,10 @@ pi's spinner. Sessions started before this stamp existed show no age.
 A stopped workspace has no live state, so it is dated by its branch's last
 commit instead, which shows how stale the branch is. Its status column says
 whether **Ctrl-D** would take it: `merged` when the branch is merged into the
-main checkout and the worktree is clean, otherwise `in use`, `changes` or
-`unmerged` for the check that would refuse.
+main checkout and the worktree is clean, otherwise `in use`, `locked`,
+`changes` or `unmerged` for the check that would refuse. A pimux-created tmux
+session without a running Pi shows `session` in the stopped group; Enter
+switches to that session rather than starting another Pi.
 
 Navigation actions (jump, resume, shell, new) close the popup. Other actions
 return to the list: Esc or a declined confirmation, a completed stop or remove,
@@ -88,8 +91,9 @@ It must be inside a Git worktree. For a name such as `fix-auth`:
 Uncommitted changes are left in the source worktree, not copied. Names may
 contain ASCII letters, digits, `_` and `-`, starting with a letter or digit,
 and must be valid Git branch names. Existing branches, paths and tmux sessions
-are rejected, never overwritten. If tmux session creation fails, the new
-worktree and branch are removed without forcing deletion.
+are rejected, never overwritten. If tmux session creation fails, pimux
+attempts to remove the new worktree and branch without forcing deletion;
+a workspace already in use is kept.
 
 ### Setup hook
 
@@ -114,7 +118,11 @@ output; executable text hooks without a shebang still run with Bash.
 ## Resume and shells
 
 Git's worktree records are the registry. Stopped workspaces are discovered in
-the invoking repository and repositories with a directory open in tmux. To
+the invoking repository, repositories with a directory open in tmux, and
+workspaces recorded on pimux sessions. A session records its worktree in
+`@pimux_workspace`, so it remains listed after Pi exits, the session is
+renamed, or all its shells change directory. Existing same-named sessions
+with a pane still in a managed workspace are adopted when discovered. To
 find a workspace from a project no longer open in tmux, open the popup from
 that repository. There is no separate persistent session database.
 
@@ -125,8 +133,9 @@ management.
 
 Enter on a stopped workspace runs `pi --continue --name <name>` there,
 continuing the most recent saved Pi conversation for that working directory.
-It reuses a same-named tmux session containing a shell in the workspace, or
-creates a new session. An unrelated same-named tmux session is never reused.
+It reuses a recorded tmux session even if renamed or its shells have moved,
+a same-named session with a shell in the workspace, or creates a new session.
+An unrelated same-named tmux session is never reused.
 
 Ctrl-O opens a normal tmux shell window at the worktree root. For a stopped
 workspace, it can create a shell-only tmux session without starting Pi.
@@ -146,6 +155,9 @@ The confirmation explicitly says when Pi will be stopped. Removal is refused if:
 
 - The selected Pi pane is not `done` (including busy, waiting, or idle).
 - Any other tmux pane is in the workspace or a subdirectory, including shells.
+- A pimux session is associated with the workspace, even if its panes have
+  moved elsewhere. The selected done pane is the only exception; additional
+  panes in its associated session must be closed first.
 - There are uncommitted, untracked, or ignored files. This protects local
   configuration too; remove build products manually before cleanup.
 - The workspace branch has commits not merged into the main checkout's current
@@ -156,6 +168,20 @@ stopping Pi, so an agent that resumes work while the prompt is open is left
 running. Git removal/deletion never uses force, and worktree locks are respected.
 If Git fails after Pi has stopped, a shell in the main repo remains so the error
 can be shown. Separately stored Pi conversation history is not deleted.
+
+Pimux locks worktrees with `git worktree lock` while they are in use. This
+also blocks ordinary `git worktree remove`, not just Ctrl-D. The Pi extension
+registers manually started Pi panes too, including in unmanaged linked
+worktrees. The lock reason includes the tmux socket: pimux never clears a
+user-created lock or one belonging to another tmux server.
+
+Confirmed done-pane removal releases pimux's own lock only after the safety
+checks and stopping Pi, and restores it if cleanup fails. If a session is
+closed outside pimux, its lock remains conservatively in place until the
+next list refresh or confirmed removal. Close a non-Pi managed tmux session
+before removing its workspace. Locks are an accidental-deletion guard, not
+a security boundary: deliberate unlocking, forced removal or `rm -rf` can
+bypass them.
 
 ## Indicators
 
@@ -171,7 +197,8 @@ have no indicator.
 `#{pimux_blocked}` in `status-right` shows **◆ N blocked** when any Pi panes
 on the tmux server need input, including panes in other sessions. It disappears
 when none are blocked. A completed turn (`done`) is not counted as blocked.
-Dead panes are excluded from both the list and indicators.
+Dead panes are excluded from the live Pi rows and indicators. A pimux
+session containing a dead pane still appears as a non-Pi session.
 
 ### Blocked detection and desktop notifications
 
@@ -217,7 +244,9 @@ For development, `make -C tmux/plugins/pimux` builds a local, untracked binary
 without installing it; `make -C tmux/plugins/pimux install` installs it.
 
 Install `pi/extensions/tmux.ts` for state and session-name publishing,
-including discovery when Pi runs as `node`. Other agents are ignored.
+including discovery when Pi runs as `node` and worktree protection when
+`pimux` is on PATH. Reload running Pi instances with `/reload` after updating
+it. Other agents are ignored unless their tmux session was created by pimux.
 
 Existing options: `@pimux-key` (default `a`), `@pimux-width` (`50%`),
 `@pimux-height` (`30%`), and `@pimux-{idle,busy,done,wait}-{icon,style}`.
@@ -241,12 +270,14 @@ as executable `pimux` into a directory on that machine's tmux `PATH`.
 `pimux.tmux` is a thin launcher for the Go executable. The binary handles tmux
 setup (`init`), the popup (`list`), creation (`new`), actions (`action`), and the
 global blocked count (`status`). Internal `list --rows` and `list --refresh`
-commands supply fzf snapshots; unchanged snapshots cause no redraw.
+commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
+`protect <pane>` and `release <pane>` register Pi's worktree lifecycle.
 
 Git and tmux are invoked with argument arrays, not shell-interpolated commands.
 Only fzf callbacks and tmux's popup/status command strings need shell quoting.
 There is no daemon, persistent registry, or replacement TUI: fzf still owns
-selection and prompts, and the TypeScript Pi extension is unchanged.
+selection and prompts, and the TypeScript Pi extension publishes state and
+registers its worktree lifecycle.
 
 Action output streams directly while stderr is copied in memory for the error
 screen. Signal cancellation terminates foreground commands and releases popup

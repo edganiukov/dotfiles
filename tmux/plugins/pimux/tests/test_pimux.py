@@ -171,6 +171,7 @@ sys.exit(130)
         pane = self.create_task()
         self.tmux("kill-pane", "-t", pane)
         (self.root / "pi.json").unlink()
+        self.listed_ids()  # Reconcile the lock after closing a session externally.
         return self.worktree("task")
 
     def listed_ids(self, cwd=None):
@@ -292,6 +293,24 @@ sys.exit(130)
         self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").split("\n"),
                          ["origin", "task"])
 
+    def test_creation_with_no_tmux_server_owns_the_default_socket_lock(self):
+        # Use a real default socket in an isolated TMUX_TMPDIR, not the wrapper.
+        (self.bin / "tmux").unlink()
+        (self.bin / "tmux").symlink_to(TMUX)
+        tmp = self.root / "default-tmux"
+        tmp.mkdir()
+        socket = tmp / f"tmux-{os.getuid()}" / "default"
+        self.addCleanup(lambda: subprocess.run([TMUX, "-S", str(socket), "kill-server"], capture_output=True))
+        result = self.run_script("pimux-new.sh", args=("task",), TMUX="", TMUX_PANE="", TMUX_TMPDIR=str(tmp))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for_pi()
+        self.assertIn("locked pimux: " + str(socket), self.git("worktree", "list", "--porcelain"))
+        pane = subprocess.check_output([TMUX, "-S", str(socket), "list-panes", "-a", "-F", "#{pane_id}"], text=True).strip()
+        subprocess.check_call([TMUX, "-S", str(socket), "set-option", "-p", "-t", pane, "@agent_state", "done"])
+        result = self.action("remove", pane, "task", TMUX=f"{socket},0,0", TMUX_PANE=pane)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(self.worktree("task").exists())
+
     def test_create_rejects_extra_arguments(self):
         result = self.run_script("pimux-new.sh", args=("task", "extra"))
         self.assertNotEqual(result.returncode, 0)
@@ -347,6 +366,7 @@ sys.exit(130)
         result = self.run_script("pimux-new.sh", "task")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.worktree("task").exists())
+        self.wait_for_pi()
 
     def test_existing_tmux_session_is_not_reused(self):
         result = self.run_script("pimux-new.sh", "origin")
@@ -418,6 +438,213 @@ sys.exit(130)
         self.assertFalse(self.worktree("task").exists())
         self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_creation_rollback_keeps_a_workspace_used_by_a_setup_hook(self):
+        self.write_hook('pane=$(tmux new-window -d -P -F "#{pane_id}" -c "$PWD" sleep 600)\n'
+                        'tmux set-option -p -t "$pane" @agent_name pi\n')
+        result = self.run_script("pimux-new.sh", "task", FAIL_NEW="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.worktree("task").exists())
+        self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
+        self.assert_git_removal_blocked(self.worktree("task"))
+
+    def leave_task_as_shell(self):
+        pane = self.create_task()
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        self.tmux("respawn-pane", "-k", "-t", pane, "-c", str(self.root), "sleep", "600")
+        for option in ("@agent_name", "@agent_state", "@agent_session", "@agent_since"):
+            self.tmux("set-option", "-pu", "-t", pane, option)
+        return session, pane
+
+    def assert_git_removal_blocked(self, workspace):
+        result = subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", str(workspace)],
+                                text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("locked", result.stderr)
+        self.assertTrue(workspace.exists())
+
+    def test_shell_only_sessions_stay_listed_after_changing_directory_and_name(self):
+        session, pane = self.leave_task_as_shell()
+        # Neither pane's cwd points at the project any more.
+        self.tmux("respawn-pane", "-k", "-t", "%0", "-c", str(self.root), "sleep", "600")
+        self.tmux("rename-session", "-t", session, "renamed")
+        self.assertEqual(self.listed_ids(cwd=self.root), [session])
+        row = self.rows_text()[0]
+        self.assertIn("renamed", row)
+        self.assertIn("session", row)
+        self.assertIn("repo with", row)
+        self.assertEqual(self.tmux("show-option", "-qv", "-t", session, "@pimux_workspace"),
+                         str(self.worktree("task")))
+
+        (self.root / "pi.json").unlink()
+        (self.root / "switch.json").unlink()
+        result = self.run_script("pimux-list.sh", cwd=self.root, PICK=session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.root / "switch.json").read_text()), ["switch-client", "-t", session])
+        self.assertFalse((self.root / "pi.json").exists(), "Enter started another Pi")
+        self.assertEqual(self.tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}"), pane)
+
+    def test_shell_session_shortcuts_use_the_recorded_workspace(self):
+        session, _ = self.leave_task_as_shell()
+        result = self.run_script("pimux-list.sh", PICK=session, KEY="ctrl-o")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", session + ":", "#{pane_current_path}"),
+                         str(self.worktree("task")))
+        self.assertEqual(self.listed_ids(), [session])  # One session row, not one per shell.
+        result = self.action("stop", session, "y")
+        self.assertIn("close the tmux session", result.stderr)
+
+    def test_resume_reuses_an_associated_session_after_rename_and_cd(self):
+        session, _ = self.leave_task_as_shell()
+        self.tmux("rename-session", "-t", session, "renamed")
+        (self.root / "pi.json").unlink()
+        result = self.action("resume", self.worktree("task"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi()["args"], ["--continue", "--name", "task"])
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").splitlines(), ["origin", "renamed"])
+
+    def test_existing_shell_sessions_are_adopted_from_the_managed_convention(self):
+        workspace = self.stopped_task()
+        self.tmux("new-session", "-d", "-s", "task", "-c", str(workspace), "sleep", "600")
+        session = self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}")
+        self.assertEqual(self.listed_ids(), [session])
+        self.assertEqual(self.tmux("show-option", "-qv", "-t", session, "@pimux_workspace"), str(workspace))
+        self.assert_git_removal_blocked(workspace)
+
+    def test_session_association_blocks_removal_even_when_all_panes_move_away(self):
+        session, _ = self.leave_task_as_shell()
+        workspace = self.worktree("task")
+        self.assert_git_removal_blocked(workspace)
+        for target in (session, workspace):
+            with self.subTest(target=target):
+                result = self.action("remove", target, "task")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("in use", result.stderr)
+        # The recorded project also participates in scope, not just pane cwds.
+        scope = self.root / "scope"
+        scope.write_text(str(self.repo))
+        result = self.run_script("pimux-list.sh", args=("--rows",), PIMUX_SCOPE_FILE=str(scope))
+        self.assertEqual([r.split(SEP)[1] for r in result.stdout.splitlines()], [session])
+
+    def test_git_worktree_remove_is_blocked_while_pi_is_running_or_done(self):
+        pane = self.create_task()
+        self.assert_git_removal_blocked(self.worktree("task"))
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        self.assert_git_removal_blocked(self.worktree("task"))
+        # The approved Ctrl-D flow can release its own lock and finish cleanup.
+        result = self.action("remove", pane, "task")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(self.worktree("task").exists())
+
+    def test_list_refresh_releases_locks_after_external_session_closure(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.tmux("kill-pane", "-t", pane)
+        self.assert_git_removal_blocked(workspace)  # Conservative until reconciled.
+        self.assertEqual(self.listed_ids(), [str(workspace)])
+        self.git("worktree", "remove", str(workspace))
+        self.assertFalse(workspace.exists())
+
+    def test_refresh_restores_protection_if_a_live_worktree_is_unlocked(self):
+        session, _ = self.leave_task_as_shell()
+        self.git("worktree", "unlock", str(self.worktree("task")))
+        self.assertEqual(self.listed_ids(), [session])
+        self.assert_git_removal_blocked(self.worktree("task"))
+
+    def test_another_tmux_servers_lock_is_never_cleared(self):
+        workspace = self.stopped_task()
+        self.git("worktree", "lock", "--reason", "pimux: /other/socket", str(workspace))
+        self.assertEqual(self.listed_ids(), [str(workspace)])
+        self.assertIn("locked", self.rows_text()[0])
+        self.assertIn("locked pimux: /other/socket", self.git("worktree", "list", "--porcelain"))
+        result = self.action("remove", workspace, "task")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("locked", result.stderr)
+
+    def test_existing_manual_pi_is_protected_when_discovered(self):
+        workspace = self.root / "existing-manual"
+        self.git("worktree", "add", "-qb", "manual", str(workspace))
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(workspace), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assert_git_removal_blocked(workspace)
+
+    def test_cancelled_removal_restores_the_lock(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        real_git = shutil.which("git")
+        self.executable("git", f'''#!/usr/bin/env python3
+import os, signal, sys, time
+if "worktree" in sys.argv and "remove" in sys.argv:
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(600)
+os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+''')
+        result = self.action("remove", pane, "task")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assert_git_removal_blocked(self.worktree("task"))
+        self.assertEqual(self.listed_ids(), [self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
+
+    def test_manually_started_pi_protects_an_unmanaged_linked_worktree(self):
+        workspace = self.root / "manual"
+        self.git("worktree", "add", "-qb", "manual", str(workspace))
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(workspace), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        result = subprocess.run([str(BINARY), "protect", pane], cwd=self.repo, env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@pimux_agent_workspace"), str(workspace))
+        self.assert_git_removal_blocked(workspace)
+        self.assertEqual(self.listed_ids(), [pane])
+        self.tmux("kill-pane", "-t", pane)
+        self.assertEqual(self.listed_ids(), [])
+        self.git("worktree", "remove", str(workspace))
+
+    def test_manual_pi_release_keeps_other_users_protected_and_is_idempotent(self):
+        workspace = self.root / "manual"
+        self.git("worktree", "add", "-qb", "manual", str(workspace))
+        panes = [self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(workspace), "sleep", "600")
+                 for _ in range(2)]
+        for pane in panes:
+            self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+            result = subprocess.run([str(BINARY), "protect", pane], cwd=self.repo, env=self.env,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for i, pane in enumerate(panes):
+            self.tmux("respawn-pane", "-k", "-t", pane, "-c", str(self.root), "sleep", "600")
+            self.tmux("set-option", "-pu", "-t", pane, "@agent_name")
+            for _ in range(2):
+                result = subprocess.run([str(BINARY), "release", pane], cwd=self.repo, env=self.env,
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@pimux_agent_workspace"), "")
+            if i == 0:
+                self.assert_git_removal_blocked(workspace)
+        self.git("worktree", "remove", str(workspace))
+
+    def test_remove_done_refuses_other_session_panes_even_outside_the_workspace(self):
+        pane = self.create_task()
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        self.tmux("new-window", "-d", "-t", session + ":", "-c", str(self.root), "sleep", "600")
+        result = self.action("remove", pane, "task")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("in use", result.stderr)
+        self.assertIn(pane, self.listed_ids())
+        self.assert_git_removal_blocked(self.worktree("task"))
+
+    def test_remove_done_rechecks_session_associations_after_confirmation(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        self.executable("fzf", '''#!/usr/bin/env python3
+import os, subprocess
+subprocess.check_call(["tmux", "new-window", "-d", "-t", "=task:", "-c", os.environ["TEST_DIR"], "sleep", "600"])
+print("task")
+''')
+        result = self.action("remove", pane, "task")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("in use", result.stderr)
+        self.assertIn(pane, self.listed_ids())
 
     def test_list_only_pi_and_jump_to_selected_pane(self):
         self.tmux("set-option", "-p", "-t", "%0", "@agent_state", "wait")
@@ -834,7 +1061,7 @@ sys.exit(130)
         self.assertEqual(len(self.tmux("list-panes", "-s", "-t", "=task").splitlines()), 1)
         self.assertEqual(marker.read_text(), "unfinished")
         self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
-        self.assertIn(str(self.worktree("task")), self.listed_ids())
+        self.assertIn(self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}"), self.listed_ids())
 
     def prompts(self):
         path = self.root / "prompts"
@@ -1066,7 +1293,8 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.assertEqual(self.tmux("display-message", "-p", "-t", pane, "#{pane_current_path}"), str(self.repo))
         for option in ("@agent_name", "@agent_state", "@agent_session", "@agent_since"):
             self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, option), "")
-        self.assertIn(str(self.worktree("task")), self.listed_ids())
+        self.assertIn(self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}"), self.listed_ids())
+        self.assertIn("locked pimux:", self.git("worktree", "list", "--porcelain"))
 
     def test_remove_done_from_its_own_popup_finishes_before_session_closes(self):
         pane = self.create_task()
@@ -1301,7 +1529,7 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
             time.sleep(0.02)
         self.assertEqual(self.run_script("pimux-status.sh").stdout, "")
         self.assertNotIn(pane, self.listed_ids())
-        self.assertIn(str(self.worktree("task")), self.listed_ids())
+        self.assertIn(self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}"), self.listed_ids())
 
     def test_cancelled_go_picker_cleans_up_snapshot_and_child(self):
         self.executable("fzf", '''#!/usr/bin/env python3
