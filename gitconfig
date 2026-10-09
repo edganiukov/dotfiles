@@ -6,8 +6,8 @@
 	email = ed@gnkv.io
 	signingkey = 0x7690B0256F1769BB
 
-[commit]
-	gpgsign = true
+; [commit]
+; 	gpgsign = true
 
 [gpg]
 	program = gpg2

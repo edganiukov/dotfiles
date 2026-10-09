@@ -1,0 +1,16 @@
+#!/bin/sh
+
+# Idle wake and system resume can arrive together; do not race Kanshi reloads.
+exec 9>"$XDG_RUNTIME_DIR/dwl-restore-outputs.lock"
+flock -n 9 || exit 0
+
+wlopm --on "*"
+
+# Reload also resets Kanshi's remembered profile after waking disabled outputs.
+# Retry failed applies while the dock's DisplayPort link settles after sleep.
+for delay in 0 1 2 4 8; do
+    sleep "$delay"
+    kanshictl reload && exit 0
+done
+
+exit 1

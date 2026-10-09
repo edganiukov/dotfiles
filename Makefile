@@ -62,6 +62,7 @@ user-dirs:
 dwl:
 	mkdir -p $(HOME)/.config/dwl
 	ln -sf $(CWD)/dwl/autostart $(HOME)/.config/dwl/autostart
+	ln -sf $(CWD)/dwl/restore-outputs $(HOME)/.config/dwl/restore-outputs
 	ln -sf $(CWD)/dwl/status $(HOME)/.config/dwl/status
 
 kanshi:

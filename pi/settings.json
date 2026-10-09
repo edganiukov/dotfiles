@@ -1,11 +1,11 @@
 {
-  "lastChangelogVersion": "0.85.1",
+  "lastChangelogVersion": "1.0.3",
   "defaultThinkingLevel": "xhigh",
   "theme": "dark",
   "collapseChangelog": true,
   "hideThinkingBlock": true,
-  "defaultProvider": "openai-codex",
-  "defaultModel": "gpt-5.6-sol",
+  "defaultProvider": "openai",
+  "defaultModel": "gpt-6.1-sol",
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
@@ -28,5 +28,6 @@
   "tuiMode": "fullscreen",
   "fullscreenScrollbar": "auto",
   "defaultProjectTrust": "always",
-  "httpIdleTimeoutMs": 0
+  "httpIdleTimeoutMs": 0,
+  "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3"
 }

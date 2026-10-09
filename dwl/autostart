@@ -16,7 +16,8 @@ dunst &
 swayidle -w \
     timeout 900 'swaylock -f -c 181818' \
     timeout 1800 'wlopm --off "*"' \
-    resume 'wlopm --on "*"' \
-    before-sleep 'swaylock -f -c 181818' &
+    resume '~/.config/dwl/restore-outputs &' \
+    before-sleep 'swaylock -f -c 181818' \
+    after-resume '~/.config/dwl/restore-outputs &' &
 
 wait
