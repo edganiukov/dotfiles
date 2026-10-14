@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.0.3",
+  "lastChangelogVersion": "1.2.0",
   "defaultThinkingLevel": "xhigh",
   "theme": "dark",
   "collapseChangelog": true,
@@ -29,5 +29,6 @@
   "fullscreenScrollbar": "auto",
   "defaultProjectTrust": "always",
   "httpIdleTimeoutMs": 0,
-  "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3"
+  "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3",
+  "packages": []
 }
