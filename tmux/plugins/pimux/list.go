@@ -12,6 +12,7 @@ type row struct {
 	Rank        int
 	Since       int64
 	ID, Display string
+	Sidebar     string
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.
@@ -58,7 +59,7 @@ func stateAge(since string, now time.Time) string {
 
 // An empty status keeps the state's own label; stopped rows pass the reason
 // they can or cannot be removed instead.
-func makeRow(id, session, location, project string, state agentState, status, age, title string) row {
+func makeRow(id, session, location, project string, state agentState, status, age, title string, sidebarWidth int) row {
 	if title == session {
 		title = ""
 	}
@@ -67,8 +68,40 @@ func makeRow(id, session, location, project string, state agentState, status, ag
 	if status != "" {
 		label = status
 	}
-	return row{Rank: rank, ID: id, Display: fmt.Sprintf("%s %-12s %-5s %-14s %-8s %4s  %s",
+	r := row{Rank: rank, ID: id, Display: fmt.Sprintf("%s %-12s %-5s %-14s %-8s %4s  %s",
 		icon, truncate(session, 12), location, truncate(project, 14), label, age, truncate(title, 40))}
+	if sidebarWidth > 0 {
+		// The icon carries live state; stopped rows keep their cleanup status.
+		// Leave room for fzf's pointer and gutter, with age at the right edge.
+		detail := project
+		if status != "" {
+			detail = status + " · " + project
+		}
+		summary := strings.Join(strings.Fields(truncate(session, 12)+" · "+detail), " ")
+		textWidth := max(sidebarWidth-7-len(age), 1)
+		r.Sidebar = fmt.Sprintf("%s %-*s %s", icon, textWidth, truncate(summary, textWidth), age)
+	}
+	return r
+}
+
+func sidebarCounts(text string) string {
+	var counts [5]int
+	for _, record := range strings.Split(text, "\x00") {
+		rank, _, _ := strings.Cut(record, sep)
+		if n, err := strconv.Atoi(rank); err == nil && n >= 0 && n < len(counts) {
+			counts[n]++
+		}
+	}
+	var parts []string
+	for i, state := range []agentState{wait, busy, done, ""} {
+		count := counts[i]
+		if i == 3 {
+			count += counts[4]
+		}
+		_, icon, _ := stateDisplay(state)
+		parts = append(parts, fmt.Sprintf("%s %d", icon, count))
+	}
+	return strings.Join(parts, "  ")
 }
 
 var managedDirectory = regexp.MustCompile(`^(.*)/\.worktrees/[^/]+(/.*)?$`)

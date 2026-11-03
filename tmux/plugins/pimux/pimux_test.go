@@ -59,6 +59,7 @@ func TestWorkspaceInUse(t *testing.T) {
 		{pane{ID: "%1", Path: "/elsewhere", AgentWorkspace: root}, "", false},
 		{pane{ID: "%1", Workspace: root}, "%1", false},
 		{pane{ID: "%2", Workspace: root}, "%1", true},
+		{pane{ID: "%2", Path: root, Workspace: root, Sidebar: true}, "%1", false},
 	} {
 		if got := workspaceInUse(root, []pane{tc.p}, tc.except); got != tc.want {
 			t.Errorf("workspaceInUse(%#v, %q) = %v, want %v", tc.p, tc.except, got, tc.want)
@@ -67,7 +68,7 @@ func TestWorkspaceInUse(t *testing.T) {
 }
 
 func TestParsePane(t *testing.T) {
-	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", ""}, sep))
+	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", ""}, sep))
 	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" || p.Workspace != "/repo/.worktrees/task" {
 		t.Fatalf("pane = %#v, err = %v", p, err)
 	}
@@ -95,7 +96,7 @@ func TestStateAge(t *testing.T) {
 }
 
 func TestRowLayout(t *testing.T) {
-	r := makeRow("%1", "task", "0.0", "repo", done, "", "5m", "task")
+	r := makeRow("%1", "task", "0.0", "repo", done, "", "5m", "task", 0)
 	if r.Rank != 2 || r.ID != "%1" || strings.Count(r.Display, "task") != 1 || !strings.HasPrefix(r.Display, "\x1b[38;5;142m✤\x1b[0m ") {
 		t.Fatalf("row = %#v", r)
 	}
@@ -103,12 +104,46 @@ func TestRowLayout(t *testing.T) {
 		t.Fatalf("missing state label: %q", r.Display)
 	}
 	// A stopped row replaces that label with why it can be removed.
-	stopped := makeRow("/worktree", "task", "-", "repo", "stopped", "unmerged", "3d", "")
+	stopped := makeRow("/worktree", "task", "-", "repo", "stopped", "unmerged", "3d", "", 0)
 	if strings.Contains(stopped.Display, "stopped") || !strings.Contains(stopped.Display, "unmerged") {
 		t.Fatalf("stopped row = %q", stopped.Display)
 	}
 	if got := truncate("αβγδε", 4); got != "αβγ…" {
 		t.Fatalf("truncate = %q", got)
+	}
+}
+
+func TestSidebarRows(t *testing.T) {
+	r := makeRow("%1", "fix-auth", "0.0", "api", wait, "", "4m", "Allow npm test?", 36)
+	if r.Rank != 0 || strings.Contains(r.Sidebar, "\n") || !strings.Contains(r.Sidebar, "fix-auth · api") || strings.Contains(r.Sidebar, "Allow npm test?") || !strings.Contains(r.Display, "Allow npm test?") {
+		t.Fatalf("sidebar row = %#v", r)
+	}
+	for _, width := range []int{12, 36, 48} {
+		r := makeRow("%1", "a-long-session-name", "0.0", "a-long-project-name", busy, "", "12m", "", width)
+		for _, line := range strings.Split(r.Sidebar, "\n") {
+			line = strings.ReplaceAll(strings.ReplaceAll(line, "\x1b[38;5;214m", ""), "\x1b[0m", "")
+			if utf8.RuneCountInString(line) > width-4 {
+				t.Fatalf("sidebar line too wide for %d: %q", width, line)
+			}
+		}
+	}
+	r = makeRow("%1", "task", "0.0", "repo", done, "", "2m", "task", 36)
+	if strings.Count(r.Sidebar, "task") != 1 || strings.Contains(r.Sidebar, "\n") {
+		t.Fatalf("repeated sidebar title: %q", r.Sidebar)
+	}
+	r = makeRow("/worktree", "task", "-", "repo", "stopped", "unmerged", "3d", "", 36)
+	if !strings.Contains(r.Sidebar, "task · unmerged · repo") || strings.Contains(r.Sidebar, "\n") {
+		t.Fatalf("stopped sidebar row: %q", r.Sidebar)
+	}
+	r = makeRow("%1", "task", "0.0", "two\nlines", wait, "", "2m", "another\ntitle", 36)
+	if strings.Contains(r.Sidebar, "\n") {
+		t.Fatalf("multiline sidebar row: %q", r.Sidebar)
+	}
+	counts := sidebarCounts("0" + sep + "%1" + sep + "waiting\x00" + "1" + sep + "%2" + sep + "busy\x00" + "4" + sep + "/task" + sep + "stopped\x00")
+	for _, want := range []string{"◆\x1b[0m 1", "◌\x1b[0m 1", "✤\x1b[0m 0", "▢\x1b[0m 1"} {
+		if !strings.Contains(counts, want) {
+			t.Fatalf("counts = %q, missing %q", counts, want)
+		}
 	}
 }
 

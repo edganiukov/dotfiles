@@ -60,6 +60,34 @@ cleared screen so it is not lost under the list. Confirmation questions are
 folded to the popup's width rather than cut off, with your answer on its own
 input line beneath them.
 
+## Optional sidebar
+
+**`prefix + A`** toggles a left sidebar in the current window. It is closed
+by default; new windows do not automatically get one. **`prefix + a`** still
+opens the existing popup. From a tmux shell, `pimux sidebar` also toggles it.
+
+The sidebar uses the same discovery, state/freshness ordering, project scope
+and safety checks. Its header shows state counts; each agent occupies one
+compact row with its state icon, name, project and age. Stopped rows also show
+their cleanup status; questions and separate Pi titles stay in the popup.
+Type to filter and use the same shortcuts
+as the popup, without a persistent shortcut block at the bottom. **Esc**
+closes it; Esc in a confirmation returns to the sidebar.
+
+Navigation keeps the sidebar open in its original window and focuses the
+target pane/session. Actions preserve the filter, selection and project scope.
+Creation and Ctrl-P use the working directory of the pane that opened it,
+not the sidebar's own cwd or the selected agent's project. If that source
+worktree is removed, creation and scope fall back to the main checkout.
+There are no Activity/Git panels or additional agent integrations.
+
+Opening or closing the sidebar never stops an agent. Closing restores the
+previous layout and zoom when the pane geometry is unchanged; panes added,
+removed or resized while it was open are not undone. The UI pane is excluded
+from agent discovery and workspace-use checks, so it cannot block cleanup.
+If the last real pane in its window closes, the sidebar closes on the next
+refresh. Confirmed done-agent removal still finishes Git cleanup first.
+
 ## Create
 
 Press **Ctrl-N**, enter a name, and press Enter to create it. **Esc** returns
@@ -249,7 +277,9 @@ including discovery when Pi runs as `node` and worktree protection when
 it. Other agents are ignored unless their tmux session was created by pimux.
 
 Existing options: `@pimux-key` (default `a`), `@pimux-width` (`50%`),
-`@pimux-height` (`30%`), and `@pimux-{idle,busy,done,wait}-{icon,style}`.
+`@pimux-height` (`30%`), `@pimux-sidebar-key` (`A`),
+`@pimux-sidebar-width` (`36` columns), and
+`@pimux-{idle,busy,done,wait}-{icon,style}`.
 Put `#{pimux}` before the label in both window status formats, and
 `#{pimux_blocked}` in `status-right`. The global notice updates with tmux's
 `status-interval` (one second in these dotfiles). `@pimux-commands` and Claude
@@ -268,8 +298,8 @@ as executable `pimux` into a directory on that machine's tmux `PATH`.
 ## Implementation
 
 `pimux.tmux` is a thin launcher for the Go executable. The binary handles tmux
-setup (`init`), the popup (`list`), creation (`new`), actions (`action`), and the
-global blocked count (`status`). Internal `list --rows` and `list --refresh`
+setup (`init`), the popup (`list`), optional sidebar (`sidebar`), creation
+(`new`), actions (`action`), and the global blocked count (`status`). Internal `list --rows` and `list --refresh`
 commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
 `protect <pane>` and `release <pane>` register Pi's worktree lifecycle.
 
@@ -290,6 +320,8 @@ make -C tmux/plugins/pimux test
 ```
 
 This runs Go unit tests and the Python integration suite (requires Python 3,
-Git and tmux). Integration tests use temporary repositories and an isolated
-tmux server, with Pi and fzf stubbed, including a real popup for last-session
-removal. They do not touch existing tmux sessions or start a real agent.
+Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an
+isolated tmux server, with Pi stubbed. Most tests stub fzf too; real-fzf sidebar
+regressions cover refresh, navigation, nested confirmations, no-match creation
+and done-agent cleanup, alongside a real popup for last-session removal.
+They do not touch existing tmux sessions or start a real agent.

@@ -43,7 +43,7 @@ func within(path, root string) bool {
 // Session associations survive cd, renaming and Pi exiting to a shell.
 func workspaceInUse(path string, panes []pane, except string) bool {
 	for _, p := range panes {
-		if p.ID != except && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path)) {
+		if !p.Sidebar && p.ID != except && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path)) {
 			return true
 		}
 	}

@@ -6,12 +6,12 @@ import (
 )
 
 const sep = "\x1f"
-const piPane = "#{&&:#{==:#{pane_dead},0},#{||:#{==:#{@agent_name},pi},#{==:#{pane_current_command},pi}}}"
+const piPane = "#{&&:#{!=:#{@pimux_sidebar},1},#{&&:#{==:#{pane_dead},0},#{||:#{==:#{@agent_name},pi},#{==:#{pane_current_command},pi}}}}"
 
 const paneFormat = "#{pane_id}" + sep + "#{session_id}" + sep + "#{session_name}" + sep +
 	"#{window_index}.#{pane_index}" + sep + "#{pane_current_path}" + sep + "#{@agent_state}" + sep +
 	"#{@agent_since}" + sep + "#{@agent_session}" + sep + piPane + sep +
-	"#{@pimux_workspace}" + sep + "#{@pimux_agent_workspace}"
+	"#{@pimux_workspace}" + sep + "#{@pimux_agent_workspace}" + sep + "#{@pimux_sidebar}"
 
 type agentState string
 
@@ -25,16 +25,16 @@ type pane struct {
 	ID, SessionID, Session, Location, Path string
 	State                                  agentState
 	Since, Title                           string
-	Pi                                     bool
+	Pi, Sidebar                            bool
 	Workspace, AgentWorkspace              string
 }
 
 func parsePane(line string) (pane, error) {
 	f := strings.Split(line, sep)
-	if len(f) != 11 || f[0] == "" {
+	if len(f) != 12 || f[0] == "" {
 		return pane{}, fmt.Errorf("invalid tmux pane record")
 	}
-	return pane{f[0], f[1], f[2], f[3], f[4], agentState(f[5]), f[6], f[7], f[8] == "1", f[9], f[10]}, nil
+	return pane{f[0], f[1], f[2], f[3], f[4], agentState(f[5]), f[6], f[7], f[8] == "1" && f[11] != "1", f[11] == "1", f[9], f[10]}, nil
 }
 
 func (p pane) label() string {

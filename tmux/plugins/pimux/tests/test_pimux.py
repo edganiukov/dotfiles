@@ -91,6 +91,10 @@ rows = sys.stdin.read()
 count_file = root / "picker-count"
 count = int(count_file.read_text()) + 1 if count_file.exists() else 1
 count_file.write_text(str(count))
+if "--read0" in sys.argv:
+    # Keep the persistent sidebar alive; real-fzf regressions exercise keys.
+    import time
+    time.sleep(600)
 if os.environ.get("KEY_ONCE") and count > 1:
     sys.exit(130)
 for row in rows.splitlines():
@@ -143,6 +147,7 @@ sys.exit(130)
             "pimux-new.sh": [str(BINARY), "new"],
             "pimux-action.sh": [str(BINARY), "action"],
             "pimux-status.sh": [str(BINARY), "status"],
+            "pimux-sidebar": [str(BINARY), "sidebar"],
         }
         return subprocess.run([*commands[script], *args], input=name + "\n",
                               cwd=cwd or self.repo, env=dict(self.env, NEW_NAME=name, **env),
@@ -645,6 +650,321 @@ print("task")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("in use", result.stderr)
         self.assertIn(pane, self.listed_ids())
+
+    def sidebar_panes(self, target="%0"):
+        text = self.tmux("list-panes", "-t", target, "-F", "#{pane_id}" + SEP + "#{@pimux_sidebar}")
+        return [line.split(SEP)[0] for line in text.splitlines() if line.endswith(SEP + "1")]
+
+    def wait_until(self, predicate, message):
+        for _ in range(150):
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail(message)
+
+    def close_test_sidebars(self):
+        result = subprocess.run([TMUX, "-S", self.socket, "list-panes", "-a", "-F",
+                                 "#{pane_id}" + SEP + "#{@pimux_sidebar}"], text=True, capture_output=True)
+        for line in result.stdout.splitlines():
+            if line.endswith(SEP + "1"):
+                subprocess.run([str(BINARY), "sidebar", "toggle", line.split(SEP)[0]],
+                               cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=5)
+        for _ in range(100):
+            if not list(self.root.glob("pimux-list.*")):
+                break
+            time.sleep(0.02)
+
+    def sidebar_screen(self, sidebar):
+        return self.tmux("capture-pane", "-p", "-t", sidebar)
+
+    def open_test_sidebar(self, target="%0", real=False):
+        (self.root / "fzf.json").unlink(missing_ok=True)
+        if real:
+            (self.bin / "fzf").unlink()
+        self.addCleanup(self.close_test_sidebars)
+        result = self.run_script("pimux-sidebar", args=("toggle", target))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        def ready():
+            panes = self.sidebar_panes(target)
+            return bool(panes) and ("pimux · all projects" in self.sidebar_screen(panes[0]) if real else (self.root / "fzf.json").exists())
+        self.wait_until(ready, "sidebar did not start")
+        return self.sidebar_panes(target)[0]
+
+    def sidebar_action(self, action, target="", answer="", source=None, sidebar="%0", **env):
+        args = ("--action", action, str(target)) if target else ("--action", action)
+        return self.run_script("pimux-sidebar", answer, args=args, PIMUX_SOURCE_DIR=str(source or self.repo),
+                               TMUX_PANE=sidebar, **env)
+
+    def pane_geometry(self, target="%0"):
+        return sorted(self.tmux("list-panes", "-t", target, "-F",
+                                "#{pane_id}:#{pane_left},#{pane_top},#{pane_width},#{pane_height}").splitlines())
+
+    def test_sidebar_toggle_restores_layout_and_leaves_agents_running(self):
+        pane = self.create_task()
+        self.tmux("split-window", "-h", "-l", "12", "-t", pane, "sleep", "600")
+        before = self.pane_geometry(pane)
+        sidebar = self.open_test_sidebar(pane)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", sidebar, "#{pane_width}"), "36")
+        self.assertEqual(self.tmux("display-message", "-p", "-t", sidebar, "#{pane_left}"), "0")
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", sidebar, "remain-on-exit"), "off")
+        self.assertEqual(self.listed_ids(), [pane])
+        # A normal pane changing focus does not invalidate saved geometry.
+        self.tmux("select-pane", "-t", pane)
+        result = self.run_script("pimux-sidebar", args=("toggle", pane))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_until(lambda: not self.sidebar_panes(pane), "sidebar did not close")
+        self.assertEqual(self.pane_geometry(pane), before)
+        self.assertIn(pane, self.listed_ids())
+
+    def test_sidebar_is_window_local_and_restores_zoom(self):
+        self.tmux("split-window", "-h", "-t", "%0", "sleep", "600")
+        self.tmux("resize-pane", "-Z", "-t", "%0")
+        sidebar = self.open_test_sidebar()
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "%0", "#{window_zoomed_flag}"), "0")
+        other = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "sleep", "600")
+        self.assertEqual(self.sidebar_panes(other), [])
+        self.assertEqual(self.sidebar_panes(), [sidebar])
+        result = self.run_script("pimux-sidebar", args=("toggle", sidebar))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", "%0", "#{window_zoomed_flag}"), "1")
+
+    def test_sidebar_close_does_not_undo_panes_added_while_open(self):
+        sidebar = self.open_test_sidebar()
+        extra = self.tmux("split-window", "-v", "-t", "%0", "-P", "-F", "#{pane_id}", "sleep", "600")
+        result = self.run_script("pimux-sidebar", args=("toggle", sidebar))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set(self.tmux("list-panes", "-t", "%0", "-F", "#{pane_id}").splitlines()), {"%0", extra})
+
+    def test_sidebar_rows_use_null_records_and_persistent_actions(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "wait")
+        sidebar = self.open_test_sidebar(pane)
+        records = (self.root / "rows").read_text().split("\0")
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0].split(SEP)[1], pane)
+        self.assertNotIn("\n", records[0])
+        self.assertIn("task · ", records[0])
+        self.assertIn("◆", records[0])
+        args = json.loads((self.root / "fzf.json").read_text())
+        for flag in ("--read0", "--gap=0", "--layout=reverse-list", "--track", "--id-nth=2"):
+            self.assertIn(flag, args)
+        self.assertFalse(any(arg.startswith("--expect=") for arg in args))
+        self.assertTrue(any("enter:execute(" in arg and "sidebar --action open" in arg for arg in args))
+        self.assertTrue(any("ctrl-n:execute(" in arg and "sidebar --action new" in arg for arg in args))
+        self.assertTrue(any(arg.startswith("--footer=pimux · all projects") and "◆" in arg for arg in args))
+        self.assertFalse(any(arg.startswith("--header=") for arg in args))
+        self.assertNotIn(sidebar, self.listed_ids())
+
+    def test_sidebar_navigation_keeps_it_open_and_returns_focus_to_agent(self):
+        session, pane = self.leave_task_as_shell()
+        sidebar = self.open_test_sidebar(pane)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", session + ":", "#{pane_id}"), sidebar)
+        result = self.sidebar_action("open", session, sidebar=sidebar)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", session + ":", "#{pane_id}"), pane)
+        self.assertEqual(self.sidebar_panes(pane), [sidebar])
+
+    def test_sidebar_actions_use_source_head_and_do_not_leak_context(self):
+        pane = self.create_task()
+        source_head = self.git("rev-parse", "task")
+        self.commit("main moved")
+        sidebar = self.open_test_sidebar(pane)
+        self.tmux("set-option", "-g", "update-environment", "PIMUX_*")
+        self.executable("pi", '''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+Path(os.environ["TEST_DIR"], "pi.json").write_text(json.dumps({
+    "args": sys.argv[1:], "cwd": os.getcwd(),
+    "context": [os.environ.get(k) for k in ("PIMUX_SOURCE_DIR", "PIMUX_SCOPE_FILE", "PIMUX_ROWS_FILE")]}))
+time.sleep(600)
+''')
+        (self.root / "pi.json").unlink()
+        result = self.sidebar_action("new", answer="second", source=self.worktree("task"), sidebar=sidebar,
+                                     PIMUX_SCOPE_FILE=str(self.root / "scope"), PIMUX_ROWS_FILE=str(self.root / "rows"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "second"), source_head)
+        self.assertEqual(self.wait_for_pi()["context"], [None, None, None])
+        self.assertEqual(self.sidebar_panes(pane), [sidebar])
+
+    def test_setup_hook_pwd_tracks_its_worktree_with_filtered_environment(self):
+        hook = self.repo / ".pi" / "worktree-setup"
+        hook.parent.mkdir()
+        hook.write_text('''#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": os.getcwd(), "pwd": os.environ["PWD"]}))
+''')
+        hook.chmod(0o755)
+        for name, sidebar in (("plain", False), ("side", True)):
+            with self.subTest(sidebar=sidebar):
+                result = self.sidebar_action("new", answer=name) if sidebar else self.run_script("pimux-new.sh", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                context = json.loads((self.root / "hook-context.json").read_text())
+                self.assertEqual(context, {"cwd": str(self.worktree(name)), "pwd": str(self.worktree(name))})
+
+    def test_sidebar_done_cleanup_ignores_the_ui_and_finishes_git_first(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        sidebar = self.open_test_sidebar(pane)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", sidebar, "#{pane_current_path}"), str(self.repo))
+        self.assert_git_removal_blocked(self.worktree("task"))
+        result = self.sidebar_action("remove", pane, "task", source=self.worktree("task"), sidebar=sidebar)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.worktree("task").exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        # The refresh aborts a window left with only the UI, not during cleanup.
+        result = self.run_script("pimux-list.sh", args=("--refresh", "--sidebar"), TMUX_PANE=sidebar,
+                                 PIMUX_SOURCE_DIR=str(self.worktree("task")))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "abort\n")
+
+    def test_sidebar_does_not_mask_other_shells_during_done_cleanup(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        sidebar = self.open_test_sidebar(pane)
+        self.tmux("new-window", "-d", "-t", "=task:", "-c", str(self.root), "sleep", "600")
+        result = self.sidebar_action("remove", pane, "task", sidebar=sidebar)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("in use", result.stderr)
+        self.assertTrue(self.worktree("task").exists())
+        self.assertIn(pane, self.listed_ids())
+        self.assertEqual(self.footers()[-1], "enter/esc back to sidebar")
+
+    def test_sidebar_refresh_and_scope_keep_single_line_snapshots(self):
+        self.create_task()
+        sidebar = self.open_test_sidebar()
+        snapshot = next(self.root.glob("pimux-list.*/rows"))
+        scope = snapshot.parent / "scope"
+        env = {"TMUX_PANE": sidebar, "PIMUX_SOURCE_DIR": str(self.repo),
+               "PIMUX_ROWS_FILE": str(snapshot), "PIMUX_SCOPE_FILE": str(scope)}
+        result = self.run_script("pimux-list.sh", args=("--refresh", "--sidebar"), **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.tmux("set-option", "-p", "-t", "=task:", "@agent_state", "busy")
+        result = self.run_script("pimux-list.sh", args=("--refresh", "--sidebar"), **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("reload-sync", result.stdout)
+        self.assertIn("transform-footer(", result.stdout)
+        self.assertIn("\0", snapshot.read_text())
+        self.assertNotIn("\n", snapshot.read_text())
+        summary = self.run_script("pimux-list.sh", args=("--summary", "--sidebar"), **env)
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertIn("pimux · all projects", summary.stdout)
+        result = self.run_script("pimux-list.sh", args=("--scope", "--sidebar"), **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("transform-footer(", result.stdout)
+        self.assertEqual(scope.read_text(), str(self.repo))
+        summary = self.run_script("pimux-list.sh", args=("--summary", "--sidebar"), **env)
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertIn("pimux/" + self.repo.name, summary.stdout)
+
+    def test_real_sidebar_refresh_cancel_and_escape_preserve_filter_and_layout(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        before = self.pane_geometry(pane)
+        sidebar = self.open_test_sidebar(pane, real=True)
+        self.assertIn("task · ", self.sidebar_screen(sidebar))
+        self.assertIn("◌ 1", self.sidebar_screen(sidebar))
+        self.assertNotIn("ctrl-n", self.sidebar_screen(sidebar))
+        self.assertNotIn("enter jump/resume", self.sidebar_screen(sidebar))
+        self.tmux("send-keys", "-t", sidebar, "task")
+        self.wait_until(lambda: "pimux > task" in self.sidebar_screen(sidebar), "filter was not entered")
+        self.tmux("send-keys", "-t", sidebar, "C-x")
+        self.wait_until(lambda: "Stop Pi" in self.sidebar_screen(sidebar), "stop confirmation did not open")
+        self.tmux("send-keys", "-t", sidebar, "Escape")
+        self.wait_until(lambda: "pimux > task" in self.sidebar_screen(sidebar), "filter lost after cancelled stop")
+        self.assertIn(pane, self.listed_ids())
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        self.wait_until(lambda: "✤ task" in self.sidebar_screen(sidebar), "live state did not refresh")
+        self.wait_until(lambda: "✤ 1" in self.sidebar_screen(sidebar), "state counts did not refresh")
+        self.assertIn("pimux > task", self.sidebar_screen(sidebar))
+        self.tmux("send-keys", "-t", sidebar, "C-p")
+        self.wait_until(lambda: "pimux/" + self.repo.name in self.sidebar_screen(sidebar), "project scope did not refresh")
+        self.tmux("send-keys", "-t", sidebar, "C-p")
+        self.wait_until(lambda: "pimux > task" in self.sidebar_screen(sidebar), "scope toggle reset the filter")
+        self.wait_until(lambda: "1/1" in self.sidebar_screen(sidebar), "scope reload did not finish matching")
+        self.tmux("send-keys", "-t", sidebar, "C-d")
+        self.wait_until(lambda: "Type task" in self.sidebar_screen(sidebar), "done removal confirmation did not open")
+        self.tmux("send-keys", "-t", sidebar, "Escape")
+        self.wait_until(lambda: "pimux > task" in self.sidebar_screen(sidebar), "filter lost after cancelled removal")
+        self.assertTrue(self.worktree("task").exists())
+        self.tmux("send-keys", "-t", sidebar, "Escape")
+        self.wait_until(lambda: not self.sidebar_panes(pane), "escape did not close the sidebar")
+        self.assertEqual(self.pane_geometry(pane), before)
+
+    def test_real_sidebar_navigation_keeps_query_and_original_sidebar(self):
+        pane = self.create_task()
+        result = self.run_script("pimux-new.sh", "other")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        other = self.tmux("list-panes", "-t", "=other", "-F", "#{pane_id}")
+        self.wait_until(lambda: self.tmux("show-option", "-pqv", "-t", other, "@agent_name") == "pi", "other Pi did not start")
+        sidebar = self.open_test_sidebar(pane, real=True)
+        self.tmux("send-keys", "-t", sidebar, "other")
+        self.wait_until(lambda: "pimux > other" in self.sidebar_screen(sidebar), "filter was not entered")
+        (self.root / "switch.json").unlink(missing_ok=True)
+        self.tmux("send-keys", "-t", sidebar, "Enter")
+        self.wait_until(lambda: (self.root / "switch.json").exists(), "enter did not navigate")
+        expected = self.tmux("display-message", "-p", "-t", other, "#{session_id}")
+        self.assertEqual(json.loads((self.root / "switch.json").read_text()), ["switch-client", "-t", expected])
+        self.assertEqual(self.sidebar_panes(pane), [sidebar])
+        self.wait_until(lambda: "pimux > other" in self.sidebar_screen(sidebar), "navigation reset the filter")
+
+    def test_real_sidebar_done_cleanup_closes_orphan_after_git_cleanup(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        sidebar = self.open_test_sidebar(pane, real=True)
+        self.tmux("send-keys", "-t", sidebar, "C-d")
+        self.wait_until(lambda: "Type task" in self.sidebar_screen(sidebar), "removal confirmation did not open")
+        self.tmux("send-keys", "-t", sidebar, "task", "Enter")
+        def session_closed():
+            return subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=task"], capture_output=True).returncode != 0
+        self.wait_until(session_closed, "sidebar kept the removed session alive")
+        self.assertFalse(self.worktree("task").exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.wait_until(lambda: not list(self.root.glob("pimux-list.*")), "sidebar snapshot leaked")
+
+    def test_real_sidebar_survives_source_removal_and_uses_main_checkout(self):
+        pane = self.create_task()
+        self.tmux("rename-session", "-t", "=task", "manual")
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        self.tmux("set-option", "-u", "-t", session, "@pimux_workspace")
+        self.tmux("split-window", "-v", "-t", pane, "-c", str(self.repo), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        sidebar = self.open_test_sidebar(pane, real=True)
+        self.tmux("send-keys", "-t", sidebar, "C-d")
+        self.wait_until(lambda: "Type task" in self.sidebar_screen(sidebar), "removal confirmation did not open")
+        self.tmux("send-keys", "-t", sidebar, "task", "Enter")
+        self.wait_until(lambda: not self.worktree("task").exists() and "pimux >" in self.sidebar_screen(sidebar),
+                        "removal did not return to the surviving sidebar")
+        self.wait_until(lambda: "0/0" in self.sidebar_screen(sidebar), "removed row did not finish refreshing")
+        self.tmux("send-keys", "-t", sidebar, "C-p")
+        self.wait_until(lambda: "pimux/" + self.repo.name in self.sidebar_screen(sidebar), "deleted source broke project scope")
+        (self.root / "pi.json").unlink()
+        self.tmux("send-keys", "-t", sidebar, "C-n")
+        self.wait_until(lambda: "Name > " in self.sidebar_screen(sidebar), "creation prompt did not open")
+        self.tmux("send-keys", "-t", sidebar, "fresh", "Enter")
+        self.wait_until(lambda: self.worktree("fresh").exists() and "pimux/" in self.sidebar_screen(sidebar),
+                        "deleted source broke creation")
+        self.assertEqual(self.wait_for_pi()["cwd"], str(self.worktree("fresh")))
+
+    def test_real_sidebar_can_create_with_no_matches(self):
+        sidebar = self.open_test_sidebar(real=True)
+        self.tmux("send-keys", "-t", sidebar, "zz-no-match")
+        self.wait_until(lambda: "pimux > zz-no-match" in self.sidebar_screen(sidebar), "empty-list filter was not entered")
+        self.tmux("send-keys", "-t", sidebar, "C-n")
+        self.wait_until(lambda: "Name > " in self.sidebar_screen(sidebar), "creation prompt did not open")
+        self.tmux("send-keys", "-t", sidebar, "fresh", "Enter")
+        self.wait_until(lambda: self.worktree("fresh").exists(), "creation did not run")
+        self.wait_until(lambda: "pimux > zz-no-match" in self.sidebar_screen(sidebar), "creation reset the filter")
+        self.assertEqual(self.wait_for_pi()["args"], ["--name", "fresh"])
+
+    def test_sidebar_binding_is_opt_in_and_popup_binding_stays(self):
+        result = self.run_script("pimux.tmux")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bindings = self.tmux("list-keys", "-T", "prefix").splitlines()
+        self.assertTrue(any(line.split()[3] == "a" and "display-popup" in line for line in bindings))
+        self.assertTrue(any(line.split()[3] == "A" and "sidebar toggle" in line for line in bindings))
+        self.assertEqual(self.sidebar_panes(), [])
 
     def test_list_only_pi_and_jump_to_selected_pane(self):
         self.tmux("set-option", "-p", "-t", "%0", "@agent_state", "wait")

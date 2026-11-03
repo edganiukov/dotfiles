@@ -124,3 +124,7 @@ weechat:
 	ln -sf ../slack.py $(HOME)/.weechat/python/autoload/slack.py
 	ln -sf ../theme.py $(HOME)/.weechat/python/autoload/theme.py
 	ln -sf $(CWD)/weechat/themes/gnkv.theme $(HOME)/.weechat/themes/gnkv.theme
+
+zathura:
+	mkdir $(HOME)/.config/zathura
+	ln -sf $(CWD)/zathurarc $(HOME)/.config/zathura/zathurarc
