@@ -70,6 +70,21 @@ subprocess.check_call(["tmux", "set-option", "-p", "-t", os.environ["TMUX_PANE"]
 Path(os.environ["TEST_DIR"], "pi.json").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
 time.sleep(600)
 ''')
+        # Never the real worktrunk: wt -C <dir> switch|remove, mapped onto plain git worktrees.
+        self.executable("wt", '''#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(Path(os.environ["TEST_DIR"]) / "wt.log", "a") as f:
+    f.write(json.dumps(args) + "\\n")
+directory, command, name = args[1], args[2], args[-1]
+if command == "switch":
+    base, path = args[args.index("--base") + 1], args[args.index("--path") + 1]
+    subprocess.check_call(["git", "-C", directory, "worktree", "add", "-q", "-b", name, path, base])
+elif command == "remove":
+    subprocess.check_call(["git", "-C", directory, "worktree", "remove",
+                           str(Path(directory) / ".worktrees" / name)])
+''')
         # Never the real clove: a clone is a worktree at clones/<name>/<repo>, locked as clove does.
         self.executable("clove", '''#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -1535,6 +1550,28 @@ sys.exit(130)
                       self.clove_calls())
         self.assertFalse((clone / "hook-ran").exists())  # clove runs the repo's setup steps
         self.assertFalse((self.repo / ".worktrees").exists())
+
+    def test_worktrunk_creates_and_removes_workspaces(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "worktrunk")
+        hook = self.repo / ".pi" / "worktree-setup"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\ntouch hook-ran\n")
+        hook.chmod(0o755)
+        head = self.git("rev-parse", "HEAD")
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.assertFalse((workspace / "hook-ran").exists())  # worktrunk runs its own hooks
+        self.tmux("kill-pane", "-t", pane)
+        self.assertEqual(self.listed_ids(), [str(workspace)])
+        result = self.run_script("pimux-list.sh", "task", PICK=str(workspace), KEY="ctrl-d", KEY_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "wt.log").read_text().splitlines()]
+        self.assertEqual(calls, [
+            ["-C", str(self.repo), "switch", "--create", "--base", head, "--path", str(workspace),
+             "--no-cd", "task"],
+            ["-C", str(self.repo), "remove", "--foreground", "--no-delete-branch", "task"]])
+        self.assertFalse(workspace.exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
 
     def test_stopped_clone_with_ignored_deps_is_removed_through_clove(self):
         self.tmux("set-option", "-g", "@pimux-worktree", "clove")

@@ -1029,12 +1029,28 @@ func (a *app) newClone(name, commit string) (string, error) {
 	return clone.Path, nil
 }
 
-func (a *app) addWorktree(w workspace, base string) (outcome, error) {
+// @pimux-worktree names the tool that creates and removes workspaces.
+func (a *app) worktreeTool() (string, error) {
+	switch tool := a.option("@pimux-worktree", "git"); tool {
+	case "git", "clove", "worktrunk":
+		return tool, nil
+	default:
+		return "", fmt.Errorf("unknown @pimux-worktree %q: use git, clove or worktrunk", tool)
+	}
+}
+
+func (a *app) addWorktree(w workspace, base, commit, tool string) (outcome, error) {
 	if _, err := os.Lstat(w.Path); !os.IsNotExist(err) {
 		return backToList, fmt.Errorf("worktree path already exists or is inaccessible: %s", w.Path)
 	}
 	if err := a.excludeWorktrees(w.Main); err != nil {
 		return backToList, err
+	}
+	if tool == "worktrunk" {
+		// worktrunk reads ^, @ and - as its own shortcuts, so it gets the resolved commit.
+		// It runs its own hooks in place of .pi/worktree-setup.
+		return closePopup, a.run("wt", "-C", a.dir, "switch", "--create", "--base", commit,
+			"--path", w.Path, "--no-cd", w.Name)
 	}
 	if err := a.runGit(a.dir, "worktree", "add", "-b", w.Name, w.Path, base); err != nil {
 		return backToList, err
@@ -1063,19 +1079,30 @@ func (a *app) addWorktree(w workspace, base string) (outcome, error) {
 	return result, nil
 }
 
-// Nothing is forced: git and clove refuse changes, and branch -d refuses unmerged commits.
-// clove keeps the branch so the same merge check as for worktrees decides its deletion.
+// Nothing is forced: the tools refuse changes, and branch -d refuses unmerged commits.
+// clove and worktrunk keep the branch so the same merge check decides its deletion.
 func (a *app) deleteWorkspace(w workspace) error {
-	var err error
-	if w.Clone {
-		err = a.run("clove", "-C", w.Main, "rm", "--keep-branch", "--", w.Name)
-	} else {
-		err = a.runGit(w.Main, "worktree", "remove", w.Path)
+	if err := a.removeWorktree(w); err != nil {
+		return err
 	}
+
+	return a.runGit(w.Main, "branch", "-d", w.Name)
+}
+
+// A clone is always removed by clove; other workspaces by the configured tool.
+func (a *app) removeWorktree(w workspace) error {
+	if w.Clone {
+		return a.run("clove", "-C", w.Main, "rm", "--keep-branch", "--", w.Name)
+	}
+	tool, err := a.worktreeTool()
 	if err != nil {
 		return err
 	}
-	return a.runGit(w.Main, "branch", "-d", w.Name)
+	if tool == "worktrunk" {
+		return a.run("wt", "-C", w.Main, "remove", "--foreground", "--no-delete-branch", w.Name)
+	}
+
+	return a.runGit(w.Main, "worktree", "remove", w.Path)
 }
 
 func (a *app) createSession(query string) (outcome, error) {
@@ -1112,21 +1139,19 @@ func (a *app) createSession(query string) (outcome, error) {
 	if err != nil {
 		return backToList, err
 	}
-	w := workspace{Path: managedPath(main, name), Main: main, Name: name}
-	switch tool := a.option("@pimux-worktree", "git"); tool {
-	case "git":
-	case "clove":
-		w.Clone = a.cloveManaged()
-	default:
-		return backToList, fmt.Errorf("unknown @pimux-worktree %q: use git or clove", tool)
+	tool, err := a.worktreeTool()
+	if err != nil {
+		return backToList, err
 	}
+	w := workspace{Path: managedPath(main, name), Main: main, Name: name}
+	w.Clone = tool == "clove" && a.cloveManaged()
 	result := closePopup
 	if w.Clone {
 		// clove makes the clone outside the repository and runs the repo's setup steps itself.
 		if w.Path, err = a.newClone(name, commit); err != nil {
 			return backToList, err
 		}
-	} else if result, err = a.addWorktree(w, base); err != nil {
+	} else if result, err = a.addWorktree(w, base, commit, tool); err != nil {
 		return backToList, err
 	}
 	if err := a.setWorkspaceLock(w, true); err != nil {

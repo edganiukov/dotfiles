@@ -143,10 +143,29 @@ fix it there. Only the main worktree's hook is used, so it cannot be changed by
 whatever `HEAD` happens to be checked out. Hooks retain stdin and stream their
 output; executable text hooks without a shebang still run with Bash.
 
+### Worktree tool
+
+`@pimux-worktree` picks the tool that creates and removes workspaces: `git`
+(the default), `clove` or `worktrunk`. Any other value is refused.
+
+### worktrunk
+
+With `set -g @pimux-worktree worktrunk`, creation runs:
+
+```sh
+wt switch --create --base <commit> --path <main-repo>/.worktrees/<name> --no-cd <name>
+```
+
+The workspace keeps pimux's path rather than worktrunk's path template
+(`--path` is experimental in worktrunk). worktrunk runs its own hooks instead
+of `.pi/worktree-setup`, and its approval prompts appear in the popup.
+Removal runs `wt remove --foreground --no-delete-branch <name>` then
+`git branch -d`, after the same safety checks as for `git worktree`, including
+the refusal of ignored files.
+
 ### clove
 
-`@pimux-worktree` picks the tool creation uses: `git` (the default) or
-`clove`. Any other value is refused. With `set -g @pimux-worktree clove`, in a
+With `set -g @pimux-worktree clove`, in a
 repository [clove](https://github.com/pierre-borckmans/clove) manages
 (`clove hook check` says so), creation makes a clove clone instead of a
 `.worktrees` checkout: `clove new --no-fetch --base <commit> -- <name>`, with
@@ -154,7 +173,8 @@ the base resolved in the invoking worktree as above. The clone lands at
 `<clone_root>/<name>/<repo>` with dependencies already installed, since clove
 runs the repository's own setup steps; the setup hook is not run and
 `.worktrees` is not excluded. Repositories clove does not manage, or clove
-missing from `PATH`, still get `git worktree`.
+missing from `PATH`, still get `git worktree`, and `.worktrees` workspaces are
+removed with `git worktree`.
 
 Clones are then listed, resumed and removed like other workspaces, whatever
 `@pimux-worktree` says. clove keeps
@@ -344,6 +364,6 @@ make -C tmux/plugins/pimux test
 
 This runs Go unit tests and the Python integration suite (requires Python 3,
 Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an isolated
-tmux server, with Pi, fzf and clove stubbed, including a real popup for
+tmux server, with Pi, fzf, clove and worktrunk stubbed, including a real popup for
 last-session removal. They do not touch existing tmux sessions, start a real
 agent, or read your Git config, so commit signing never asks for a key.
