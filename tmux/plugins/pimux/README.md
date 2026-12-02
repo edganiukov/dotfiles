@@ -143,6 +143,28 @@ fix it there. Only the main worktree's hook is used, so it cannot be changed by
 whatever `HEAD` happens to be checked out. Hooks retain stdin and stream their
 output; executable text hooks without a shebang still run with Bash.
 
+### clove
+
+`@pimux-worktree` picks the tool creation uses: `git` (the default) or
+`clove`. Any other value is refused. With `set -g @pimux-worktree clove`, in a
+repository [clove](https://github.com/pierre-borckmans/clove) manages
+(`clove hook check` says so), creation makes a clove clone instead of a
+`.worktrees` checkout: `clove new --no-fetch --base <commit> -- <name>`, with
+the base resolved in the invoking worktree as above. The clone lands at
+`<clone_root>/<name>/<repo>` with dependencies already installed, since clove
+runs the repository's own setup steps; the setup hook is not run and
+`.worktrees` is not excluded. Repositories clove does not manage, or clove
+missing from `PATH`, still get `git worktree`.
+
+Clones are then listed, resumed and removed like other workspaces, whatever
+`@pimux-worktree` says. clove keeps
+every clone locked (`clove clone: ...`), so pimux neither adds nor clears a
+lock on one and relies on its in-use checks. Removal ignores gitignored files
+in a clone, which are its warmed dependencies, and runs
+`clove rm --keep-branch` then `git branch -d`, so the same merge check decides
+the branch. `clove rm` moves the clone to clove's trash; `clove restore` brings
+it back.
+
 ## Resume and shells
 
 Git's worktree records are the registry. Stopped workspaces are discovered in
@@ -154,8 +176,9 @@ with a pane still in a managed workspace are adopted when discovered. To
 find a workspace from a project no longer open in tmux, open the popup from
 that repository. There is no separate persistent session database.
 
-Managed workspaces must have the path `<main-repo>/.worktrees/<name>` and a
-matching branch `<name>`. This also discovers workspaces created by earlier
+Managed workspaces must have the path `<main-repo>/.worktrees/<name>`, or be a
+clove clone at `<clone_root>/<name>/<repo>`, and have a matching branch
+`<name>`. This also discovers workspaces created by earlier
 versions of the plugin. Renamed branches or moved worktrees need manual Git
 management.
 
@@ -277,7 +300,7 @@ including discovery when Pi runs as `node` and worktree protection when
 it. Other agents are ignored unless their tmux session was created by pimux.
 
 Existing options: `@pimux-key` (default `a`), `@pimux-width` (`50%`),
-`@pimux-height` (`30%`), `@pimux-sidebar-key` (`A`),
+`@pimux-height` (`30%`), `@pimux-sidebar-key` (`A`), `@pimux-worktree` (`git`),
 `@pimux-sidebar-width` (`36` columns), and
 `@pimux-{idle,busy,done,wait}-{icon,style}`.
 Put `#{pimux}` before the label in both window status formats, and
@@ -320,8 +343,7 @@ make -C tmux/plugins/pimux test
 ```
 
 This runs Go unit tests and the Python integration suite (requires Python 3,
-Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an
-isolated tmux server, with Pi stubbed. Most tests stub fzf too; real-fzf sidebar
-regressions cover refresh, navigation, nested confirmations, no-match creation
-and done-agent cleanup, alongside a real popup for last-session removal.
-They do not touch existing tmux sessions or start a real agent.
+Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an isolated
+tmux server, with Pi, fzf and clove stubbed, including a real popup for
+last-session removal. They do not touch existing tmux sessions, start a real
+agent, or read your Git config, so commit signing never asks for a key.

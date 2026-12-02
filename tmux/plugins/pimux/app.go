@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -490,8 +491,13 @@ func (a *app) workspaceInfo(path string) (workspace, error) {
 	if err != nil {
 		return workspace{}, err
 	}
-	w := workspace{root, main, filepath.Base(root)}
-	if !validName.MatchString(w.Name) || w.Path != managedPath(w.Main, w.Name) {
+	w := workspace{Path: root, Main: main, Name: filepath.Base(root)}
+	if tree, err := a.workspaceLock(w); err == nil {
+		if name, ok := cloneName(main, tree); ok {
+			w.Name, w.Clone = name, true
+		}
+	}
+	if !validName.MatchString(w.Name) || (!w.Clone && w.Path != managedPath(w.Main, w.Name)) {
 		return workspace{}, fmt.Errorf("not a managed workspace: %s", root)
 	}
 	branch, err := a.git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -630,10 +636,10 @@ func (a *app) removability(w workspace, panes []pane) string {
 	if workspaceInUse(w.Path, panes, "") {
 		return "in use"
 	}
-	if tree, err := a.workspaceLock(w); err != nil || tree.Locked {
+	if tree, err := a.workspaceLock(w); err != nil || (tree.Locked && !w.Clone) {
 		return "locked"
 	}
-	if changes, err := a.git(w.Path, "status", "--porcelain", "--untracked-files=all", "--ignored"); err != nil || changes != "" {
+	if changes, err := a.git(w.Path, w.statusArgs()...); err != nil || changes != "" {
 		return "changes"
 	}
 	if _, err := a.git(w.Main, "merge-base", "--is-ancestor", "refs/heads/"+w.Name, "HEAD"); err != nil {
@@ -670,10 +676,10 @@ func (a *app) checkWorkspace(w workspace, except string) error {
 	if err != nil {
 		return err
 	}
-	if tree.Locked && tree.LockReason != a.lockReason() {
+	if tree.Locked && tree.LockReason != a.lockReason() && !w.Clone {
 		return fmt.Errorf("workspace is locked: %s", tree.LockReason)
 	}
-	changes, err := a.git(w.Path, "status", "--porcelain", "--untracked-files=all", "--ignored")
+	changes, err := a.git(w.Path, w.statusArgs()...)
 	if err != nil {
 		return fmt.Errorf("could not check workspace changes: %w", err)
 	}
@@ -929,10 +935,7 @@ func (a *app) remove(target string) (err error) {
 			}
 		}
 	}()
-	if err := a.runGit(w.Main, "worktree", "remove", w.Path); err != nil {
-		return err
-	}
-	if err := a.runGit(w.Main, "branch", "-d", w.Name); err != nil {
+	if err := a.deleteWorkspace(w); err != nil {
 		return err
 	}
 	if stopPane != "" {
@@ -1003,6 +1006,78 @@ func (a *app) excludeWorktrees(main string) error {
 	return nil
 }
 
+// With @pimux-worktree clove, repositories clove manages get clones; without clove, none are.
+func (a *app) cloveManaged() bool {
+	text, err := a.output("clove", "-C", a.dir, "hook", "check")
+	var check struct{ Managed bool }
+	return err == nil && json.Unmarshal([]byte(text), &check) == nil && check.Managed
+}
+
+// The base is already a local commit, so clove has nothing to fetch.
+func (a *app) newClone(name, commit string) (string, error) {
+	cmd := a.command("clove", "-C", a.dir, "new", "--json", "--no-cd", "--no-fetch", "--base", commit,
+		"--", name)
+	var stdout bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, &stdout, a.errOut
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("clove: %w", err)
+	}
+	var clone struct{ Path string }
+	if err := json.Unmarshal(stdout.Bytes(), &clone); err != nil || clone.Path == "" {
+		return "", fmt.Errorf("clove new printed no clone path")
+	}
+	return clone.Path, nil
+}
+
+func (a *app) addWorktree(w workspace, base string) (outcome, error) {
+	if _, err := os.Lstat(w.Path); !os.IsNotExist(err) {
+		return backToList, fmt.Errorf("worktree path already exists or is inaccessible: %s", w.Path)
+	}
+	if err := a.excludeWorktrees(w.Main); err != nil {
+		return backToList, err
+	}
+	if err := a.runGit(a.dir, "worktree", "add", "-b", w.Name, w.Path, base); err != nil {
+		return backToList, err
+	}
+	result := closePopup
+	hook := filepath.Join(w.Main, ".pi", "worktree-setup")
+	if info, err := os.Stat(hook); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+		runHook := func(cmd *exec.Cmd) error {
+			cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = w.Path, os.Stdin, a.out, a.errOut
+			cmd.Env = append(cmd.Env, "PWD="+w.Path)
+			return cmd.Run()
+		}
+		err := runHook(a.command(hook, w.Main))
+		if errors.Is(err, syscall.ENOEXEC) {
+			// Bash previously ran executable text hooks without a shebang.
+			err = runHook(a.command("bash", hook, w.Main))
+		}
+		if err != nil {
+			if a.ctx.Err() != nil {
+				return backToList, a.ctx.Err()
+			}
+			fmt.Fprintf(a.errOut, "pimux: worktree setup hook failed; continuing with %s\n", w.Path)
+			result = closeWithWarning
+		}
+	}
+	return result, nil
+}
+
+// Nothing is forced: git and clove refuse changes, and branch -d refuses unmerged commits.
+// clove keeps the branch so the same merge check as for worktrees decides its deletion.
+func (a *app) deleteWorkspace(w workspace) error {
+	var err error
+	if w.Clone {
+		err = a.run("clove", "-C", w.Main, "rm", "--keep-branch", "--", w.Name)
+	} else {
+		err = a.runGit(w.Main, "worktree", "remove", w.Path)
+	}
+	if err != nil {
+		return err
+	}
+	return a.runGit(w.Main, "branch", "-d", w.Name)
+}
+
 func (a *app) createSession(query string) (outcome, error) {
 	// Branch names here cannot contain @, so it separates the base revision.
 	name, base, _ := strings.Cut(query, "@")
@@ -1023,7 +1098,8 @@ func (a *app) createSession(query string) (outcome, error) {
 	if inside, err := a.git(a.dir, "rev-parse", "--is-inside-work-tree"); err != nil || inside != "true" {
 		return backToList, fmt.Errorf("the current pane is not in a Git worktree")
 	}
-	if _, err := a.git(a.dir, "rev-parse", "--verify", "--quiet", base+"^{commit}"); err != nil {
+	commit, err := a.git(a.dir, "rev-parse", "--verify", "--quiet", base+"^{commit}")
+	if err != nil {
 		return backToList, fmt.Errorf("unknown base revision: %s", base)
 	}
 	if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
@@ -1036,49 +1112,32 @@ func (a *app) createSession(query string) (outcome, error) {
 	if err != nil {
 		return backToList, err
 	}
-	path := managedPath(main, name)
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		return backToList, fmt.Errorf("worktree path already exists or is inaccessible: %s", path)
-	}
-	if err := a.excludeWorktrees(main); err != nil {
-		return backToList, err
-	}
-	if err := a.runGit(a.dir, "worktree", "add", "-b", name, path, base); err != nil {
-		return backToList, err
+	w := workspace{Path: managedPath(main, name), Main: main, Name: name}
+	switch tool := a.option("@pimux-worktree", "git"); tool {
+	case "git":
+	case "clove":
+		w.Clone = a.cloveManaged()
+	default:
+		return backToList, fmt.Errorf("unknown @pimux-worktree %q: use git or clove", tool)
 	}
 	result := closePopup
-	hook := filepath.Join(main, ".pi", "worktree-setup")
-	if info, err := os.Stat(hook); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
-		runHook := func(cmd *exec.Cmd) error {
-			cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = path, os.Stdin, a.out, a.errOut
-			cmd.Env = append(cmd.Env, "PWD="+path)
-			return cmd.Run()
+	if w.Clone {
+		// clove makes the clone outside the repository and runs the repo's setup steps itself.
+		if w.Path, err = a.newClone(name, commit); err != nil {
+			return backToList, err
 		}
-		err := runHook(a.command(hook, main))
-		if errors.Is(err, syscall.ENOEXEC) {
-			// Bash previously ran executable text hooks without a shebang.
-			err = runHook(a.command("bash", hook, main))
-		}
-		if err != nil {
-			if a.ctx.Err() != nil {
-				return backToList, a.ctx.Err()
-			}
-			fmt.Fprintf(a.errOut, "pimux: worktree setup hook failed; continuing with %s\n", path)
-			result = closeWithWarning
-		}
+	} else if result, err = a.addWorktree(w, base); err != nil {
+		return backToList, err
 	}
-	w := workspace{Path: path, Main: main, Name: name}
 	if err := a.setWorkspaceLock(w, true); err != nil {
 		return backToList, err
 	}
-	if err := a.run("tmux", "new-session", "-d", "-s", name, "-c", path, "--", "pi", "--name", name); err != nil {
+	if err := a.run("tmux", "new-session", "-d", "-s", name, "-c", w.Path, "--", "pi", "--name", name); err != nil {
 		// A setup hook may have opened another Pi or shell in the workspace.
 		// Fail closed rather than rolling its worktree out from under it.
 		if panes, queryErr := a.panes(); queryErr == nil && !workspaceInUse(w.Path, panes, "") {
 			if unlock := a.setWorkspaceLock(w, false); unlock == nil {
-				if cleanup := a.runGit(a.dir, "worktree", "remove", path); cleanup == nil {
-					_ = a.runGit(a.dir, "branch", "-d", name)
-				}
+				_ = a.deleteWorkspace(w)
 			}
 		}
 		return backToList, fmt.Errorf("could not create tmux session: %s: %w", name, err)
@@ -1204,7 +1263,8 @@ func (a *app) rows() (string, error) {
 			return "", err
 		}
 		for _, tree := range trees {
-			if !validName.MatchString(tree.Branch) || tree.Path != managedPath(main, tree.Branch) {
+			w, ok := managedTree(main, tree)
+			if !ok {
 				// Protect existing manual Pi panes too, and reconcile owned
 				// locks without listing unmanaged worktrees as stopped rows.
 				protected := tree.Locked && tree.LockReason == a.lockReason()
@@ -1225,7 +1285,6 @@ func (a *app) rows() (string, error) {
 			if info, err := os.Stat(tree.Path); err != nil || !info.IsDir() {
 				continue
 			}
-			w := workspace{Path: tree.Path, Main: main, Name: tree.Branch}
 			// Adopt sessions made before session-level associations existed.
 			for _, p := range panes {
 				if p.Workspace == "" && p.Session == w.Name && within(p.Path, w.Path) {

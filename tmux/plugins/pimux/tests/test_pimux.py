@@ -35,14 +35,17 @@ class AgentsTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pimux-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # macOS: /var is a symlink to /private/var
         self.repo = self.root / "repo with 'quotes'"
         self.repo.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         (self.bin / "pimux").symlink_to(BINARY)
         self.socket = str(self.root / "tmux.sock")
-        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
+        # The user's Git config may sign commits with a hardware key; tests never read it.
+        # Test-side Git keeps the original PATH, so stubs in bin only affect pimux.
+        self.git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.env = dict(self.git_env, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
                         TMPDIR=str(self.root), TEST_DIR=str(self.root), TEST_SOCKET=self.socket, REAL_TMUX=TMUX)
         for key in ("TMUX", "TMUX_PANE"):
             self.env.pop(key, None)
@@ -66,6 +69,34 @@ from pathlib import Path
 subprocess.check_call(["tmux", "set-option", "-p", "-t", os.environ["TMUX_PANE"], "@agent_name", "pi"])
 Path(os.environ["TEST_DIR"], "pi.json").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
 time.sleep(600)
+''')
+        # Never the real clove: a clone is a worktree at clones/<name>/<repo>, locked as clove does.
+        self.executable("clove", '''#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(os.environ["TEST_DIR"])
+with open(root / "clove.log", "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if args[0] == "-C":
+    os.chdir(args[1])
+    args = args[2:]
+if args[:2] == ["hook", "check"]:
+    print(json.dumps({"managed": bool(os.environ.get("CLOVE_MANAGED"))}))
+    sys.exit(0)
+common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True)
+main = Path(common.strip()).parent
+name = args[-1]
+path = root / "clones" / name / main.name
+if args[0] == "new":
+    base = args[args.index("--base") + 1]
+    subprocess.check_call(["git", "-C", str(main), "worktree", "add", "-q", "-b", name, str(path), base])
+    subprocess.check_call(["git", "-C", str(main), "worktree", "lock", "--reason",
+                           f"clove clone: remove it with `clove rm {name}`", str(path)])
+    print(json.dumps({"name": name, "path": str(path), "branch": name}))
+elif args[0] == "rm":
+    subprocess.check_call(["git", "-C", str(main), "worktree", "unlock", str(path)])
+    subprocess.check_call(["git", "-C", str(main), "worktree", "remove", "--force", str(path)])
 ''')
         self.executable("fzf", '''#!/usr/bin/env python3
 import json, os, sys
@@ -124,11 +155,11 @@ sys.exit(130)
 
     def git(self, *args, cwd=None):
         return subprocess.check_output(["git", "-C", str(cwd or self.repo), *args],
-                                       text=True, stderr=subprocess.STDOUT).strip()
+                                       env=self.git_env, text=True, stderr=subprocess.STDOUT).strip()
 
     def commit(self, message, cwd=None, date=None):
         when = ["--date=" + date] if date else []
-        env = dict(os.environ, GIT_COMMITTER_DATE=date) if date else None
+        env = dict(self.git_env, GIT_COMMITTER_DATE=date) if date else self.git_env
         return subprocess.check_output(["git", "-C", str(cwd or self.repo),
                                         "-c", "user.name=Test", "-c", "user.email=test@example.com",
                                         "commit", "-qm", message, "--allow-empty", *when],
@@ -463,7 +494,7 @@ sys.exit(130)
 
     def assert_git_removal_blocked(self, workspace):
         result = subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", str(workspace)],
-                                text=True, capture_output=True)
+                                env=self.git_env, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("locked", result.stderr)
         self.assertTrue(workspace.exists())
@@ -1468,6 +1499,62 @@ sys.exit(130)
         self.assertEqual(self.listed_ids(), [])
         # Back to the (now empty) list after removal, then Esc closed it.
         self.assertEqual((self.root / "picker-count").read_text(), "2")
+
+    def clove_calls(self):
+        path = self.root / "clove.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_worktree_setting_defaults_to_git_and_refuses_unknown_tools(self):
+        for value in (None, "git"):
+            with self.subTest(value=value):
+                if value:
+                    self.tmux("set-option", "-g", "@pimux-worktree", value)
+                name = f"task-{value}"
+                result = self.run_script("pimux-new.sh", name, CLOVE_MANAGED="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.worktree(name).is_dir())
+        self.tmux("set-option", "-g", "@pimux-worktree", "clvoe")
+        result = self.run_script("pimux-new.sh", "typo", CLOVE_MANAGED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown @pimux-worktree", result.stderr)
+        self.assertFalse(self.worktree("typo").exists())
+        self.assertEqual(self.clove_calls(), [])
+
+    def test_clove_repo_creates_a_clone_instead_of_a_worktree(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "clove")
+        hook = self.repo / ".pi" / "worktree-setup"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\ntouch hook-ran\n")
+        hook.chmod(0o755)
+        head = self.git("rev-parse", "HEAD")
+        result = self.run_script("pimux-new.sh", "task", CLOVE_MANAGED="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clone = self.root / "clones" / "task" / self.repo.name
+        self.assertEqual(self.wait_for_pi(), {"args": ["--name", "task"], "cwd": str(clone)})
+        self.assertIn(["-C", str(self.repo), "new", "--json", "--no-cd", "--no-fetch", "--base", head, "--", "task"],
+                      self.clove_calls())
+        self.assertFalse((clone / "hook-ran").exists())  # clove runs the repo's setup steps
+        self.assertFalse((self.repo / ".worktrees").exists())
+
+    def test_stopped_clone_with_ignored_deps_is_removed_through_clove(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "clove")
+        result = self.run_script("pimux-new.sh", "task", CLOVE_MANAGED="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for_pi()
+        self.tmux("kill-pane", "-t", self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}"))
+        clone = self.root / "clones" / "task" / self.repo.name
+        with open(self.repo / ".git" / "info" / "exclude", "a") as f:
+            f.write("deps/\n")
+        (clone / "deps").mkdir()
+        (clone / "deps" / "lib").write_text("")
+        self.assertEqual(self.listed_ids(), [str(clone)])
+        self.assertRegex(self.rows_text()[0], r"merged\s")
+        result = self.run_script("pimux-list.sh", "task", PICK=str(clone), KEY="ctrl-d", KEY_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(["-C", str(self.repo), "rm", "--keep-branch", "--", "task"], self.clove_calls())
+        self.assertFalse(clone.exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(self.listed_ids(), [])
 
     def test_remove_done_requires_confirmation_then_stops_and_removes(self):
         pane = self.create_task()

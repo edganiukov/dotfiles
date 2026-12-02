@@ -12,7 +12,10 @@ type worktree struct {
 	Path, Branch, LockReason string
 	Locked                   bool
 }
-type workspace struct{ Path, Main, Name string }
+type workspace struct {
+	Path, Main, Name string
+	Clone            bool
+}
 
 func parseWorktrees(text string) []worktree {
 	var result []worktree
@@ -55,3 +58,35 @@ func workspaceInUse(path string, panes []pane, except string) bool {
 const worktreesDir = ".worktrees"
 
 func managedPath(main, name string) string { return filepath.Join(main, worktreesDir, name) }
+
+// clove clones live outside the repository at <clone_root>/<name>/<repo>. clove keeps them
+// locked for their whole life, since Git alone cannot unmount or delete their disk image.
+const cloveLock = "clove clone:"
+
+func cloneName(main string, tree worktree) (string, bool) {
+	if !strings.HasPrefix(tree.LockReason, cloveLock) || filepath.Base(tree.Path) != filepath.Base(main) {
+		return "", false
+	}
+	return filepath.Base(filepath.Dir(tree.Path)), true
+}
+
+// A managed workspace is <main>/.worktrees/<name> or a clove clone, on branch <name>.
+func managedTree(main string, tree worktree) (workspace, bool) {
+	w := workspace{Path: tree.Path, Main: main, Name: tree.Branch}
+	if !validName.MatchString(tree.Branch) {
+		return w, false
+	}
+	if name, ok := cloneName(main, tree); ok {
+		w.Clone = true
+		return w, name == tree.Branch
+	}
+	return w, tree.Path == managedPath(main, tree.Branch)
+}
+
+// Ignored files in a clone are its warmed dependencies; `clove rm` keeps them in its trash.
+func (w workspace) statusArgs() []string {
+	if w.Clone {
+		return []string{"status", "--porcelain", "--untracked-files=all"}
+	}
+	return []string{"status", "--porcelain", "--untracked-files=all", "--ignored"}
+}

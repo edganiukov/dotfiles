@@ -30,6 +30,28 @@ func TestParseWorktrees(t *testing.T) {
 	}
 }
 
+func TestManagedTree(t *testing.T) {
+	main, clone := "/src/mono", "/src/mono.clove/task/mono"
+	lock := "clove clone: remove it with `clove rm task`"
+	for _, tc := range []struct {
+		tree     worktree
+		isClone  bool
+		expected bool
+	}{
+		{worktree{Path: main + "/.worktrees/task", Branch: "task"}, false, true},
+		{worktree{Path: main + "/.worktrees/task", Branch: "other"}, false, false},
+		{worktree{Path: clone, Branch: "task", Locked: true, LockReason: lock}, true, true},
+		{worktree{Path: clone, Branch: "other", Locked: true, LockReason: lock}, true, false},
+		{worktree{Path: clone, Branch: "task", Locked: true, LockReason: "pimux: /tmp/tmux-1/default"}, false, false},
+		{worktree{Path: "/src/other.clove/task/other", Branch: "task", Locked: true, LockReason: lock}, false, false},
+	} {
+		w, ok := managedTree(main, tc.tree)
+		if ok != tc.expected || w.Clone != tc.isClone {
+			t.Errorf("managedTree(%+v) = %+v, %v", tc.tree, w, ok)
+		}
+	}
+}
+
 func TestWithin(t *testing.T) {
 	for _, tc := range []struct {
 		path string
