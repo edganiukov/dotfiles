@@ -1,111 +1,99 @@
-# This is a demo config to showcase some of the most important commands.
-# It is meant to be changed and configured, as it is intentionally kept sparse.
-# For a (much) more advanced configuration example see my dotfiles:
-# https://github.com/FelixKratz/dotfiles
-
 PLUGIN_DIR="$CONFIG_DIR/plugins"
+source "$CONFIG_DIR/colors.sh"
 
-##### Bar Appearance #####
-# Configuring the general appearance of the bar.
-# These are only some of the options available. For all options see:
-# https://felixkratz.github.io/SketchyBar/config/bar
-# If you are looking for other colors, see the color picker:
-# https://felixkratz.github.io/SketchyBar/config/tricks#color-picker
+# Same font as the terminal, so the bar reads as part of it.
+FONT="Terminus (TTF):Medium:16.0"
 
+##### Bar #####
 # This bar covers the native macOS menu bar instead of replacing it:
 # - topmost=on puts it one window level above the menu bar.
 # - The menu bar must be set to never auto-hide (System Settings > Menu Bar).
 #   While auto-hidden, macOS keeps a window at this bar's level that ends up
 #   in front of it, taking its clicks and popping the menu bar up.
+# - The color must stay opaque, or the menu bar shows through.
 # Hiding this bar (cmd - b in skhdrc) uncovers the native menu bar.
 # height=34 is what macOS reserves for the menu bar on the built-in display,
 # so windows start exactly at this bar's bottom edge there.
-sketchybar --bar sticky=on topmost=on position=top height=34 blur_radius=10 color=0xff181818
+sketchybar --bar sticky=on topmost=on position=top height=34 color="$BG" \
+                 padding_left=12 padding_right=12
 
-##### Changing Defaults #####
-# We now change some default values, which are applied to all further items.
-# For a full list of all available item properties see:
-# https://felixkratz.github.io/SketchyBar/config/items
-
+# Items are plain text. An item's icon is a small ASCII glyph or caption, its
+# label is the value.
 default=(
-  padding_left=2
-  padding_right=2
-  icon.font="Hack Nerd Font:Bold:12.0"
-  label.font="Hack Nerd Font:Bold:12.0"
-  icon.color=0xffffffff
-  label.color=0xffffffff
-  background.padding_left=5
-  background.padding_right=5
-  icon.padding_left=5
-  icon.padding_right=5
-  label.padding_left=5
-  label.padding_right=5
+  icon.font="$FONT"
+  label.font="$FONT"
+  icon.color="$DIM"
+  label.color="$MID"
+  padding_left=0
+  padding_right=0
+  icon.padding_left=0
+  icon.padding_right=0
+  label.padding_left=0
+  label.padding_right=2 # with 0 the last glyph's right edge is cut off
 )
 sketchybar --default "${default[@]}"
 
-##### Adding Rift Workspace Indicators #####
-# Rift's virtual workspaces are not mission control spaces, so these are plain
-# items. Rift gives every display its own workspaces, so each display gets its
-# own set of tags, named space.<display>.<n>. Rift counts workspaces from 0.
+##### Left: workspaces, layout, front app #####
+# Rift gives every display its own workspaces, so each display gets its own
+# set of tags (space.<display>.<n>) and its own layout indicator. Rift counts
+# workspaces from 0. plugins/space.sh colors them: bright with an underline is
+# the active workspace, grey ones hold windows, dim ones are empty.
 
-sketchybar --add event rift_workspace_changed
+sketchybar --add event rift_changed
 
-SPACE_ICONS=("1" "2" "3" "4" "5" "6" "7" "8" "9")
 for d in 1 2
 do
-  for i in "${!SPACE_ICONS[@]}"
+  for i in 0 1 2 3 4 5 6 7 8
   do
-    sid="$(($i+1))"
-    space=(
+    tag=(
       display="$d"
-      icon="${SPACE_ICONS[i]}"
-      background.color=0x40ffffff
-      background.corner_radius=0
-      background.height=25
+      icon="$(($i+1))"
+      icon.padding_left=7
+      icon.padding_right=7
       label.drawing=off
+      background.color="$FG"
+      background.height=2
+      background.y_offset=-16
+      background.drawing=off
       click_script="$PLUGIN_DIR/space.sh $d $i"
     )
-    sketchybar --add item space."$d"."$sid" left --set space."$d"."$sid" "${space[@]}"
+    sketchybar --add item space."$d"."$(($i+1))" left \
+               --set space."$d"."$(($i+1))" "${tag[@]}"
   done
+
+  # dwm-style: []= is tiling, [n] is maximized with n windows in the pile.
+  sketchybar --add item layout."$d" left \
+             --set layout."$d" display="$d" icon.drawing=off label.color="$DIM" \
+                   label.padding_left=12 label.padding_right=12
 done
 
-# Hidden item that redraws every tag when rift triggers rift_workspace_changed
-# (see run_on_start in rift's config) or the displays change.
+# Hidden item that redraws the tags and layout indicators whenever rift
+# triggers rift_changed (see run_on_start in rift's config) or the displays
+# change.
 sketchybar --add item spaces left \
            --set spaces drawing=off updates=on script="$PLUGIN_DIR/space.sh" \
-           --subscribe spaces rift_workspace_changed display_change
+           --subscribe spaces rift_changed display_change
 
-##### Adding Left Items #####
-# We add some regular items to the left side of the bar, where
-# only the properties deviating from the current defaults need to be set
-
-sketchybar --add item chevron left \
-           --set chevron icon= label.drawing=off \
-           --add item front_app left \
+sketchybar --add item front_app left \
            --set front_app icon.drawing=off script="$PLUGIN_DIR/front_app.sh" \
            --subscribe front_app front_app_switched
 
-##### Adding Right Items #####
-# In the same way as the left items we can add items to the right side.
-# Additional position (e.g. center) are available, see:
-# https://felixkratz.github.io/SketchyBar/config/items#adding-items-to-sketchybar
-
-# Some items refresh on a fixed cycle, e.g. the clock runs its script once
-# every 10s. Other items respond to events they subscribe to, e.g. the
-# volume.sh script is only executed once an actual change in system audio
-# volume is registered. More info about the event system can be found here:
-# https://felixkratz.github.io/SketchyBar/config/events
+##### Right: keyboard layout, volume, battery, date and time #####
+# Added right to left. padding_left is the gap to the item before it.
 
 sketchybar --add item clock right \
-           --set clock update_freq=10 icon=  script="$PLUGIN_DIR/clock.sh" \
+           --set clock update_freq=10 padding_left=20 icon.color="$MID" \
+                 icon.padding_right=9 label.color="$FG" script="$PLUGIN_DIR/clock.sh" \
            --add item battery right \
-           --set battery update_freq=120 script="$PLUGIN_DIR/battery.sh" \
+           --set battery update_freq=120 padding_left=20 icon.padding_right=7 \
+                 script="$PLUGIN_DIR/battery.sh" \
            --subscribe battery system_woke power_source_change \
            --add item volume right \
-           --set volume script="$PLUGIN_DIR/volume.sh" \
+           --set volume padding_left=20 icon.padding_right=7 \
+                 script="$PLUGIN_DIR/volume.sh" \
            --subscribe volume volume_change \
            --add item keyboard right \
-           --set keyboard icon.drawing=off label.font="$FONT:Semibold:14.0" script="$PLUGIN_DIR/keyboard.sh" \
+           --set keyboard icon.drawing=off script="$PLUGIN_DIR/keyboard.sh" \
            --add event keyboard_change "AppleSelectedInputSourcesChangedNotification" \
            --subscribe keyboard keyboard_change
 

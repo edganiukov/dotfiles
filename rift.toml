@@ -5,11 +5,13 @@
 default_disable = false
 focus_follows_mouse = false
 mouse_follows_focus = false
-# Tell sketchybar to redraw its workspace indicators: on every workspace
-# switch, and once at startup in case sketchybar came up before rift.
+# Tell sketchybar to redraw its workspace tags: when the active workspace
+# changes, when windows open, close, move or change layout, and once at
+# startup in case sketchybar came up before rift.
 run_on_start = [
-  "rift-cli subscribe cli --event workspace_changed --command sh --args -c --args 'sketchybar --trigger rift_workspace_changed'",
-  "sketchybar --trigger rift_workspace_changed",
+  "rift-cli subscribe cli --event workspace_changed --command sh --args -c --args 'sketchybar --trigger rift_changed'",
+  "rift-cli subscribe cli --event windows_changed --command sh --args -c --args 'sketchybar --trigger rift_changed'",
+  "sketchybar --trigger rift_changed",
 ]
 
 [settings.layout]

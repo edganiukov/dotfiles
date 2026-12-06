@@ -20,13 +20,27 @@ if [ $# -eq 2 ]; then
   exit
 fi
 
-# Otherwise redraw: on each display, highlight its own active workspace.
+# Otherwise redraw each display's tags and layout indicator from its own
+# workspaces.
+source "$CONFIG_DIR/colors.sh"
+
 displays | while read -r d uuid; do
-  active="$(rift-cli query workspaces --display "$uuid" | jq -r '.[] | select(.is_active) | .index + 1')"
   args=()
-  for n in 1 2 3 4 5 6 7 8 9; do
-    [ "$n" = "$active" ] && drawing=on || drawing=off
-    args+=(--set "space.$d.$n" background.drawing="$drawing")
-  done
+  while read -r n active count mode; do
+    if [ "$active" = true ]; then
+      args+=(--set "space.$d.$n" icon.color="$FG" background.drawing=on)
+      case "$mode" in
+        bsp) layout="[]=" ;;
+        stack) layout="[$count]" ;;
+        *) layout="$mode" ;;
+      esac
+      args+=(--set "layout.$d" label="$layout")
+    elif [ "$count" -gt 0 ]; then
+      args+=(--set "space.$d.$n" icon.color="$MID" background.drawing=off)
+    else
+      args+=(--set "space.$d.$n" icon.color="$DIM" background.drawing=off)
+    fi
+  done < <(rift-cli query workspaces --display "$uuid" |
+           jq -r '.[] | "\(.index + 1) \(.is_active) \(.window_count) \(.layout_mode)"')
   sketchybar "${args[@]}"
 done
