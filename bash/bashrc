@@ -57,6 +57,7 @@ shopt -s histappend
 shopt -s checkwinsize
 
 # env
+export CDPATH=".:~:~/dev"
 export EDITOR=vim
 export CLICOLOR=YES
 

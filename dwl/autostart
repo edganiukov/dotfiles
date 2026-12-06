@@ -11,7 +11,7 @@ if [ "${DWL_NESTED:-0}" = 1 ]; then
 fi
 
 kanshi &
-wlsunset -l 47.38 -L 8.54 -T 7000 -t 3500 -g 0.9 &
+wlsunset -l 47.38 -L 8.54 -T 6000 -t 3500 -g 0.9 &
 dunst &
 swayidle -w \
     timeout 900 'swaylock -f -c 181818' \
