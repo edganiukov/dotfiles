@@ -1,0 +1,14 @@
+{
+  "policies": {
+    "Preferences": {
+      "browser.nova.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "browser.newtabpage.activity-stream.nova.enabled": {
+        "Value": false,
+        "Status": "locked"
+      }
+    }
+  }
+}

@@ -8,6 +8,8 @@ etc:
 	sudo install -Dm644 $(CWD)/etc/tlp.d/10-battery.conf /etc/tlp.d/10-battery.conf
 	sudo install -Dm644 $(CWD)/etc/systemd/logind.conf.d/10-lid.conf /etc/systemd/logind.conf.d/10-lid.conf
 	sudo install -Dm644 $(CWD)/etc/systemd/sleep.conf.d/10-suspend-then-hibernate.conf /etc/systemd/sleep.conf.d/10-suspend-then-hibernate.conf
+	# Turns off Firefox's Nova redesign; the macos target does the same with defaults.
+	sudo install -Dm644 $(CWD)/etc/firefox/policies/policies.json /etc/firefox/policies/policies.json
 
 bin:
 	mkdir -p $(HOME)/.local/bin
@@ -129,3 +131,26 @@ weechat:
 zathura:
 	mkdir $(HOME)/.config/zathura
 	ln -sf $(CWD)/zathurarc $(HOME)/.config/zathura/zathurarc
+
+macos:
+	mkdir -p $(HOME)/.config/rift
+	ln -sf $(CWD)/rift.toml $(HOME)/.config/rift/config.toml
+	ln -sf $(CWD)/skhdrc $(HOME)/.skhdrc
+	ln -sfn $(CWD)/sketchybar $(HOME)/.config/sketchybar
+	mkdir -p $(HOME)/.config/tinycast
+	ln -sf $(CWD)/tinycast.json $(HOME)/.config/tinycast/settings.json
+	defaults write com.abueammar.tinycast settingsFileEnabled -bool true
+	# Tinycast takes cmd+r, so turn off Spotlight's shortcut (symbolic hotkey 64) for it.
+	defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 64 \
+		'<dict><key>enabled</key><false/><key>value</key><dict><key>parameters</key><array><integer>114</integer><integer>15</integer><integer>1048576</integer></array><key>type</key><string>standard</string></dict></dict>'
+	/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
+	# Firefox 162 locks the Nova prefs on, so only a policy can turn the redesign off.
+	defaults write org.mozilla.firefox EnterprisePoliciesEnabled -bool true
+	defaults write org.mozilla.firefox Preferences__browser.nova.enabled__Value -bool false
+	defaults write org.mozilla.firefox Preferences__browser.nova.enabled__Status -string locked
+	defaults write org.mozilla.firefox Preferences__browser.newtabpage.activity-stream.nova.enabled__Value -bool false
+	defaults write org.mozilla.firefox Preferences__browser.newtabpage.activity-stream.nova.enabled__Status -string locked
+
+sqli:
+	ln -sf $(CWD)/sqli $(HOME)/.config/sqli
+
