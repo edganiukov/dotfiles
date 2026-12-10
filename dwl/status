@@ -3,75 +3,60 @@
 interval=1
 battery=$(find /sys/class/power_supply -maxdepth 1 -name 'BAT*' -print -quit)
 wifi_interface="wlp192s0"
-kbd_name="Aurora Lily58"
-kbd_interval=60
 
+# dwl's bar draws the text after each of these bytes in that color of its
+# palette (barcolors in dwl's config.def.h). Brightness is the only signal:
+# the brighter something is, the more it matters now. Items are a dim caption
+# followed by a grey value, red when they need attention.
+FG=$(printf '\001')    # where you are: the time
+MID=$(printf '\002')   # worth reading: values
+DIM=$(printf '\003')   # background: captions
+ALERT=$(printf '\004') # needs attention: low battery, muted
+
+# Anything but the usual layout is bright, so it is noticed before typing.
 get_layout() {
     for led in /sys/class/leds/input*::capslock/brightness; do
         [ -r "$led" ] || continue
         [ "$(cat "$led")" = 1 ] && {
-            echo ua
+            echo "${FG}UA"
             return
         }
     done
-    echo us
+    echo "${MID}US"
 }
 
+# [+] on AC power, [=] on battery, a red [!] when the battery is running low.
 get_battery() {
-    if [ -n "$battery" ]; then
-        capacity=$(cat "$battery/capacity" 2>/dev/null)
-        state=$(cat "$battery/status" 2>/dev/null)
-        case "$state" in
-            Charging)            symbol=+ ;;
-            Discharging)         symbol=- ;;
-            'Not charging'|Full) symbol='~' ;;
-            *)                   symbol='?' ;;
-        esac
-        printf '%s%s%%\n' "$symbol" "$capacity"
+    [ -n "$battery" ] || {
+        echo "${DIM}no battery"
+        return
+    }
+    capacity=$(cat "$battery/capacity" 2>/dev/null) || return
+    if [ "$(cat "$battery/status" 2>/dev/null)" != Discharging ]; then
+        echo "${DIM}[+] ${MID}$capacity%"
+    elif [ "$capacity" -le 10 ]; then
+        echo "${ALERT}[!] $capacity%"
     else
-        echo 'no battery'
+        echo "${DIM}[=] ${MID}$capacity%"
     fi
 }
 
-# Battery levels of the Bluetooth keyboard read from its Battery Services
-# over D-Bus, e.g. "kb 30/71%" for the left/right halves. Prints nothing
-# when the keyboard is not connected. ZMK reports 0 for a disconnected
-# (e.g. sleeping) split half, so that is shown as "-" instead.
-get_kbd_battery() {
-    addr=$(bluetoothctl devices Connected 2>/dev/null |
-        awk -v name="$kbd_name" '$1 == "Device" && substr($0, 26) == name { print $2; exit }')
-    [ -n "$addr" ] || return
-    dev=/org/bluez/hci0/dev_$(printf '%s' "$addr" | tr : _)
-    levels=
-    for char in $(busctl --system --list tree org.bluez 2>/dev/null |
-        grep -E "^$dev/service[0-9a-f]+/char[0-9a-f]+\$"); do
-        busctl --system --timeout=2 get-property org.bluez "$char" \
-            org.bluez.GattCharacteristic1 UUID 2>/dev/null |
-            grep -q '"00002a19-' || continue
-        level=$(busctl --system --timeout=2 call org.bluez "$char" \
-            org.bluez.GattCharacteristic1 ReadValue 'a{sv}' 0 2>/dev/null |
-            awk '{ print $3 }')
-        [ -n "$level" ] || continue
-        [ -n "$levels" ] && [ "$level" = 0 ] && level=-
-        levels="${levels:+$levels/}$level"
-    done
-    [ -n "$levels" ] && printf 'kb %s%%\n' "$levels"
-}
-
+# <) is a speaker; muted is a red <x with no value.
 get_volume() {
     state=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null) || {
-        echo '?'
+        echo "${DIM}<) ${MID}?"
         return
     }
     level=$(printf '%s\n' "$state" | awk '{ printf "%.0f", $2 * 100 }')
     case "$state" in
-        *'[MUTED]'*) printf '%s%%M\n' "$level" ;;
-        *)           printf '%s%%\n' "$level" ;;
+        *'[MUTED]'*) echo "${ALERT}<x" ;;
+        *)           echo "${DIM}<) ${MID}$level%" ;;
     esac
 }
 
+# .:| is signal bars, followed by the network and its signal strength.
 get_wifi() {
-    iw dev "$wifi_interface" link 2>/dev/null | awk '
+    link=$(iw dev "$wifi_interface" link 2>/dev/null | awk '
         /^[[:space:]]*SSID: / {
             sub(/^[[:space:]]*SSID: /, "")
             ssid = $0
@@ -82,29 +67,24 @@ get_wifi() {
             found_rssi = 1
         }
         END {
-            if (!found_ssid || !found_rssi) {
-                print "# n/a:n/a%"
+            if (!found_ssid || !found_rssi)
                 exit
-            }
             if (rssi >= -50)
                 percent = 100
             else if (rssi <= -100)
                 percent = 0
             else
                 percent = 2 * (rssi + 100)
-            printf "# %s:%.0f%%\n", ssid, percent
+            printf "%s:%.0f%%\n", ssid, percent
         }
-    '
+    ')
+    printf '%s.:| %s%s\n' "$DIM" "$MID" "${link:-n/a}"
 }
 
-kbd=
-tick=0
 while true; do
-    # The keyboard battery changes slowly and reading it costs BLE traffic
-    [ $((tick % kbd_interval)) -eq 0 ] && kbd=$(get_kbd_battery)
-    tick=$((tick + 1))
-    printf '%s < Þ %s < %s%s < %s < %s\n' \
-        "$(get_layout)" "$(get_volume)" "${kbd:+$kbd < }" "$(get_battery)" \
-        "$(get_wifi)" "$(date +'%a %d %b %R')" || exit 0
+    # The date is the caption, the time is the value.
+    printf '%s   %s   %s   %s   %s\n' \
+        "$(get_layout)" "$(get_volume)" "$(get_battery)" \
+        "$(get_wifi)" "$(date "+${MID}%a %-d %b ${FG}%H:%M")" || exit 0
     sleep "$interval"
 done
