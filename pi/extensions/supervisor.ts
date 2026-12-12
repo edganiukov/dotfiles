@@ -1,8 +1,10 @@
 /**
  * Supervisor Extension
  *
- * Every session runs as a supervisor: it talks to the user, reads code to
- * gather context, and hands every change to a worker through `delegate`.
+ * Every session runs as a supervisor: it talks to the user and uses its own
+ * tools (read, search, bash, codemode, MCP and other tools) for lookups and
+ * quick actions, and hands coding and long-running work (monitoring, waiting
+ * on a process) to a worker through `delegate`.
  * The worker is a separate `pi` process with the normal tools and none of
  * this conversation, so the supervisor has to put all it needs in the task.
  *
@@ -19,8 +21,8 @@
  * waits for the worker and returns its report instead.
  *
  * Running workers are listed below the editor (no footer status). alt+w opens
- * a live view of the running worker (or the last one): ←/→ switch between this
- * session's workers, x stops the viewed worker, Esc closes the view.
+ * a list of this session's workers: Enter opens the selected worker's live
+ * transcript (Esc goes back to the list), x stops a worker, Esc closes.
  */
 
 import { spawn } from "node:child_process";
@@ -44,9 +46,7 @@ import {
 	type Component,
 	fuzzyFilter,
 	Input,
-	Key,
 	Markdown,
-	matchesKey,
 	SelectList,
 	type SettingItem,
 	SettingsList,
@@ -60,9 +60,9 @@ import { Type } from "typebox";
 
 // Set in the worker's environment so this extension stays out of its way.
 const WORKER_ENV = "PI_SUPERVISOR_WORKER";
-// The supervisor only reads; anything that changes state goes through a worker.
-const WORKER_ONLY_TOOLS = ["bash", "edit", "write"];
-const SUPERVISOR_TOOLS = ["read", "grep", "find", "ls", "delegate"];
+// The supervisor reads and runs quick commands; file edits go through a worker.
+const WORKER_ONLY_TOOLS = ["edit", "write"];
+const SUPERVISOR_TOOLS = ["read", "bash", "grep", "find", "ls", "delegate"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 // Explicit CLI choices win over the saved supervisor defaults.
 const MODEL_FLAGS = ["--model", "--models", "--thinking"];
@@ -77,6 +77,7 @@ const REPORT_LIMITS = { maxBytes: 16 * 1024, maxLines: 400 };
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about.
 Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs.
+For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.`;
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
@@ -297,7 +298,7 @@ export default function (pi: ExtensionAPI) {
 								const line = parts.filter(Boolean).join(" · ");
 								return truncateToWidth(` ${theme.fg("accent", "●")} ${theme.fg("muted", line)}`, width);
 							}),
-						truncateToWidth(theme.fg("dim", `   ${VIEW_SHORTCUT} to view workers`), width),
+						truncateToWidth(theme.fg("dim", `   ${VIEW_SHORTCUT} workers`), width),
 					],
 					invalidate() {},
 				};
@@ -306,22 +307,19 @@ export default function (pi: ExtensionAPI) {
 		);
 	}
 
-	// Full-screen live transcript of one worker run; closing it leaves the worker alone, x stops it.
+	// Full-screen live transcript of one worker run; leaving it leaves the worker alone, x stops it.
 	function workerView(
 		tui: TUI,
 		theme: Theme,
 		keybindings: KeybindingsManager,
-		done: () => void,
-		initial: WorkerRun,
-	): Component & { dispose(): void } {
-		let run = initial;
+		back: () => void,
+		run: WorkerRun,
+	): Component {
 		let top = 0;
 		let follow = true;
 		let page = 1;
 		let maxTop = 0;
 		let cache = new WeakMap<Entry, { width: number; lines: string[] }>();
-		// Keep the elapsed time moving while the worker is quiet (e.g. a long command).
-		const timer = setInterval(() => run.status === "running" && tui.requestRender(), 1000);
 
 		const entryLines = (entry: Entry, width: number): string[] => {
 			const cached = cache.get(entry);
@@ -348,11 +346,6 @@ export default function (pi: ExtensionAPI) {
 			follow = top >= maxTop;
 		};
 
-		const switchRun = (delta: number) => {
-			run = runs[(runs.indexOf(run) + delta + runs.length) % runs.length] ?? run;
-			follow = true;
-		};
-
 		return {
 			// PageUp/PageDown scroll this view instead of the fullscreen transcript.
 			capturesViewportInput: true,
@@ -366,7 +359,6 @@ export default function (pi: ExtensionAPI) {
 					`${run.turns} turns`,
 					`$${run.cost.toFixed(3)}`,
 					elapsed(run),
-					theme.fg("dim", `${runs.indexOf(run) + 1}/${runs.length}`),
 				].join(theme.fg("dim", " · "));
 				const body = [
 					theme.fg("muted", "Task"),
@@ -380,7 +372,7 @@ export default function (pi: ExtensionAPI) {
 				top = follow ? maxTop : Math.min(top, maxTop);
 				const visible = body.slice(top, top + page);
 				while (visible.length < page) visible.push("");
-				const hint = `↑↓ scroll · pgup/pgdn page · ←→ switch worker · x stop worker · esc close · ${follow ? "following" : "scrolled"}`;
+				const hint = `↑↓ scroll · pgup/pgdn page · x stop worker · esc back · ${follow ? "following" : "scrolled"}`;
 				const rule = theme.fg("border", "─".repeat(inner));
 				// Pad every line so the overlay fully covers the chat underneath.
 				return [header, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
@@ -388,10 +380,8 @@ export default function (pi: ExtensionAPI) {
 				);
 			},
 			handleInput(data: string) {
-				if (keybindings.matches(data, "tui.select.cancel")) return done();
-				if (matchesKey(data, Key.left)) switchRun(-1);
-				else if (matchesKey(data, Key.right) || matchesKey(data, Key.tab)) switchRun(1);
-				else if (data === "x") run.stop?.();
+				if (keybindings.matches(data, "tui.select.cancel")) return back();
+				if (data === "x") run.stop?.();
 				else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
 				else if (keybindings.matches(data, "tui.select.down")) scroll(1);
 				else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
@@ -402,6 +392,82 @@ export default function (pi: ExtensionAPI) {
 			invalidate() {
 				cache = new WeakMap();
 			},
+		};
+	}
+
+	// Full-screen list of this session's workers, newest first; Enter opens the selected one's live view.
+	function workerList(
+		tui: TUI,
+		theme: Theme,
+		keybindings: KeybindingsManager,
+		done: () => void,
+	): Component & { dispose(): void } {
+		let selected = runs.findLast((run) => run.status === "running") ?? runs.at(-1);
+		let view: Component | undefined;
+		let top = 0;
+		// Keep elapsed times moving while workers are quiet (e.g. a long command).
+		const timer = setInterval(() => runs.some((run) => run.status === "running") && tui.requestRender(), 1000);
+		const shown = () => [...runs].reverse();
+
+		const move = (delta: number) => {
+			const list = shown();
+			const index = selected ? list.indexOf(selected) : -1;
+			selected = list[Math.max(0, Math.min(list.length - 1, index + delta))] ?? selected;
+		};
+
+		const row = (run: WorkerRun, width: number) => {
+			const current = run === selected;
+			const task = clean(run.task).trim().split("\n")[0];
+			const stats = [run.worker, `${run.turns} turns`, `$${run.cost.toFixed(3)}`, elapsed(run), task].join(" · ");
+			const line = [
+				current ? theme.fg("accent", "→") : " ",
+				theme.fg(STATUS_COLOR[run.status], run.status.padEnd(7)),
+				current ? theme.fg("accent", theme.bold(`#${run.id}`)) : `#${run.id}`,
+				current ? stats : theme.fg("muted", stats),
+			].join(" ");
+			return truncateToWidth(line, width);
+		};
+
+		return {
+			capturesViewportInput: true,
+			render(width: number): string[] {
+				if (view) return view.render(width);
+				const height = Math.max(5, tui.terminal.rows);
+				const inner = Math.max(1, width - 2);
+				const list = shown();
+				// Old runs get pruned (MAX_RUNS); fall back to the newest.
+				if (!selected || !list.includes(selected)) selected = list[0];
+				const page = height - 4;
+				const index = selected ? list.indexOf(selected) : 0;
+				top = Math.max(0, index - page + 1, Math.min(top, index));
+				const visible = list.slice(top, top + page).map((run) => row(run, inner));
+				while (visible.length < page) visible.push("");
+				const title = theme.fg("accent", theme.bold("Workers"));
+				const hint = "↑↓ select · enter view · x stop worker · esc close";
+				const rule = theme.fg("border", "─".repeat(inner));
+				// Pad every line so the overlay fully covers the chat underneath.
+				return [title, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
+					truncateToWidth(` ${line}`, width, "…", true),
+				);
+			},
+			handleInput(data: string) {
+				if (view) return view.handleInput?.(data);
+				if (keybindings.matches(data, "tui.select.cancel")) return done();
+				if (keybindings.matches(data, "tui.select.up")) move(-1);
+				else if (keybindings.matches(data, "tui.select.down")) move(1);
+				else if (keybindings.matches(data, "tui.select.confirm") && selected) {
+					const back = () => {
+						view = undefined;
+						tui.requestRender();
+					};
+					view = workerView(tui, theme, keybindings, back, selected);
+				} else if (data === "x" && selected?.status === "running") selected.stop?.();
+				else return;
+				tui.requestRender();
+			},
+			invalidate() {
+				view?.invalidate();
+			},
 			dispose() {
 				clearInterval(timer);
 			},
@@ -409,13 +475,12 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function openView(ctx: ExtensionContext) {
-		const run = runs.findLast((candidate) => candidate.status === "running") ?? runs.at(-1);
-		if (!run) {
+		if (!runs.length) {
 			ctx.ui.notify("No workers have run in this session yet", "info");
 			return;
 		}
 		await ctx.ui.custom<void>(
-			(tui, theme, keybindings, done) => workerView(tui, theme, keybindings, done, run),
+			(tui, theme, keybindings, done) => workerList(tui, theme, keybindings, done),
 			{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", row: 0, col: 0 } },
 		);
 	}
@@ -433,7 +498,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerShortcut(VIEW_SHORTCUT, {
-		description: "Show the live view of delegate workers",
+		description: "List delegate workers and their live transcripts",
 		handler: (ctx) => openView(ctx),
 	});
 
@@ -708,13 +773,14 @@ export default function (pi: ExtensionAPI) {
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Start a worker agent in the background: a separate pi process that can read, edit and write files and run commands. " +
+			"Start a worker agent in the background for coding or long-running work (monitoring, waiting on a process): a separate pi process that can read, edit and write files and run commands. " +
 			"Returns immediately; the worker's report arrives later as a message. " +
 			"The worker sees none of this conversation, so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent on a self-contained task (edit files, run commands); its report arrives later as a message",
+			"Start a background worker agent for coding or long-running work (monitoring, waiting on a process); its report arrives later as a message",
 		promptGuidelines: [
-			"You are the supervisor in this session: you talk with the user, investigate with read-only tools, and use delegate for every change to files or the system and for running commands.",
+			"You are the supervisor in this session: you talk with the user and use your own tools directly (read, search, bash for quick commands, codemode, MCP and other tools) for lookups and quick actions; use delegate for coding (editing files, multi-step changes, builds and test runs, debugging) and for long-running work such as monitoring something or waiting on a process.",
+			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); never edit files with bash, use delegate for that.",
 			"Clarify ambiguous requests with the user before calling delegate.",
 			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints, and how to verify the result.",
 			"For reviews or verification with delegate, describe what to check, not your conclusion.",
