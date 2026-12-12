@@ -20,6 +20,7 @@
   "steeringMode": "all",
   "quietStartup": false,
   "enableSkillCommands": true,
+  "defaultTools": ["+codemode"],
   "treeFilterMode": "default",
   "enableInstallTelemetry": false,
   "terminal": {

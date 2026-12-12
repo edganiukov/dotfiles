@@ -539,6 +539,9 @@ export default function (pi: ExtensionAPI) {
 		}),
 		// Two workers editing the same tree at once would trip over each other.
 		executionMode: "sequential",
+		// Not callable from other tools: a codemode script calling delegate would bypass
+		// sequential execution and hide the delegate calls from the transcript.
+		exposure: "model-only",
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const { model, thinking } = workerSettings(ctx);
