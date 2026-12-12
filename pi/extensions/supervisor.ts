@@ -11,13 +11,21 @@
  * the current session right away and to new sessions started without
  * --model/--models/--thinking; unset worker fields mean "same as supervisor".
  *
- * Running workers are listed below the editor. alt+w opens a live view of the
- * running worker (or the last one): ←/→ switch between this session's
- * workers, Esc closes the view without stopping anything.
+ * Workers run in the background: delegate returns right away, so the
+ * supervisor keeps talking with the user, and up to MAX_RUNNING workers run at
+ * once. Each report comes back as a "worker-report" message; only the last
+ * running worker's report starts a supervisor turn, so a batch costs one turn.
+ * Without a UI (print/json mode) pi would exit and kill them, so delegate
+ * waits for the worker and returns its report instead.
+ *
+ * Running workers are listed below the editor (no footer status). alt+w opens
+ * a live view of the running worker (or the last one): ←/→ switch between this
+ * session's workers, x stops the viewed worker, Esc closes the view.
  */
 
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -32,8 +40,8 @@ import {
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import {
+	Box,
 	type Component,
-	Container,
 	fuzzyFilter,
 	Input,
 	Key,
@@ -62,9 +70,13 @@ const SAME = "same as supervisor";
 const VIEW_SHORTCUT = "alt+w";
 const WIDGET = "supervisor-workers";
 const MAX_RUNS = 20;
+const MAX_RUNNING = 4;
+const REPORT = "worker-report";
+// Reports stay in the supervisor's context for the rest of the session.
+const REPORT_LIMITS = { maxBytes: 16 * 1024, maxLines: 400 };
 
-const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions.
-Do the task completely, then reply with a short report: what you changed (files), how you verified it, and anything left unresolved.
+const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about.
+Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.`;
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
@@ -79,15 +91,21 @@ interface Config {
 	worker?: ModelSettings;
 }
 
-interface DelegateDetails {
+type RunStatus = "running" | "done" | "failed" | "aborted";
+
+// delegate's tool result details.
+interface StartDetails {
+	id: number;
 	worker: string;
-	turns: number;
-	cost: number;
-	activity: string[];
-	output?: string;
 }
 
-type RunStatus = "running" | "done" | "failed" | "aborted";
+// Details of a worker-report message, for its renderer.
+interface ReportDetails extends StartDetails {
+	status: RunStatus;
+	turns: number;
+	cost: number;
+	report: string;
+}
 
 // One transcript item: assistant text (error = failed turn), a tool call or a tool result.
 interface Entry {
@@ -101,13 +119,16 @@ interface Entry {
 interface WorkerRun {
 	id: number;
 	task: string;
-	details: DelegateDetails;
+	worker: string;
+	turns: number;
+	cost: number;
 	status: RunStatus;
 	start: number;
 	end?: number;
 	transcript: Entry[];
 	streaming: string;
 	activity?: string;
+	stop?: () => void;
 }
 
 const STATUS_COLOR = { running: "accent", done: "success", failed: "error", aborted: "warning" } as const;
@@ -230,6 +251,8 @@ export default function (pi: ExtensionAPI) {
 
 	const runs: WorkerRun[] = [];
 	let runCount = 0;
+	// Reports sent after shutdown would land in a torn-down (or the next) session.
+	let shutdown = false;
 	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
 	let liveTui: TUI | undefined;
 
@@ -237,16 +260,6 @@ export default function (pi: ExtensionAPI) {
 		const { worker = {} } = loadConfig();
 		const model = worker.model ?? (ctx.model ? modelName(ctx.model) : undefined);
 		return { model, thinking: worker.thinking ?? pi.getThinkingLevel() };
-	}
-
-	function updateStatus(ctx: ExtensionContext) {
-		const { worker = {} } = loadConfig();
-		ctx.ui.setStatus(
-			"supervisor",
-			worker.model || worker.thinking
-				? `worker: ${worker.model ?? "same model"}:${worker.thinking ?? "same thinking"}`
-				: "worker: same as supervisor",
-		);
 	}
 
 	async function applySupervisorDefaults(ctx: ExtensionContext) {
@@ -276,9 +289,9 @@ export default function (pi: ExtensionAPI) {
 							.map((run) => {
 								const parts = [
 									`worker #${run.id}`,
-									run.details.worker,
-									`${run.details.turns} turns`,
-									`$${run.details.cost.toFixed(3)}`,
+									run.worker,
+									`${run.turns} turns`,
+									`$${run.cost.toFixed(3)}`,
 									run.activity && `→ ${run.activity}`,
 								];
 								const line = parts.filter(Boolean).join(" · ");
@@ -293,7 +306,7 @@ export default function (pi: ExtensionAPI) {
 		);
 	}
 
-	// Full-screen live transcript of one worker run; closing it leaves the worker alone.
+	// Full-screen live transcript of one worker run; closing it leaves the worker alone, x stops it.
 	function workerView(
 		tui: TUI,
 		theme: Theme,
@@ -348,10 +361,10 @@ export default function (pi: ExtensionAPI) {
 				const inner = Math.max(1, width - 2);
 				const header = [
 					theme.fg("accent", theme.bold(`worker #${run.id}`)),
-					run.details.worker,
+					run.worker,
 					theme.fg(STATUS_COLOR[run.status], run.status),
-					`${run.details.turns} turns`,
-					`$${run.details.cost.toFixed(3)}`,
+					`${run.turns} turns`,
+					`$${run.cost.toFixed(3)}`,
 					elapsed(run),
 					theme.fg("dim", `${runs.indexOf(run) + 1}/${runs.length}`),
 				].join(theme.fg("dim", " · "));
@@ -367,7 +380,7 @@ export default function (pi: ExtensionAPI) {
 				top = follow ? maxTop : Math.min(top, maxTop);
 				const visible = body.slice(top, top + page);
 				while (visible.length < page) visible.push("");
-				const hint = `↑↓ scroll · pgup/pgdn page · ←→ switch worker · esc close · ${follow ? "following" : "scrolled"}`;
+				const hint = `↑↓ scroll · pgup/pgdn page · ←→ switch worker · x stop worker · esc close · ${follow ? "following" : "scrolled"}`;
 				const rule = theme.fg("border", "─".repeat(inner));
 				// Pad every line so the overlay fully covers the chat underneath.
 				return [header, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
@@ -378,6 +391,7 @@ export default function (pi: ExtensionAPI) {
 				if (keybindings.matches(data, "tui.select.cancel")) return done();
 				if (matchesKey(data, Key.left)) switchRun(-1);
 				else if (matchesKey(data, Key.right) || matchesKey(data, Key.tab)) switchRun(1);
+				else if (data === "x") run.stop?.();
 				else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
 				else if (keybindings.matches(data, "tui.select.down")) scroll(1);
 				else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
@@ -411,7 +425,11 @@ export default function (pi: ExtensionAPI) {
 		pi.setActiveTools([...new Set([...kept, ...SUPERVISOR_TOOLS])]);
 		const explicit = process.argv.some((arg) => MODEL_FLAGS.includes(arg.split("=")[0]));
 		if ((event.reason === "startup" || event.reason === "new") && !explicit) await applySupervisorDefaults(ctx);
-		updateStatus(ctx);
+	});
+
+	pi.on("session_shutdown", () => {
+		shutdown = true;
+		for (const run of runs) if (run.status === "running") run.stop?.();
 	});
 
 	pi.registerShortcut(VIEW_SHORTCUT, {
@@ -487,7 +505,6 @@ export default function (pi: ExtensionAPI) {
 						saveSetting("supervisor", "thinking", pi.getThinkingLevel());
 					} else {
 						saveSetting("worker", id === "worker-model" ? "model" : "thinking", value === SAME ? undefined : value);
-						updateStatus(ctx);
 					}
 					tui.requestRender();
 				};
@@ -519,180 +536,240 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Caps a report for the supervisor's context; the full text goes to a temp file it can read.
+	function capReport(run: WorkerRun, report: string): string {
+		const cut = truncateHead(report, REPORT_LIMITS);
+		if (!cut.truncated) return report;
+		const path = join(tmpdir(), `pi-worker-${run.id}-${Date.now()}.md`);
+		writeFileSync(path, report);
+		return `${cut.content}\n\n[Report truncated; full report: ${path}]`;
+	}
+
+	// Spawns a worker; `finished` resolves with its capped report once it exits.
+	function startWorker(ctx: ExtensionContext, task: string, model: string, thinking: string) {
+		let last: AssistantMessage | undefined;
+		let stderr = "";
+		let aborted = false;
+
+		const run: WorkerRun = {
+			id: ++runCount,
+			task,
+			worker: `${model}:${thinking}`,
+			turns: 0,
+			cost: 0,
+			status: "running",
+			start: Date.now(),
+			transcript: [],
+			streaming: "",
+		};
+		runs.push(run);
+		// Drop the oldest finished run: running ones must stay visible and stoppable.
+		const old = runs.findIndex((candidate) => candidate.status !== "running");
+		if (runs.length > MAX_RUNS && old >= 0) runs.splice(old, 1);
+		showWidget(ctx);
+
+		const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
+		// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
+		delete env.TMUX;
+		delete env.TMUX_PANE;
+
+		const [command, args] = piCommand([
+			"--mode", "json", "-p", "--no-session",
+			"--model", model,
+			"--thinking", thinking,
+			"--append-system-prompt", WORKER_PROMPT,
+		]);
+
+		const handleLine = (line: string) => {
+			let event: any;
+			try {
+				event = JSON.parse(line);
+			} catch {
+				return;
+			}
+			// Transcript for the widget and the live view.
+			const assistant = event.message?.role === "assistant";
+			if (event.type === "message_start" && assistant) {
+				run.streaming = "";
+			} else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
+				run.streaming += event.assistantMessageEvent.delta;
+			} else if (event.type === "tool_execution_start") {
+				run.activity = callPreview(event.toolName, event.args);
+				run.transcript.push({ kind: "call", text: run.activity });
+			} else if (event.type === "tool_execution_end") {
+				const text = resultPreview(event.result);
+				run.transcript.push({ kind: "result", tool: event.toolName, error: Boolean(event.isError), text });
+			} else if (event.type === "message_end" && assistant) {
+				run.streaming = "";
+				const text = clean(assistantText(event.message));
+				if (text) run.transcript.push({ kind: "text", text });
+				const error = event.message.errorMessage;
+				if (error) run.transcript.push({ kind: "text", text: clean(error), error: true });
+			} else {
+				return;
+			}
+			// Renders are deferred, so this also covers the turn and cost updates below.
+			liveTui?.requestRender();
+
+			if (event.type !== "message_end" || !assistant) return;
+
+			const message = event.message as AssistantMessage;
+			last = message;
+			run.turns++;
+			run.cost += message.usage.cost.total;
+			pi.appendUsage({
+				kind: "subagent",
+				provider: message.provider,
+				model: message.model,
+				usage: message.usage,
+				note: "worker",
+			});
+		};
+
+		const finished = new Promise<number | null>((resolve, reject) => {
+			// The task goes through stdin: no argument size limit and no @file expansion.
+			const proc = spawn(command, args, { cwd: ctx.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+			let buffer = "";
+			proc.stdout.setEncoding("utf8");
+			proc.stdout.on("data", (chunk: string) => {
+				const lines = (buffer + chunk).split("\n");
+				buffer = lines.pop() ?? "";
+				lines.forEach(handleLine);
+			});
+			proc.stderr.on("data", (chunk) => {
+				stderr += chunk;
+			});
+			proc.on("error", reject);
+			proc.on("close", (exitCode) => {
+				if (buffer.trim()) handleLine(buffer);
+				resolve(exitCode);
+			});
+			run.stop = () => {
+				aborted = true;
+				proc.kill("SIGTERM");
+			};
+			// A worker that dies before reading stdin must not crash pi with EPIPE.
+			proc.stdin.on("error", () => {});
+			proc.stdin.end(task);
+		}).then(
+			(code) => {
+				const output = last ? assistantText(last) : "";
+				const failed = aborted || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
+				run.status = aborted ? "aborted" : failed ? "failed" : "done";
+				return failed
+					? [
+							aborted ? "Worker was aborted." : code !== 0 ? `Worker exited with code ${code}.` : "Worker failed.",
+							last?.errorMessage,
+							stderr.trim().slice(-2000),
+							output && `Last output:\n${output}`,
+						]
+							.filter(Boolean)
+							.join("\n\n")
+					: output || "(worker returned no output)";
+			},
+			(error) => {
+				run.status = "failed";
+				return `Worker failed.\n\n${error instanceof Error ? error.message : String(error)}`;
+			},
+		).then((report) => {
+			run.end = Date.now();
+			showWidget(ctx);
+			liveTui?.requestRender();
+			return capReport(run, report);
+		});
+		return { run, finished };
+	}
+
+	pi.registerMessageRenderer(REPORT, (message, options, theme) => {
+		const details = message.details as ReportDetails;
+		const box = new Box(options.outputPad, 1, (text) => theme.bg("customMessageBg", text));
+		const stats = [
+			`worker #${details.id}`,
+			details.worker,
+			theme.fg(STATUS_COLOR[details.status], details.status),
+			`${details.turns} turns`,
+			`$${details.cost.toFixed(3)}`,
+		].join(" · ");
+		box.addChild(new Text(theme.fg("dim", stats), 0, 0));
+		if (options.expanded) {
+			box.addChild(new Markdown(details.report, 0, 0, getMarkdownTheme()));
+		} else {
+			const lines = details.report.split("\n");
+			let preview = lines.slice(0, 8).join("\n");
+			if (lines.length > 8) {
+				preview += `\n${theme.fg("dim", `… ${lines.length - 8} more lines`)} (${options.keyHint("app.tools.expand", "to expand")})`;
+			}
+			box.addChild(new Text(preview, 0, 0));
+		}
+		return box;
+	});
+
 	pi.registerTool({
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Hand a task to a worker agent: a separate pi process that can read, edit and write files and run commands. " +
-			"The worker sees none of this conversation, so the task must be self-contained. Returns the worker's final report.",
-		promptSnippet: "Hand a self-contained task to a worker agent that can edit files and run commands",
+			"Start a worker agent in the background: a separate pi process that can read, edit and write files and run commands. " +
+			"Returns immediately; the worker's report arrives later as a message. " +
+			"The worker sees none of this conversation, so the task must be self-contained.",
+		promptSnippet:
+			"Start a background worker agent on a self-contained task (edit files, run commands); its report arrives later as a message",
 		promptGuidelines: [
 			"You are the supervisor in this session: you talk with the user, investigate with read-only tools, and use delegate for every change to files or the system and for running commands.",
 			"Clarify ambiguous requests with the user before calling delegate.",
 			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints, and how to verify the result.",
-			"After delegate returns, check the worker's report (re-read changed files when it matters) and summarize for the user; call delegate again for fixes or follow-ups.",
+			"For reviews or verification with delegate, describe what to check, not your conclusion.",
+			"delegate starts the worker in the background and returns immediately; its report arrives later as a message. After delegate, do not wait, poll or re-delegate: keep talking with the user or end your turn.",
+			"Start several workers (one delegate call each) only for independent parts that touch different files; never let two delegate workers edit the same files.",
+			"When a delegate report arrives, check it (re-read changed files when it matters) and summarize for the user; call delegate again for fixes or follow-ups.",
 		],
 		parameters: Type.Object({
 			task: Type.String({
 				description: "Self-contained task: goal, context, relevant files, constraints, and how to verify",
 			}),
 		}),
-		// Two workers editing the same tree at once would trip over each other.
-		executionMode: "sequential",
-		// Not callable from other tools: a codemode script calling delegate would bypass
-		// sequential execution and hide the delegate calls from the transcript.
+		// Not callable from other tools: a codemode script calling delegate would start
+		// workers hidden from the transcript.
 		exposure: "model-only",
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const { model, thinking } = workerSettings(ctx);
 			if (!model) throw new Error("No model selected for the worker");
+			if (runs.filter((run) => run.status === "running").length >= MAX_RUNNING) {
+				throw new Error(`${MAX_RUNNING} workers are already running; wait for their reports before delegating more.`);
+			}
 
-			const details: DelegateDetails = { worker: `${model}:${thinking}`, turns: 0, cost: 0, activity: [] };
-			let last: AssistantMessage | undefined;
-			let stderr = "";
-			let aborted = false;
+			const { run, finished } = startWorker(ctx, params.task, model, thinking);
+			const details: StartDetails = { id: run.id, worker: run.worker };
 
-			const run: WorkerRun = {
-				id: ++runCount,
-				task: params.task,
-				details,
-				status: "running",
-				start: Date.now(),
-				transcript: [],
-				streaming: "",
-			};
-			runs.push(run);
-			if (runs.length > MAX_RUNS) runs.shift();
-			showWidget(ctx);
-			const finish = (status: RunStatus) => {
-				run.status = status;
-				run.end = Date.now();
-				showWidget(ctx);
-				liveTui?.requestRender();
-			};
+			if (!ctx.hasUI) {
+				// Print/json mode exits after the prompt, which would kill a background worker: wait for it.
+				const stop = () => run.stop?.();
+				if (signal?.aborted) stop();
+				else signal?.addEventListener("abort", stop, { once: true });
+				const report = await finished;
+				signal?.removeEventListener("abort", stop);
+				return { content: [{ type: "text", text: report }], details, isError: run.status !== "done" };
+			}
 
-			const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
-			// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
-			delete env.TMUX;
-			delete env.TMUX_PANE;
-
-			const [command, args] = piCommand([
-				"--mode", "json", "-p", "--no-session",
-				"--model", model,
-				"--thinking", thinking,
-				"--append-system-prompt", WORKER_PROMPT,
-			]);
-
-			const handleLine = (line: string) => {
-				let event: any;
-				try {
-					event = JSON.parse(line);
-				} catch {
-					return;
-				}
-				// Transcript for the widget and the live view.
-				const assistant = event.message?.role === "assistant";
-				if (event.type === "message_start" && assistant) {
-					run.streaming = "";
-				} else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
-					run.streaming += event.assistantMessageEvent.delta;
-				} else if (event.type === "tool_execution_start") {
-					run.activity = callPreview(event.toolName, event.args);
-					run.transcript.push({ kind: "call", text: run.activity });
-				} else if (event.type === "tool_execution_end") {
-					const text = resultPreview(event.result);
-					run.transcript.push({ kind: "result", tool: event.toolName, error: Boolean(event.isError), text });
-				} else if (event.type === "message_end" && assistant) {
-					run.streaming = "";
-					const text = clean(assistantText(event.message));
-					if (text) run.transcript.push({ kind: "text", text });
-					const error = event.message.errorMessage;
-					if (error) run.transcript.push({ kind: "text", text: clean(error), error: true });
-				} else {
-					return;
-				}
-				// Renders are deferred, so this also covers the turn and cost updates below.
-				liveTui?.requestRender();
-
-				if (event.type !== "message_end" || event.message?.role !== "assistant") return;
-
-				const message = event.message as AssistantMessage;
-				last = message;
-				details.turns++;
-				details.cost += message.usage.cost.total;
-				pi.appendUsage({
-					kind: "subagent",
-					provider: message.provider,
-					model: message.model,
-					usage: message.usage,
-					note: "worker",
-				});
-				for (const part of message.content) {
-					if (part.type === "toolCall") {
-						details.activity.push(`${part.name} ${JSON.stringify(part.arguments).slice(0, 120)}`);
-					}
-				}
-				onUpdate?.({ content: [{ type: "text", text: details.activity.slice(-5).join("\n") }], details });
-			};
-
-			const code = await new Promise<number | null>((resolve, reject) => {
-				// The task goes through stdin: no argument size limit and no @file expansion.
-				const proc = spawn(command, args, { cwd: ctx.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
-				let buffer = "";
-				proc.stdout.setEncoding("utf8");
-				proc.stdout.on("data", (chunk: string) => {
-					const lines = (buffer + chunk).split("\n");
-					buffer = lines.pop() ?? "";
-					lines.forEach(handleLine);
-				});
-				proc.stderr.on("data", (chunk) => {
-					stderr += chunk;
-				});
-				proc.on("error", reject);
-				proc.on("close", (exitCode) => {
-					if (buffer.trim()) handleLine(buffer);
-					signal?.removeEventListener("abort", kill);
-					resolve(exitCode);
-				});
-				const kill = () => {
-					aborted = true;
-					proc.kill("SIGTERM");
-				};
-				if (signal?.aborted) kill();
-				else signal?.addEventListener("abort", kill, { once: true });
-				// A worker that dies before reading stdin must not crash pi with EPIPE.
-				proc.stdin.on("error", () => {});
-				proc.stdin.end(params.task);
-			}).catch((error) => {
-				finish("failed");
-				throw error;
+			finished.then((report) => {
+				if (shutdown) return;
+				const task = (params.task.trim().split("\n")[0] ?? "").slice(0, 120);
+				const header = `Worker #${run.id} (${run.worker}) ${run.status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${task}`;
+				const reportDetails: ReportDetails = { ...details, status: run.status, turns: run.turns, cost: run.cost, report };
+				pi.sendMessage(
+					{ customType: REPORT, content: `${header}\n\n${report}`, display: true, details: reportDetails },
+					// Only the last running worker starts a turn: earlier reports are in the context by then.
+					{ deliverAs: "followUp", triggerTurn: !runs.some((other) => other.status === "running") },
+				);
 			});
-
-			const output = last ? assistantText(last) : "";
-			const failed = aborted || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
-			finish(aborted ? "aborted" : failed ? "failed" : "done");
-			const report = failed
-				? [
-						aborted ? "Worker was aborted." : code !== 0 ? `Worker exited with code ${code}.` : "Worker failed.",
-						last?.errorMessage,
-						stderr.trim().slice(-2000),
-						output && `Last output:\n${output}`,
-					]
-						.filter(Boolean)
-						.join("\n\n")
-				: output || "(worker returned no output)";
-
-			const truncated = truncateHead(report);
-			details.output = report;
 			return {
 				content: [
 					{
 						type: "text",
-						text: truncated.truncated ? `${truncated.content}\n\n[Worker report truncated]` : report,
+						text: `Worker #${run.id} started (${run.worker}). Its report will arrive as a message when it finishes.`,
 					},
 				],
 				details,
-				isError: failed,
 			};
 		},
 
@@ -702,31 +779,13 @@ export default function (pi: ExtensionAPI) {
 			return new Text(`${theme.fg("toolTitle", theme.bold("delegate "))}${theme.fg("muted", shown)}`, 0, 0);
 		},
 
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const details = result.details as DelegateDetails | undefined;
+		renderResult(result, _options, theme) {
+			const details = result.details as StartDetails | undefined;
 			if (!details) {
 				const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 				return new Text(theme.fg("error", text), 0, 0);
 			}
-
-			const container = new Container();
-			const stats = `${details.worker} · ${details.turns} turns · $${details.cost.toFixed(3)}`;
-			container.addChild(new Text(theme.fg("dim", stats), 0, 0));
-
-			if (isPartial) {
-				const recent = details.activity.slice(-5).map((line) => `→ ${line}`);
-				container.addChild(new Text(theme.fg("muted", recent.join("\n")), 0, 0));
-			} else if (expanded) {
-				container.addChild(new Markdown(details.output ?? "", 0, 0, getMarkdownTheme()));
-			} else {
-				const lines = (details.output ?? "").split("\n");
-				let preview = lines.slice(0, 8).join("\n");
-				if (lines.length > 8) {
-					preview += `\n${theme.fg("dim", `… ${lines.length - 8} more lines`)} (${context.keyHint("app.tools.expand", "to expand")})`;
-				}
-				container.addChild(new Text(preview, 0, 0));
-			}
-			return container;
+			return new Text(theme.fg("dim", `worker #${details.id} started · ${details.worker}`), 0, 0);
 		},
 	});
 }
