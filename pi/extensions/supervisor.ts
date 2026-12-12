@@ -1,39 +1,37 @@
 /**
  * Supervisor Extension
  *
- * Every session runs as a supervisor: it talks to the user and uses its own
- * tools (read, search, bash, codemode, MCP and other tools) for lookups and
- * quick actions, and hands coding and long-running work (monitoring, waiting
- * on a process) to a worker through `delegate`.
- * The worker is a separate `pi --mode rpc` process with the normal tools and
- * none of this conversation, so the supervisor has to put all it needs in the
- * task. With `fork` it starts from a copy of this conversation instead.
+ * Every session runs as a supervisor: it talks to the user, uses its own tools
+ * for lookups and quick actions, hands coding and long-running work that needs
+ * judgment to a worker through `delegate`, and runs plain processes (dev
+ * servers, builds, log tails, polling, cron jobs) in the background with
+ * `monitor`, whose stdout lines and exit wake it as "monitor-event" messages.
  *
- * `delegate` with a worker number steers that worker while it runs (an RPC
- * steer message; its final report covers it) or resumes it once finished.
- * Each worker keeps a session file in a temp dir of this pi process; its
- * process exits after every run (stdin EOF), and a resume respawns it with
- * `--session <file>`, so idle workers cost nothing and keep their context.
+ * A worker is a separate `pi --mode rpc` process with the normal tools and none
+ * of this conversation (unless forked). It runs in the background (up to
+ * MAX_RUNNING at once) and its report arrives as a "worker-report" message that
+ * starts a supervisor turn. `delegate` with a worker number steers it while it
+ * runs or resumes it later: each worker keeps a session file in a temp dir and
+ * its process exits after every run, so idle workers cost nothing. Without a UI
+ * (print/json mode) pi would exit and kill them, so delegate waits instead.
  *
  * /supervisor-settings picks the supervisor and worker models and thinking
- * levels, saved to ~/.pi/agent/supervisor.json. Supervisor choices apply to
- * the current session right away and to new sessions started without
- * --model/--models/--thinking; unset worker fields mean "same as supervisor".
- *
- * Workers run in the background: delegate returns right away, so the
- * supervisor keeps talking with the user, and up to MAX_RUNNING workers run at
- * once. Each report comes back as a "worker-report" message; only the last
- * running worker's report starts a supervisor turn, so a batch costs one turn.
- * Without a UI (print/json mode) pi would exit and kill them, so delegate
- * waits for the worker and returns its report instead (no steering there).
- *
- * Running workers are listed below the editor (no footer status). alt+w opens
- * a list of this session's workers: Enter opens the selected worker's live
- * transcript (Esc goes back to the list), x stops a worker, Esc closes.
+ * levels (~/.pi/agent/supervisor.json). Running workers and monitors show below
+ * the editor; alt+w lists them with live transcripts and log tails.
  */
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	fstatSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	readSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -70,28 +68,38 @@ import { Type } from "typebox";
 const WORKER_ENV = "PI_SUPERVISOR_WORKER";
 // The supervisor reads and runs quick commands; file edits go through a worker.
 const WORKER_ONLY_TOOLS = ["edit", "write"];
-const SUPERVISOR_TOOLS = ["read", "bash", "grep", "find", "ls", "delegate"];
+const SUPERVISOR_TOOLS = ["read", "bash", "grep", "find", "ls", "delegate", "monitor"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 // Explicit CLI choices win over the saved supervisor defaults.
 const MODEL_FLAGS = ["--model", "--models", "--thinking"];
 const SAME = "same as supervisor";
 const VIEW_SHORTCUT = "alt+w";
 const WIDGET = "supervisor-workers";
+// More running workers and monitors than this collapse into one summary line.
+const WIDGET_MAX_LINES = 3;
 const MAX_RUNS = 20;
 const MAX_RUNNING = 4;
 const REPORT = "worker-report";
+const MONITOR_EVENT = "monitor-event";
+// Every monitor message wakes the supervisor: batch lines and cap what one message carries.
+const MONITOR_BATCH_MS = 1000;
+const MONITOR_BATCH_LINES = 10;
+const MONITOR_LINE_CHARS = 300;
+const MONITOR_WAKE_MS = 10_000;
+const MONITOR_MAX_EVENTS = 20;
 // Reports stay in the supervisor's context for the rest of the session.
-const REPORT_LIMITS = { maxBytes: 16 * 1024, maxLines: 400 };
+const REPORT_LIMITS = { maxBytes: 8 * 1024, maxLines: 200 };
 // Extension dialogs in a worker would wait forever for an answer: we cancel them.
 const DIALOGS = ["select", "confirm", "input", "editor"];
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about.
-Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs.
+Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs. Aim for 20 lines or fewer.
 For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.
 If the conversation contains the supervisor's earlier discussion, treat it as background: your assignment is the latest message.`;
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+type RenderOptions = Parameters<Parameters<ExtensionAPI["registerMessageRenderer"]>[1]>[1];
 
 interface ModelSettings {
 	model?: string;
@@ -129,10 +137,18 @@ interface Entry {
 	error?: boolean;
 }
 
+// What workers and monitors share, for the widget, the list and the live views.
+interface Item {
+	id: number;
+	start: number;
+	end?: number;
+	// byUser: stopped from the list or a live view.
+	stop?: (byUser?: boolean) => void;
+}
+
 // In-memory record of one worker, for the widget, the live view, steering and resuming.
 // task is the latest prompt; turns and cost add up over all its runs; start/end are the latest run's.
-interface WorkerRun {
-	id: number;
+interface WorkerRun extends Item {
 	task: string;
 	worker: string;
 	// --model/--thinking, reused on resume.
@@ -141,17 +157,135 @@ interface WorkerRun {
 	turns: number;
 	cost: number;
 	status: RunStatus;
-	start: number;
-	end?: number;
 	transcript: Entry[];
 	streaming: string;
 	activity?: string;
-	stop?: () => void;
 	// False when the worker can no longer take messages (it is finishing).
 	steer?: (message: string) => boolean;
 }
 
+// In-memory record of one background process started by monitor.
+interface MonitorRun extends Item {
+	command: string;
+	pid: number;
+	log: string;
+	status: "running" | "exited" | "stopped";
+	code?: number | null;
+	// Cron monitors: the schedule and when it runs next.
+	cron?: string;
+	next?: number;
+	// Sends events held back while the supervisor was busy.
+	wake?: () => void;
+}
+
+// monitor's tool result details.
+interface MonitorStartDetails {
+	id: number;
+	summary: string;
+}
+
+// Details of a monitor-event message, for its renderer.
+interface MonitorEventDetails {
+	id: number;
+	header: string;
+	text: string;
+}
+
 const STATUS_COLOR = { running: "accent", done: "success", failed: "error", aborted: "warning" } as const;
+
+const isMonitor = (item: WorkerRun | MonitorRun): item is MonitorRun => "command" in item;
+const isRunning = (item: { status: string }) => item.status === "running";
+const firstLine = (text: string) => clean(text).trim().split("\n")[0] ?? "";
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const usage = (run: { turns: number; cost: number }) => [`${run.turns} turns`, `$${run.cost.toFixed(3)}`];
+
+function statusColor(item: WorkerRun | MonitorRun) {
+	if (!isMonitor(item)) return STATUS_COLOR[item.status];
+	if (item.status === "running") return "accent";
+	return item.status === "stopped" ? "warning" : item.code === 0 ? "success" : "error";
+}
+
+const monitorName = (mon: MonitorRun) => `${mon.cron ? "cron" : "monitor"} #${mon.id}`;
+// Cron monitors show their schedule and next run instead of the elapsed time.
+const monitorInfo = (mon: MonitorRun) =>
+	[mon.cron ?? elapsed(mon), mon.cron && isRunning(mon) && `next ${clock(mon.next ?? 0)}`, firstLine(mon.command)]
+		.filter(Boolean)
+		.join(" · ");
+
+// HH:MM, with the date when it is not today.
+function clock(time: number): string {
+	const date = new Date(time);
+	const hm = date.toTimeString().slice(0, 5);
+	return date.toDateString() === new Date().toDateString() ? hm : `${date.toDateString().slice(0, 10)} ${hm}`;
+}
+
+function elapsed(run: { start: number; end?: number }): string {
+	const seconds = Math.round(((run.end ?? Date.now()) - run.start) / 1000);
+	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+const CRON_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+
+// A 5-field cron expression: allowed values per field, and whether day-of-month and
+// day-of-week are restricted (when both are, a day matches if either does).
+type Cron = ReturnType<typeof parseCron>;
+function parseCron(expr: string) {
+	const parts = expr.trim().split(/\s+/);
+	const invalid = () => new Error(`Invalid cron expression "${expr}" (minute hour day-of-month month day-of-week)`);
+	if (parts.length !== 5) throw invalid();
+	const fields = parts.map((part, index) => {
+		const [min, max] = CRON_RANGES[index];
+		const values = new Set<number>();
+		for (const item of part.split(",")) {
+			const match = /^(?:\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(item);
+			if (!match) throw invalid();
+			const [, a, b, step = "1"] = match;
+			const lo = a === undefined ? min : Number(a);
+			// `5/15` runs from 5 to the end of the range, as in Vixie cron.
+			const hi = a === undefined || (b === undefined && match[3]) ? max : Number(b ?? a);
+			if (lo < min || hi > max || lo > hi || Number(step) < 1) throw invalid();
+			for (let value = lo; value <= hi; value += Number(step)) values.add(index === 4 && value === 7 ? 0 : value);
+		}
+		return values;
+	});
+	return { fields, dom: !parts[2].startsWith("*"), dow: !parts[4].startsWith("*") };
+}
+
+// The first matching minute (local time) after `after`.
+function nextRun(cron: Cron, after: number): number {
+	const [minutes, hours, days, months, weekdays] = cron.fields;
+	const date = new Date(after);
+	date.setSeconds(60, 0);
+	while (date.getTime() < after + 5 * 366 * 86_400_000) {
+		const dom = days.has(date.getDate());
+		const dow = weekdays.has(date.getDay());
+		if (!months.has(date.getMonth() + 1)) date.setMonth(date.getMonth() + 1, 1), date.setHours(0, 0);
+		else if (!(cron.dom && cron.dow ? dom || dow : dom && dow)) date.setDate(date.getDate() + 1), date.setHours(0, 0);
+		else if (!hours.has(date.getHours())) date.setHours(date.getHours() + 1, 0);
+		else if (!minutes.has(date.getMinutes())) date.setMinutes(date.getMinutes() + 1);
+		else return date.getTime();
+	}
+	throw new Error("Cron expression never matches");
+}
+
+// The last `bytes` of a file after offset `start`, from the first full line on; "" if unreadable.
+function readTail(path: string, bytes: number, start = 0): string {
+	try {
+		const fd = openSync(path, "r");
+		try {
+			const size = fstatSync(fd).size;
+			const from = Math.max(start, size - bytes);
+			const buffer = Buffer.alloc(Math.max(0, size - from));
+			readSync(fd, buffer, 0, buffer.length, from);
+			const text = buffer.toString("utf8");
+			return from > start ? text.slice(text.indexOf("\n") + 1) : text;
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return "";
+	}
+}
 
 const configPath = () => join(getAgentDir(), "supervisor.json");
 
@@ -183,12 +317,10 @@ function piCommand(args: string[]): [string, string[]] {
 	return runtime ? [process.execPath, [process.argv[1], ...args]] : [process.execPath, args];
 }
 
-function assistantText(message: AssistantMessage): string {
-	return message.content
-		.flatMap((part) => (part.type === "text" ? [part.text] : []))
-		.join("\n")
-		.trim();
-}
+const textOf = (content: { type: string; text?: string }[]) =>
+	content.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : [])).join("\n");
+
+const assistantText = (message: AssistantMessage) => textOf(message.content).trim();
 
 // Worker output ends up in our own UI: drop escape sequences and control characters.
 function clean(text: string): string {
@@ -204,17 +336,34 @@ function callPreview(name: string, args: any): string {
 }
 
 function resultPreview(result: any): string {
-	const text = clean(
-		(result?.content ?? []).flatMap((part: any) => (part.type === "text" ? [part.text] : [])).join("\n"),
-	).trim();
+	const text = clean(textOf(result?.content ?? [])).trim();
 	const kept = text.split("\n").slice(0, 12).join("\n").slice(0, 1500);
 	return kept.length < text.length ? `${kept}\n…` : kept;
 }
 
-function elapsed(run: WorkerRun): string {
-	const seconds = Math.round(((run.end ?? Date.now()) - run.start) / 1000);
-	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+// The first 8 lines of a message with an expand hint, unless expanded.
+function collapse(text: string, options: RenderOptions, theme: Theme): string {
+	const lines = text.split("\n");
+	if (options.expanded || lines.length <= 8) return text;
+	const more = theme.fg("dim", `… ${lines.length - 8} more lines`);
+	return `${lines.slice(0, 8).join("\n")}\n${more} (${options.keyHint("app.tools.expand", "to expand")})`;
 }
+
+// Thrown tool errors arrive with empty details: show their text.
+function errorResult(result: { content: { type: string; text?: string }[] }, theme: Theme) {
+	return new Text(theme.fg("error", result.content[0]?.type === "text" ? (result.content[0].text ?? "") : ""), 0, 0);
+}
+
+// Rows of a full-screen overlay; every line is padded so it fully covers the chat underneath.
+function overlay(theme: Theme, width: number, header: string, body: string[], page: number, hint: string) {
+	const rule = theme.fg("border", "─".repeat(Math.max(1, width - 2)));
+	const padding = Array<string>(Math.max(0, page - body.length)).fill("");
+	return [header, rule, ...body, ...padding, rule, theme.fg("dim", hint)].map((line) =>
+		truncateToWidth(` ${line}`, width, "…", true),
+	);
+}
+
+const pageSize = (tui: TUI) => Math.max(5, tui.terminal.rows) - 4;
 
 // SettingsList submenu: a list with type-to-filter, since there are ~50 models.
 function picker(
@@ -225,14 +374,7 @@ function picker(
 	current: string,
 	done: (value?: string) => void,
 ): Component {
-	const listKeys = [
-		"tui.select.up",
-		"tui.select.down",
-		"tui.select.pageUp",
-		"tui.select.pageDown",
-		"tui.select.confirm",
-		"tui.select.cancel",
-	];
+	const listKeys = ["up", "down", "pageUp", "pageDown", "confirm", "cancel"].map((key) => `tui.select.${key}`);
 	const search = new Input();
 	const build = (query: string) => {
 		const shown = fuzzyFilter(options, query, (option) => option);
@@ -266,16 +408,157 @@ function picker(
 	};
 }
 
+// Live view content: a monitor's log tail (stdout and stderr).
+function monitorView(theme: Theme, mon: MonitorRun) {
+	return {
+		header: () =>
+			[
+				theme.fg("accent", theme.bold(monitorName(mon))),
+				theme.fg(statusColor(mon), mon.status === "exited" ? `exited ${mon.code}` : mon.status),
+				elapsed(mon),
+				`pid ${mon.pid}`,
+				firstLine(mon.command),
+			].join(theme.fg("dim", " · ")),
+		body: (width: number) =>
+			clean(readTail(mon.log, 64 * 1024))
+				.replace(/\n$/, "")
+				.split("\n")
+				.flatMap((line) => (line ? wrapTextWithAnsi(line, width) : [""])),
+	};
+}
+
+// Live view content: a worker's transcript.
+function workerView(theme: Theme, run: WorkerRun) {
+	let cache = new WeakMap<Entry, { width: number; lines: string[] }>();
+	const wrap = (text: string, columns: number) => (text ? wrapTextWithAnsi(text, Math.max(1, columns)) : []);
+
+	const entryLines = (entry: Entry, width: number): string[] => {
+		const cached = cache.get(entry);
+		if (cached?.width === width) return cached.lines;
+		let lines: string[];
+		if (entry.kind === "prompt") {
+			lines = [theme.fg("muted", "Supervisor"), ...wrap(entry.text, width), ""];
+		} else if (entry.kind === "call") {
+			lines = wrap(`→ ${entry.text}`, width).map((line) => theme.fg("accent", line));
+		} else if (entry.kind === "result") {
+			lines = [
+				theme.fg(entry.error ? "error" : "muted", `  ${entry.error ? "✗" : "✓"} ${entry.tool}`),
+				...wrap(entry.text, width - 4).map((line) => theme.fg("dim", `    ${line}`)),
+				"",
+			];
+		} else {
+			lines = [...wrap(entry.text, width).map((line) => (entry.error ? theme.fg("error", line) : line)), ""];
+		}
+		cache.set(entry, { width, lines });
+		return lines;
+	};
+
+	return {
+		header: () =>
+			[
+				theme.fg("accent", theme.bold(`worker #${run.id}`)),
+				run.worker,
+				theme.fg(STATUS_COLOR[run.status], run.status),
+				...usage(run),
+				elapsed(run),
+			].join(theme.fg("dim", " · ")),
+		body: (width: number) => [
+			...run.transcript.flatMap((entry) => entryLines(entry, width)),
+			...(run.streaming ? wrapTextWithAnsi(clean(run.streaming), width) : []),
+		],
+		invalidate: () => {
+			cache = new WeakMap();
+		},
+	};
+}
+
+// Full-screen scrollable view that follows the end of the body; leaving it leaves the
+// worker or monitor alone, x stops it.
+function liveView(
+	tui: TUI,
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	back: () => void,
+	item: WorkerRun | MonitorRun,
+): Component {
+	const view: { header(): string; body(width: number): string[]; invalidate?(): void } = isMonitor(item)
+		? monitorView(theme, item)
+		: workerView(theme, item);
+	let top = 0;
+	let follow = true;
+	let page = 1;
+	let maxTop = 0;
+
+	const scroll = (delta: number) => {
+		top = Math.max(0, Math.min(maxTop, (follow ? maxTop : top) + delta));
+		follow = top >= maxTop;
+	};
+
+	return {
+		// PageUp/PageDown scroll this view instead of the fullscreen transcript.
+		capturesViewportInput: true,
+		render(width: number) {
+			const body = view.body(Math.max(1, width - 2));
+			page = pageSize(tui);
+			maxTop = Math.max(0, body.length - page);
+			top = follow ? maxTop : Math.min(top, maxTop);
+			const what = isMonitor(item) ? "monitor" : "worker";
+			const hint = `↑↓ scroll · pgup/pgdn page · x stop ${what} · esc back · ${follow ? "following" : "scrolled"}`;
+			return overlay(theme, width, view.header(), body.slice(top, top + page), page, hint);
+		},
+		handleInput(data: string) {
+			if (keybindings.matches(data, "tui.select.cancel")) return back();
+			if (data === "x") isRunning(item) && item.stop?.(true);
+			else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
+			else if (keybindings.matches(data, "tui.select.down")) scroll(1);
+			else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
+			else if (keybindings.matches(data, "tui.select.pageDown")) scroll(page);
+			else return;
+			tui.requestRender();
+		},
+		invalidate() {
+			view.invalidate?.();
+		},
+	};
+}
+
 export default function (pi: ExtensionAPI) {
 	if (process.env[WORKER_ENV]) return;
 
 	const runs: WorkerRun[] = [];
 	let runCount = 0;
+	const monitors: MonitorRun[] = [];
+	let monitorCount = 0;
+	// Monitor events wait while the supervisor runs, then go out as one message per monitor.
+	let busy = false;
+	// Repaints the widget so monitor elapsed times move while nothing else renders.
+	let widgetTimer: NodeJS.Timeout | undefined;
 	// Reports sent after shutdown would land in a torn-down (or the next) session.
 	let shutdown = false;
 	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
 	let liveTui: TUI | undefined;
 	let sessionDir: string | undefined;
+
+	// tmux.ts keeps the pane busy while workers run; monitors (e.g. a dev server) do not count.
+	let runningWorkers = 0;
+	function emitWorkers() {
+		const running = runs.filter(isRunning).length;
+		if (running === runningWorkers) return;
+		runningWorkers = running;
+		pi.events.emit("supervisor:workers", { running });
+	}
+
+	// Every report and monitor event wakes the supervisor; while it is busy they queue as follow-ups.
+	function wakeSupervisor(customType: string, content: string, details: object) {
+		if (shutdown) return;
+		pi.sendMessage({ customType, content, display: true, details }, { deliverAs: "followUp", triggerTurn: true });
+	}
+
+	// Drops the oldest finished item past MAX_RUNS: running ones must stay visible and stoppable.
+	function prune(list: (WorkerRun | MonitorRun)[]) {
+		const old = list.findIndex((item) => !isRunning(item));
+		if (list.length > MAX_RUNS && old >= 0) list.splice(old, 1);
+	}
 
 	// Worker sessions only need to live as long as this pi process.
 	function workerSessionDir() {
@@ -303,140 +586,64 @@ export default function (pi: ExtensionAPI) {
 		if (supervisor.thinking) pi.setThinkingLevel(supervisor.thinking as ThinkingLevel);
 	}
 
+	function widgetLines(theme: Theme, width: number): string[] {
+		const workers = runs.filter(isRunning);
+		const mons = monitors.filter(isRunning);
+		const hint = `${VIEW_SHORTCUT} workers`;
+		const line = (mark: string, text: string) =>
+			truncateToWidth(` ${theme.fg("accent", mark)} ${theme.fg("muted", text)}`, width);
+		// Many at once: one summary line keeps the editor area small.
+		if (workers.length + mons.length > WIDGET_MAX_LINES) {
+			const counts = [workers.length && plural(workers.length, "worker"), mons.length && plural(mons.length, "monitor")];
+			return [line("●", `${counts.filter(Boolean).join(" · ")} running · ${hint}`)];
+		}
+		if (!workers.length && !mons.length) return [];
+		return [
+			...workers.map((run) => {
+				const parts = [`worker #${run.id}`, run.worker, ...usage(run), run.activity && `→ ${run.activity}`];
+				return line("●", parts.filter(Boolean).join(" · "));
+			}),
+			...mons.map((mon) => line(mon.cron ? "◷" : "◆", `${monitorName(mon)} · ${monitorInfo(mon)}`)),
+			truncateToWidth(theme.fg("dim", `   ${hint}`), width),
+		];
+	}
+
 	function showWidget(ctx: ExtensionContext) {
 		if (ctx.mode !== "tui") return;
-		if (!runs.some((run) => run.status === "running")) {
+		clearInterval(widgetTimer);
+		widgetTimer = undefined;
+		if (![...runs, ...monitors].some(isRunning)) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			return;
+		}
+		if (monitors.some(isRunning)) {
+			widgetTimer = setInterval(() => liveTui?.requestRender(), 1000);
+			widgetTimer.unref();
 		}
 		ctx.ui.setWidget(
 			WIDGET,
 			(tui, theme) => {
 				liveTui = tui;
-				return {
-					render: (width: number) => [
-						...runs
-							.filter((run) => run.status === "running")
-							.map((run) => {
-								const parts = [
-									`worker #${run.id}`,
-									run.worker,
-									`${run.turns} turns`,
-									`$${run.cost.toFixed(3)}`,
-									run.activity && `→ ${run.activity}`,
-								];
-								const line = parts.filter(Boolean).join(" · ");
-								return truncateToWidth(` ${theme.fg("accent", "●")} ${theme.fg("muted", line)}`, width);
-							}),
-						truncateToWidth(theme.fg("dim", `   ${VIEW_SHORTCUT} workers`), width),
-					],
-					invalidate() {},
-				};
+				return { render: (width: number) => widgetLines(theme, width), invalidate() {} };
 			},
 			{ placement: "belowEditor" },
 		);
 	}
 
-	// Full-screen live transcript of one worker run; leaving it leaves the worker alone, x stops it.
-	function workerView(
-		tui: TUI,
-		theme: Theme,
-		keybindings: KeybindingsManager,
-		back: () => void,
-		run: WorkerRun,
-	): Component {
-		let top = 0;
-		let follow = true;
-		let page = 1;
-		let maxTop = 0;
-		let cache = new WeakMap<Entry, { width: number; lines: string[] }>();
-
-		const entryLines = (entry: Entry, width: number): string[] => {
-			const cached = cache.get(entry);
-			if (cached?.width === width) return cached.lines;
-			const wrap = (text: string, columns: number) => (text ? wrapTextWithAnsi(text, Math.max(1, columns)) : []);
-			let lines: string[];
-			if (entry.kind === "prompt") {
-				lines = [theme.fg("muted", "Supervisor"), ...wrap(entry.text, width), ""];
-			} else if (entry.kind === "call") {
-				lines = wrap(`→ ${entry.text}`, width).map((line) => theme.fg("accent", line));
-			} else if (entry.kind === "result") {
-				lines = [
-					theme.fg(entry.error ? "error" : "muted", `  ${entry.error ? "✗" : "✓"} ${entry.tool}`),
-					...wrap(entry.text, width - 4).map((line) => theme.fg("dim", `    ${line}`)),
-					"",
-				];
-			} else {
-				lines = [...wrap(entry.text, width).map((line) => (entry.error ? theme.fg("error", line) : line)), ""];
-			}
-			cache.set(entry, { width, lines });
-			return lines;
-		};
-
-		const scroll = (delta: number) => {
-			top = Math.max(0, Math.min(maxTop, (follow ? maxTop : top) + delta));
-			follow = top >= maxTop;
-		};
-
-		return {
-			// PageUp/PageDown scroll this view instead of the fullscreen transcript.
-			capturesViewportInput: true,
-			render(width: number): string[] {
-				const height = Math.max(5, tui.terminal.rows);
-				const inner = Math.max(1, width - 2);
-				const header = [
-					theme.fg("accent", theme.bold(`worker #${run.id}`)),
-					run.worker,
-					theme.fg(STATUS_COLOR[run.status], run.status),
-					`${run.turns} turns`,
-					`$${run.cost.toFixed(3)}`,
-					elapsed(run),
-				].join(theme.fg("dim", " · "));
-				const body = [
-					...run.transcript.flatMap((entry) => entryLines(entry, inner)),
-					...(run.streaming ? wrapTextWithAnsi(clean(run.streaming), inner) : []),
-				];
-				page = height - 4;
-				maxTop = Math.max(0, body.length - page);
-				top = follow ? maxTop : Math.min(top, maxTop);
-				const visible = body.slice(top, top + page);
-				while (visible.length < page) visible.push("");
-				const hint = `↑↓ scroll · pgup/pgdn page · x stop worker · esc back · ${follow ? "following" : "scrolled"}`;
-				const rule = theme.fg("border", "─".repeat(inner));
-				// Pad every line so the overlay fully covers the chat underneath.
-				return [header, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
-					truncateToWidth(` ${line}`, width, "…", true),
-				);
-			},
-			handleInput(data: string) {
-				if (keybindings.matches(data, "tui.select.cancel")) return back();
-				if (data === "x") run.stop?.();
-				else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
-				else if (keybindings.matches(data, "tui.select.down")) scroll(1);
-				else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
-				else if (keybindings.matches(data, "tui.select.pageDown")) scroll(page);
-				else return;
-				tui.requestRender();
-			},
-			invalidate() {
-				cache = new WeakMap();
-			},
-		};
-	}
-
-	// Full-screen list of this session's workers, newest first; Enter opens the selected one's live view.
+	// Full-screen list of this session's workers and monitors, newest first; Enter opens the selected one's live view.
 	function workerList(
 		tui: TUI,
 		theme: Theme,
 		keybindings: KeybindingsManager,
 		done: () => void,
 	): Component & { dispose(): void } {
-		let selected = runs.findLast((run) => run.status === "running") ?? runs.at(-1);
+		// Reversed first so items started in the same millisecond still list newest first.
+		const shown = () => [...runs, ...monitors].reverse().sort((a, b) => b.start - a.start);
+		let selected = shown().find(isRunning) ?? shown()[0];
 		let view: Component | undefined;
 		let top = 0;
-		// Keep elapsed times moving while workers are quiet (e.g. a long command).
-		const timer = setInterval(() => runs.some((run) => run.status === "running") && tui.requestRender(), 1000);
-		const shown = () => [...runs].reverse();
+		// Keep elapsed times (and monitor log tails) moving while nothing else renders.
+		const timer = setInterval(() => [...runs, ...monitors].some(isRunning) && tui.requestRender(), 1000);
 
 		const move = (delta: number) => {
 			const list = shown();
@@ -444,40 +651,34 @@ export default function (pi: ExtensionAPI) {
 			selected = list[Math.max(0, Math.min(list.length - 1, index + delta))] ?? selected;
 		};
 
-		const row = (run: WorkerRun, width: number) => {
-			const current = run === selected;
-			const task = clean(run.task).trim().split("\n")[0];
-			const stats = [run.worker, `${run.turns} turns`, `$${run.cost.toFixed(3)}`, elapsed(run), task].join(" · ");
+		const row = (item: WorkerRun | MonitorRun, width: number) => {
+			const current = item === selected;
+			const [name, stats]: [string, (string | false)[]] = isMonitor(item)
+				? [monitorName(item), [item.status === "exited" && `code ${item.code}`, monitorInfo(item)]]
+				: [`#${item.id}`, [item.worker, ...usage(item), elapsed(item), firstLine(item.task)]];
+			const text = stats.filter(Boolean).join(" · ");
 			const line = [
 				current ? theme.fg("accent", "→") : " ",
-				theme.fg(STATUS_COLOR[run.status], run.status.padEnd(7)),
-				current ? theme.fg("accent", theme.bold(`#${run.id}`)) : `#${run.id}`,
-				current ? stats : theme.fg("muted", stats),
+				theme.fg(statusColor(item), item.status.padEnd(7)),
+				current ? theme.fg("accent", theme.bold(name)) : name,
+				current ? text : theme.fg("muted", text),
 			].join(" ");
 			return truncateToWidth(line, width);
 		};
 
 		return {
 			capturesViewportInput: true,
-			render(width: number): string[] {
+			render(width: number) {
 				if (view) return view.render(width);
-				const height = Math.max(5, tui.terminal.rows);
-				const inner = Math.max(1, width - 2);
 				const list = shown();
 				// Old runs get pruned (MAX_RUNS); fall back to the newest.
 				if (!selected || !list.includes(selected)) selected = list[0];
-				const page = height - 4;
+				const page = pageSize(tui);
 				const index = selected ? list.indexOf(selected) : 0;
 				top = Math.max(0, index - page + 1, Math.min(top, index));
-				const visible = list.slice(top, top + page).map((run) => row(run, inner));
-				while (visible.length < page) visible.push("");
-				const title = theme.fg("accent", theme.bold("Workers"));
-				const hint = "↑↓ select · enter view · x stop worker · esc close";
-				const rule = theme.fg("border", "─".repeat(inner));
-				// Pad every line so the overlay fully covers the chat underneath.
-				return [title, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
-					truncateToWidth(` ${line}`, width, "…", true),
-				);
+				const visible = list.slice(top, top + page).map((item) => row(item, Math.max(1, width - 2)));
+				const title = theme.fg("accent", theme.bold("Workers & monitors"));
+				return overlay(theme, width, title, visible, page, "↑↓ select · enter view · x stop · esc close");
 			},
 			handleInput(data: string) {
 				if (view) return view.handleInput?.(data);
@@ -485,12 +686,11 @@ export default function (pi: ExtensionAPI) {
 				if (keybindings.matches(data, "tui.select.up")) move(-1);
 				else if (keybindings.matches(data, "tui.select.down")) move(1);
 				else if (keybindings.matches(data, "tui.select.confirm") && selected) {
-					const back = () => {
+					view = liveView(tui, theme, keybindings, () => {
 						view = undefined;
 						tui.requestRender();
-					};
-					view = workerView(tui, theme, keybindings, back, selected);
-				} else if (data === "x" && selected?.status === "running") selected.stop?.();
+					}, selected);
+				} else if (data === "x" && selected && isRunning(selected)) selected.stop?.(true);
 				else return;
 				tui.requestRender();
 			},
@@ -503,17 +703,6 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	async function openView(ctx: ExtensionContext) {
-		if (!runs.length) {
-			ctx.ui.notify("No workers have run in this session yet", "info");
-			return;
-		}
-		await ctx.ui.custom<void>(
-			(tui, theme, keybindings, done) => workerList(tui, theme, keybindings, done),
-			{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", row: 0, col: 0 } },
-		);
-	}
-
 	pi.on("session_start", async (event, ctx) => {
 		const kept = pi.getActiveTools().filter((name) => !WORKER_ONLY_TOOLS.includes(name));
 		pi.setActiveTools([...new Set([...kept, ...SUPERVISOR_TOOLS])]);
@@ -521,14 +710,33 @@ export default function (pi: ExtensionAPI) {
 		if ((event.reason === "startup" || event.reason === "new") && !explicit) await applySupervisorDefaults(ctx);
 	});
 
+	pi.on("agent_start", () => {
+		busy = true;
+	});
+
+	pi.on("agent_settled", () => {
+		busy = false;
+		for (const mon of monitors) mon.wake?.();
+	});
+
 	pi.on("session_shutdown", () => {
 		shutdown = true;
-		for (const run of runs) if (run.status === "running") run.stop?.();
+		clearInterval(widgetTimer);
+		for (const item of [...runs, ...monitors]) if (isRunning(item)) item.stop?.();
 	});
 
 	pi.registerShortcut(VIEW_SHORTCUT, {
-		description: "List delegate workers and their live transcripts",
-		handler: (ctx) => openView(ctx),
+		description: "List delegate workers and monitors, with live transcripts and log tails",
+		handler: async (ctx) => {
+			if (!runs.length && !monitors.length) {
+				ctx.ui.notify("No workers or monitors have run in this session yet", "info");
+				return;
+			}
+			await ctx.ui.custom<void>(
+				(tui, theme, keybindings, done) => workerList(tui, theme, keybindings, done),
+				{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", row: 0, col: 0 } },
+			);
+		},
 	});
 
 	pi.registerCommand("supervisor-settings", {
@@ -546,37 +754,25 @@ export default function (pi: ExtensionAPI) {
 			let supervisorModel = ctx.model ? modelName(ctx.model) : "none";
 
 			await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-				const submenu = (title: string, options: string[]) => (current: string, close: (value?: string) => void) =>
-					picker(theme, keybindings, title, options, current, close);
-				const items: SettingItem[] = [
-					{
-						id: "supervisor-model",
-						label: "Supervisor model",
-						description: "Used now and saved as the default for new sessions",
-						currentValue: supervisorModel,
-						submenu: submenu("Supervisor model", models),
-					},
-					{
-						id: "supervisor-thinking",
-						label: "Supervisor thinking",
-						description: "Used now and saved as the default for new sessions",
-						currentValue: pi.getThinkingLevel(),
-						submenu: submenu("Supervisor thinking", THINKING_LEVELS),
-					},
-					{
-						id: "worker-model",
-						label: "Worker model",
-						description: "Model of the pi process started by delegate",
-						currentValue: worker.model ?? SAME,
-						submenu: submenu("Worker model", [SAME, ...models]),
-					},
-					{
-						id: "worker-thinking",
-						label: "Worker thinking",
-						description: "Thinking level of the pi process started by delegate",
-						currentValue: worker.thinking ?? SAME,
-						submenu: submenu("Worker thinking", [SAME, ...THINKING_LEVELS]),
-					},
+				const item = (id: string, label: string, description: string, currentValue: string, options: string[]): SettingItem => ({
+					id,
+					label,
+					description,
+					currentValue,
+					submenu: (current, close) => picker(theme, keybindings, label, options, current, close),
+				});
+				const now = "Used now and saved as the default for new sessions";
+				const items = [
+					item("supervisor-model", "Supervisor model", now, supervisorModel, models),
+					item("supervisor-thinking", "Supervisor thinking", now, pi.getThinkingLevel(), THINKING_LEVELS),
+					item("worker-model", "Worker model", "Model of the pi process started by delegate", worker.model ?? SAME, [SAME, ...models]),
+					item(
+						"worker-thinking",
+						"Worker thinking",
+						"Thinking level of the pi process started by delegate",
+						worker.thinking ?? SAME,
+						[SAME, ...THINKING_LEVELS],
+					),
 				];
 
 				const change = async (id: string, value: string) => {
@@ -657,9 +853,7 @@ export default function (pi: ExtensionAPI) {
 			streaming: "",
 		};
 		runs.push(run);
-		// Drop the oldest finished run: running ones must stay visible and stoppable.
-		const old = runs.findIndex((candidate) => candidate.status !== "running");
-		if (runs.length > MAX_RUNS && old >= 0) runs.splice(old, 1);
+		prune(runs);
 		return run;
 	}
 
@@ -691,6 +885,7 @@ export default function (pi: ExtensionAPI) {
 
 		Object.assign(run, { task, status: "running", start: Date.now(), end: undefined, activity: undefined });
 		showWidget(ctx);
+		emitWorkers();
 
 		const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
 		// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
@@ -763,13 +958,7 @@ export default function (pi: ExtensionAPI) {
 			last = message;
 			run.turns++;
 			run.cost += message.usage.cost.total;
-			pi.appendUsage({
-				kind: "subagent",
-				provider: message.provider,
-				model: message.model,
-				usage: message.usage,
-				note: "worker",
-			});
+			pi.appendUsage({ kind: "subagent", provider: message.provider, model: message.model, usage: message.usage, note: "worker" });
 		};
 
 		run.steer = (message) => proc.stdin.writable && (send({ type: "steer", message }), true);
@@ -808,16 +997,15 @@ export default function (pi: ExtensionAPI) {
 				const failed =
 					aborted || !settled || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
 				run.status = aborted ? "aborted" : failed ? "failed" : "done";
-				return failed
-					? [
-							aborted ? "Worker was aborted." : code !== 0 ? `Worker exited with code ${code}.` : "Worker failed.",
-							last?.errorMessage,
-							stderr.trim().slice(-2000),
-							output && `Last output:\n${output}`,
-						]
-							.filter(Boolean)
-							.join("\n\n")
-					: output || "(worker returned no output)";
+				if (!failed) return output || "(worker returned no output)";
+				return [
+					aborted ? "Worker was aborted." : code !== 0 ? `Worker exited with code ${code}.` : "Worker failed.",
+					last?.errorMessage,
+					stderr.trim().slice(-2000),
+					output && `Last output:\n${output}`,
+				]
+					.filter(Boolean)
+					.join("\n\n");
 			},
 			(error) => {
 				run.status = "failed";
@@ -827,6 +1015,7 @@ export default function (pi: ExtensionAPI) {
 			run.end = Date.now();
 			run.steer = undefined;
 			showWidget(ctx);
+			emitWorkers();
 			liveTui?.requestRender();
 			return capReport(run, report);
 		});
@@ -840,22 +1029,14 @@ export default function (pi: ExtensionAPI) {
 			details.worker,
 			theme.fg(STATUS_COLOR[details.status], details.status),
 			details.action === "resumed" && "resumed",
-			`${details.turns} turns`,
-			`$${details.cost.toFixed(3)}`,
-		]
-			.filter(Boolean)
-			.join(" · ");
-		box.addChild(new Text(theme.fg("dim", stats), 0, 0));
-		if (options.expanded) {
-			box.addChild(new Markdown(details.report, 0, 0, getMarkdownTheme()));
-		} else {
-			const lines = details.report.split("\n");
-			let preview = lines.slice(0, 8).join("\n");
-			if (lines.length > 8) {
-				preview += `\n${theme.fg("dim", `… ${lines.length - 8} more lines`)} (${options.keyHint("app.tools.expand", "to expand")})`;
-			}
-			box.addChild(new Text(preview, 0, 0));
-		}
+			...usage(details),
+		];
+		box.addChild(new Text(theme.fg("dim", stats.filter(Boolean).join(" · ")), 0, 0));
+		box.addChild(
+			options.expanded
+				? new Markdown(details.report, 0, 0, getMarkdownTheme())
+				: new Text(collapse(details.report, options, theme), 0, 0),
+		);
 		return box;
 	});
 
@@ -863,21 +1044,21 @@ export default function (pi: ExtensionAPI) {
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Start a worker agent in the background for coding or long-running work (monitoring, waiting on a process): a separate pi process that can read, edit and write files and run commands. " +
+			"Start a worker agent in the background for coding or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
 			"With a worker number, send more instructions to that worker instead: steer it while it runs, or resume it once finished (it keeps its context). " +
 			"Returns immediately; the worker's report arrives later as a message. " +
 			"A new worker sees none of this conversation (unless fork is set), so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent for coding or long-running work (monitoring, waiting on a process), or steer/resume one by its number; its report arrives later as a message",
+			"Start a background worker agent for coding or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
 		promptGuidelines: [
-			"You are the supervisor in this session: you talk with the user and use your own tools directly (read, search, bash for quick commands, codemode, MCP and other tools) for lookups and quick actions; use delegate for coding (editing files, multi-step changes, builds and test runs, debugging) and for long-running work such as monitoring something or waiting on a process.",
+			"You are the supervisor in this session: you talk with the user and use your own tools directly (read, search, bash for quick commands, codemode, MCP and other tools) for lookups and quick actions; use delegate for coding (editing files, multi-step changes, builds and test runs, debugging) and for long-running work that needs judgment; run plain processes to run or watch with monitor.",
 			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); never edit files with bash, use delegate for that.",
 			"Clarify ambiguous requests with the user before calling delegate.",
 			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints, and how to verify the result.",
 			"For reviews or verification with delegate, describe what to check, not your conclusion.",
 			"delegate starts the worker in the background and returns immediately; its report arrives later as a message. After delegate, do not wait, poll or re-delegate: keep talking with the user or end your turn.",
 			"Start several workers (one delegate call each) only for independent parts that touch different files; never let two delegate workers edit the same files.",
-			"When a delegate report arrives, check it (re-read changed files when it matters) and summarize for the user; call delegate again for fixes or follow-ups.",
+			"When a delegate report arrives, check it cheaply (e.g. git diff --stat or targeted reads of what matters, not whole files) and summarize for the user; call delegate again for fixes or follow-ups.",
 			"To give a running delegate worker more instructions, call delegate with its worker number; to follow up on a finished worker's work (fixes, next steps), resume it with delegate and its worker number instead of starting a new one — it keeps its context, so describe only what is new.",
 			"Set fork on delegate only when the user explicitly asks the worker to get this conversation; otherwise workers start fresh.",
 		],
@@ -900,48 +1081,31 @@ export default function (pi: ExtensionAPI) {
 		exposure: "model-only",
 
 		async execute(toolCallId, params, signal, _onUpdate, ctx) {
-			const full = () => {
-				if (runs.filter((run) => run.status === "running").length < MAX_RUNNING) return;
-				throw new Error(`${MAX_RUNNING} workers are already running; wait for their reports before delegating more.`);
-			};
-			let run: WorkerRun;
-			let finished: Promise<string>;
-			let action: StartDetails["action"];
-
-			if (params.worker !== undefined) {
-				const found = runs.find((candidate) => candidate.id === params.worker);
-				if (!found) {
-					const known = runs.map((candidate) => `#${candidate.id}`).join(", ") || "none";
-					throw new Error(`Unknown worker #${params.worker}; known workers: ${known}`);
-				}
-				run = found;
-				if (run.status === "running") {
-					if (!run.steer?.(params.task)) {
-						throw new Error(`Worker #${run.id} is finishing; resume it once its report arrives.`);
-					}
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Message sent to worker #${run.id}; it gets it after its current tool calls. Its report will cover it.`,
-							},
-						],
-						details: { id: run.id, worker: run.worker, action: "steered" } satisfies StartDetails,
-					};
-				}
-				full();
-				action = "resumed";
-				finished = runWorker(ctx, run, params.task);
-			} else {
-				const { model, thinking } = workerSettings(ctx);
-				if (!model) throw new Error("No model selected for the worker");
-				full();
-				if (params.fork && !ctx.sessionManager.getSessionFile()) throw new Error("fork needs a saved session");
-				run = newRun(params.task, model, thinking);
-				if (params.fork) run.session = forkSession(ctx, toolCallId);
-				action = params.fork ? "forked" : "started";
-				finished = runWorker(ctx, run, params.task);
+			// Resume (or steer) an existing worker, or start a new one.
+			const found = runs.find((candidate) => candidate.id === params.worker);
+			if (params.worker !== undefined && !found) {
+				const known = runs.map((candidate) => `#${candidate.id}`).join(", ") || "none";
+				throw new Error(`Unknown worker #${params.worker}; known workers: ${known}`);
 			}
+			if (found && isRunning(found)) {
+				if (!found.steer?.(params.task)) {
+					throw new Error(`Worker #${found.id} is finishing; resume it once its report arrives.`);
+				}
+				const text = `Message sent to worker #${found.id}; it gets it after its current tool calls. Its report will cover it.`;
+				const details: StartDetails = { id: found.id, worker: found.worker, action: "steered" };
+				return { content: [{ type: "text", text }], details };
+			}
+			const { model, thinking } = workerSettings(ctx);
+			if (!found && !model) throw new Error("No model selected for the worker");
+			if (runs.filter(isRunning).length >= MAX_RUNNING) {
+				throw new Error(`${MAX_RUNNING} workers are already running; wait for their reports before delegating more.`);
+			}
+			const fork = !found && params.fork;
+			if (fork && !ctx.sessionManager.getSessionFile()) throw new Error("fork needs a saved session");
+			const run = found ?? newRun(params.task, model as string, thinking);
+			if (fork) run.session = forkSession(ctx, toolCallId);
+			const action = found ? "resumed" : fork ? "forked" : "started";
+			const finished = runWorker(ctx, run, params.task);
 			const details: StartDetails = { id: run.id, worker: run.worker, action };
 
 			if (!ctx.hasUI) {
@@ -955,42 +1119,247 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			finished.then((report) => {
-				if (shutdown) return;
 				const task = (params.task.trim().split("\n")[0] ?? "").slice(0, 120);
-				const status = action === "resumed" ? `${run.status} (resumed)` : run.status;
+				const status = found ? `${run.status} (resumed)` : run.status;
 				const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${task}`;
 				const reportDetails: ReportDetails = { ...details, status: run.status, turns: run.turns, cost: run.cost, report };
-				pi.sendMessage(
-					{ customType: REPORT, content: `${header}\n\n${report}`, display: true, details: reportDetails },
-					// Only the last running worker starts a turn: earlier reports are in the context by then.
-					{ deliverAs: "followUp", triggerTurn: !runs.some((other) => other.status === "running") },
-				);
+				wakeSupervisor(REPORT, `${header}\n\n${report}`, reportDetails);
 			});
-			return {
-				content: [
-					{
-						type: "text",
-						text: `Worker #${run.id} ${action} (${run.worker}). Its report will arrive as a message when it finishes.`,
-					},
-				],
-				details,
-			};
+			const text = `Worker #${run.id} ${action} (${run.worker}). Its report will arrive as a message when it finishes.`;
+			return { content: [{ type: "text", text }], details };
 		},
 
 		renderCall(args, theme, context) {
-			const task = (args.task ?? "").trim();
-			const shown = context.expanded ? task : (task.split("\n")[0] ?? "");
+			const task = context.expanded ? (args.task ?? "").trim() : firstLine(args.task ?? "");
 			const target = args.worker !== undefined ? `#${args.worker} ` : args.fork ? "fork " : "";
-			return new Text(`${theme.fg("toolTitle", theme.bold(`delegate ${target}`))}${theme.fg("muted", shown)}`, 0, 0);
+			return new Text(`${theme.fg("toolTitle", theme.bold(`delegate ${target}`))}${theme.fg("muted", task)}`, 0, 0);
 		},
 
 		renderResult(result, _options, theme) {
 			const details = result.details as StartDetails | undefined;
-			if (!details) {
-				const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-				return new Text(theme.fg("error", text), 0, 0);
-			}
+			if (!details?.action) return errorResult(result, theme);
 			return new Text(theme.fg("dim", `worker #${details.id} ${details.action} · ${details.worker}`), 0, 0);
+		},
+	});
+
+	pi.registerMessageRenderer(MONITOR_EVENT, (message, options, theme) => {
+		const details = message.details as MonitorEventDetails;
+		const box = new Box(options.outputPad, 0, (text) => theme.bg("customMessageBg", text));
+		box.addChild(new Text(theme.fg("dim", details.header), 0, 0));
+		if (details.text) box.addChild(new Text(collapse(details.text, options, theme), 0, 0));
+		return box;
+	});
+
+	// Starts `command` in its own process group, logs stdout and stderr to a file, and
+	// delivers stdout lines (batched) and the exit as monitor-event messages. With a cron
+	// schedule, runs it at each matching minute instead, until stopped.
+	function startMonitor(ctx: ExtensionContext, command: string, cron?: { expr: string; parsed: Cron }): MonitorRun {
+		const id = ++monitorCount;
+		const log = join(tmpdir(), `pi-monitor-${id}-${Date.now()}.log`);
+		const fd = openSync(log, "a");
+		const mon: MonitorRun = { id, command, pid: 0, log, status: "running", start: Date.now(), cron: cron?.expr };
+		monitors.push(mon);
+		prune(monitors);
+
+		let pending: string[] = [];
+		let more = 0;
+		let timer: NodeJS.Timeout | undefined;
+		let cronTimer: NodeJS.Timeout | undefined;
+		let proc: ReturnType<typeof spawn> | undefined;
+		let buffer = "";
+		let stopped = false;
+		let stoppedByUser = false;
+		let finished = false;
+		let events = 0;
+		let lastEvent = Number.NEGATIVE_INFINITY;
+		let muted = false;
+		// Log size when the last event went out: the exit message only shows output after it.
+		let delivered = 0;
+
+		const send = (content: string, header: string, text: string) =>
+			wakeSupervisor(MONITOR_EVENT, content, { id, header, text } satisfies MonitorEventDetails);
+		// Sends the pending batch, unless the supervisor is busy: then it waits for agent_settled.
+		const deliver = () => {
+			timer = undefined;
+			if (busy || finished || !pending.length) return;
+			const text = pending.join("\n") + (more ? `\n… +${more} more lines (see ${log})` : "");
+			pending = [];
+			more = 0;
+			delivered = fstatSync(fd).size;
+			lastEvent = Date.now();
+			// The schedule already limits how often a cron monitor wakes us.
+			if (cron || events++ < MONITOR_MAX_EVENTS) {
+				send(`Monitor #${id}: ${text}`, `${monitorName(mon)} · ${elapsed(mon)}`, text);
+				return;
+			}
+			muted = true;
+			const notice = `Monitor #${id} muted after ${MONITOR_MAX_EVENTS} events; output is still logged at ${log}; you'll still get its exit.`;
+			send(notice, `monitor #${id} · muted`, notice);
+		};
+		// Batches for a moment, then at most one event per MONITOR_WAKE_MS.
+		const schedule = (delay: number) => {
+			if (timer || finished || !pending.length) return;
+			timer = setTimeout(deliver, Math.max(delay, lastEvent + MONITOR_WAKE_MS - Date.now()));
+		};
+		mon.wake = () => schedule(0);
+		const onLine = (line: string) => {
+			const text = clean(line).trimEnd().slice(0, MONITOR_LINE_CHARS);
+			// Blank lines are not worth a turn.
+			if (muted || !text.trim()) return;
+			if (pending.length < MONITOR_BATCH_LINES) pending.push(text);
+			else more++;
+			schedule(MONITOR_BATCH_MS);
+		};
+		// One message for the exit, with the output not yet delivered (pending batch included).
+		const finish = (code: number | null, signal: string | null) => {
+			if (finished) return;
+			finished = true;
+			clearTimeout(timer);
+			clearTimeout(cronTimer);
+			closeSync(fd);
+			Object.assign(mon, { end: Date.now(), code, status: stopped || code === null ? "stopped" : "exited" });
+			showWidget(ctx);
+			liveTui?.requestRender();
+			const what =
+				mon.status === "exited"
+					? `exited with code ${code}`
+					: stopped
+						? `was stopped${stoppedByUser ? " by the user" : ""}`
+						: `stopped by ${signal}`;
+			const lines = clean(readTail(log, 16 * 1024, delivered))
+				.split("\n")
+				.filter((line) => line.trim())
+				.map((line) => line.trimEnd().slice(0, MONITOR_LINE_CHARS));
+			const tail = lines.slice(-MONITOR_BATCH_LINES).join("\n");
+			const earlier = lines.length > MONITOR_BATCH_LINES ? `… earlier lines in ${log}\n` : "";
+			// A stopped cron monitor gets a short message: its quiet runs' output is in the log.
+			const text = cron ? `log: ${log}` : tail ? `${earlier}${tail}` : `(no new output; log ${log})`;
+			const summary = `${what} after ${elapsed(mon)}`;
+			send(`Monitor #${id} ${summary}: ${firstLine(command)}\n\n${text}`, `${monitorName(mon)} · ${summary} · ${firstLine(command)}`, text);
+		};
+
+		// Spawns one run of the command; `done` gets its exit.
+		const run = (done: (code: number | null, signal: string | null) => void) => {
+			// detached: its own process group, so stopping it kills its children too.
+			const child = spawn("bash", ["-c", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", fd] });
+			proc = child;
+			mon.pid = child.pid ?? 0;
+			buffer = "";
+			child.stdout?.setEncoding("utf8");
+			child.stdout?.on("data", (chunk: string) => {
+				if (finished) return;
+				writeSync(fd, chunk);
+				const lines = (buffer + chunk).split("\n");
+				buffer = lines.pop() ?? "";
+				lines.forEach(onLine);
+			});
+			// A failed spawn emits error, then close.
+			child.on("error", (error) => !finished && writeSync(fd, `${error.message}\n`));
+			child.on("close", (code, signal) => {
+				proc = undefined;
+				if (buffer && cron) onLine(buffer);
+				done(code, signal);
+			});
+		};
+
+		const killGroup = (signal: NodeJS.Signals) => {
+			// pid 0 (spawn failed) would signal pi's own process group.
+			if (!proc || mon.pid <= 0) return;
+			try {
+				process.kill(-mon.pid, signal);
+			} catch {}
+		};
+		mon.stop = (byUser = false) => {
+			stopped = true;
+			stoppedByUser = byUser;
+			const child = proc;
+			killGroup("SIGTERM");
+			setTimeout(() => proc && proc === child && killGroup("SIGKILL"), 3000).unref();
+			if (cron) finish(null, null);
+		};
+
+		if (!cron) {
+			run(finish);
+		} else {
+			const fire = () => {
+				const now = Date.now();
+				if (now >= (mon.next as number)) {
+					const at = clock(now);
+					writeSync(fd, `--- run ${new Date(now).toLocaleString()}${proc ? " skipped: previous run still going" : ""} ---\n`);
+					if (!proc) run((code) => code && onLine(`run at ${at} exited with code ${code}`));
+					mon.next = nextRun(cron.parsed, mon.next as number);
+					liveTui?.requestRender();
+				}
+				// setTimeout waits at most ~24 days: wake at least daily until the next run is due.
+				cronTimer = setTimeout(fire, Math.min((mon.next as number) - Date.now(), 86_400_000));
+			};
+			mon.next = nextRun(cron.parsed, Date.now());
+			fire();
+		}
+		showWidget(ctx);
+		return mon;
+	}
+
+	pi.registerTool({
+		name: "monitor",
+		label: "Monitor",
+		description:
+			"Run a bash command as a background process and get notified of its output. Returns immediately. " +
+			"Every stdout line wakes you as a message (batched: at most one message per 10 s and 10 lines per message, held while you are busy; muted after 20 messages); " +
+			"stdout and stderr both go to a log file you can read any time; one final message reports the exit code and the output not yet delivered. " +
+			"With schedule (5-field cron, local time), the command runs at each matching minute until stopped: each run's stdout lines and failed runs wake you; quiet successful runs do not; schedules only run while this pi session is open. " +
+			"Stop a monitor with monitor({ stop: N }).",
+		promptSnippet:
+			"Run a bash command in the background (dev server, long build or test run, log tail, polling) or on a cron schedule; stdout lines arrive as messages, plus one on exit",
+		promptGuidelines: [
+			"Use monitor instead of delegate when the job is just a process to run or watch: a dev server, a long build or test run, tailing a log, or polling until something is ready (e.g. `until curl -sf localhost:3000 >/dev/null; do sleep 2; done; echo ready`); use delegate only when the work needs an agent's judgment.",
+			"Each stdout line of a monitor command wakes you: print only lines worth reacting to — filter with grep --line-buffered and redirect noisy output to a file; you can read the monitor's log file any time.",
+			"For recurring checks use monitor with a cron schedule, and make its command print only when something needs attention (quiet runs don't wake you); monitor schedules only run while this pi session is open.",
+		],
+		parameters: Type.Object({
+			command: Type.Optional(Type.String({ description: "Bash command to run in the background" })),
+			schedule: Type.Optional(
+				Type.String({ description: "Cron expression (minute hour day-of-month month day-of-week, local time) to run command on" }),
+			),
+			stop: Type.Optional(Type.Number({ description: "Monitor number to stop (instead of command)" })),
+		}),
+		// Not callable from other tools: a codemode script must not start hidden processes.
+		exposure: "model-only",
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			// Print/json mode exits after the prompt and would never deliver the events.
+			if (!ctx.hasUI) throw new Error("monitor needs an interactive session; use bash instead");
+			if ((params.command === undefined) === (params.stop === undefined)) {
+				throw new Error("Give monitor exactly one of command or stop");
+			}
+			if (params.stop !== undefined) {
+				const mon = monitors.find((candidate) => candidate.id === params.stop);
+				if (!mon || !isRunning(mon)) throw new Error(`Monitor #${params.stop} is not running`);
+				mon.stop?.();
+				const summary = `Monitor #${mon.id} stopped.`;
+				return { content: [{ type: "text", text: summary }], details: { id: mon.id, summary } };
+			}
+			const parsed = params.schedule === undefined ? undefined : parseCron(params.schedule);
+			// Fails for expressions that never match (e.g. Feb 30) before anything starts.
+			if (parsed) nextRun(parsed, Date.now());
+			const mon = startMonitor(ctx, params.command as string, parsed && { expr: params.schedule!.trim(), parsed });
+			const summary = mon.cron
+				? `Cron monitor #${mon.id} scheduled (${mon.cron}), next run ${clock(mon.next as number)}.`
+				: `Monitor #${mon.id} started (pid ${mon.pid}).`;
+			const text = `${summary} Each${mon.cron ? " run's" : ""} stdout line is delivered to you as an event; full output (stdout+stderr) in ${mon.log}. Stop it with monitor({ stop: ${mon.id} }).`;
+			return { content: [{ type: "text", text }], details: { id: mon.id, summary } satisfies MonitorStartDetails };
+		},
+
+		renderCall(args, theme) {
+			const what =
+				args.stop !== undefined ? `stop #${args.stop}` : `${args.schedule ? `[${args.schedule}] ` : ""}${firstLine(args.command ?? "")}`;
+			return new Text(`${theme.fg("toolTitle", theme.bold("monitor "))}${theme.fg("muted", what)}`, 0, 0);
+		},
+
+		renderResult(result, _options, theme) {
+			const details = result.details as MonitorStartDetails | undefined;
+			if (!details?.summary) return errorResult(result, theme);
+			return new Text(theme.fg("dim", details.summary), 0, 0);
 		},
 	});
 }

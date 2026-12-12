@@ -12,6 +12,9 @@
  * sends a desktop notification. pi fires ui_prompt_start/ui_prompt_end around
  * every select/confirm/input/editor/custom call and coalesces nested prompts,
  * so this covers permission gates, review pickers and the like in one place.
+ *
+ * While supervisor.ts workers run ("supervisor:workers" events) the pane stays
+ * busy even when the supervisor itself is idle; its monitors do not count.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -36,6 +39,8 @@ export default function (pi: ExtensionAPI) {
 	// an idle session should return to idle, not look like a running turn.
 	let beforePrompt: AgentState | undefined;
 	let current: AgentState | undefined;
+	let workers = 0;
+	let idle = true;
 
 	function setState(state?: AgentState) {
 		current = state;
@@ -58,13 +63,23 @@ export default function (pi: ExtensionAPI) {
 		publishSession();
 	});
 
+	pi.events.on("supervisor:workers", (data) => {
+		workers = (data as { running: number }).running;
+		if (workers || !idle) return;
+		// The last worker finished while the supervisor was idle: no report turn may follow.
+		if (current === "busy") setState("done");
+		if (beforePrompt === "busy") beforePrompt = "done";
+	});
+
 	pi.on("agent_start", async (_event, ctx) => {
+		idle = false;
 		if (ctx.mode === "tui") setState("busy");
 	});
 
 	// agent_settled, not agent_end: pi may still retry, compact, or run follow-ups.
 	pi.on("agent_settled", async (_event, ctx) => {
-		if (ctx.mode === "tui") setState("done");
+		idle = true;
+		if (ctx.mode === "tui") setState(workers ? "busy" : "done");
 	});
 
 	pi.on("ui_prompt_start", async (event, ctx) => {
