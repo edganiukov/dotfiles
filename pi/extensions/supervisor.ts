@@ -5,8 +5,15 @@
  * tools (read, search, bash, codemode, MCP and other tools) for lookups and
  * quick actions, and hands coding and long-running work (monitoring, waiting
  * on a process) to a worker through `delegate`.
- * The worker is a separate `pi` process with the normal tools and none of
- * this conversation, so the supervisor has to put all it needs in the task.
+ * The worker is a separate `pi --mode rpc` process with the normal tools and
+ * none of this conversation, so the supervisor has to put all it needs in the
+ * task. With `fork` it starts from a copy of this conversation instead.
+ *
+ * `delegate` with a worker number steers that worker while it runs (an RPC
+ * steer message; its final report covers it) or resumes it once finished.
+ * Each worker keeps a session file in a temp dir of this pi process; its
+ * process exits after every run (stdin EOF), and a resume respawns it with
+ * `--session <file>`, so idle workers cost nothing and keep their context.
  *
  * /supervisor-settings picks the supervisor and worker models and thinking
  * levels, saved to ~/.pi/agent/supervisor.json. Supervisor choices apply to
@@ -18,7 +25,7 @@
  * once. Each report comes back as a "worker-report" message; only the last
  * running worker's report starts a supervisor turn, so a batch costs one turn.
  * Without a UI (print/json mode) pi would exit and kill them, so delegate
- * waits for the worker and returns its report instead.
+ * waits for the worker and returns its report instead (no steering there).
  *
  * Running workers are listed below the editor (no footer status). alt+w opens
  * a list of this session's workers: Enter opens the selected worker's live
@@ -26,7 +33,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -38,6 +45,7 @@ import {
 	getSelectListTheme,
 	getSettingsListTheme,
 	type KeybindingsManager,
+	SessionManager,
 	type Theme,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
@@ -74,11 +82,14 @@ const MAX_RUNNING = 4;
 const REPORT = "worker-report";
 // Reports stay in the supervisor's context for the rest of the session.
 const REPORT_LIMITS = { maxBytes: 16 * 1024, maxLines: 400 };
+// Extension dialogs in a worker would wait forever for an answer: we cancel them.
+const DIALOGS = ["select", "confirm", "input", "editor"];
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about.
 Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs.
 For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
-If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.`;
+If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.
+If the conversation contains the supervisor's earlier discussion, treat it as background: your assignment is the latest message.`;
 
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
@@ -98,6 +109,7 @@ type RunStatus = "running" | "done" | "failed" | "aborted";
 interface StartDetails {
 	id: number;
 	worker: string;
+	action: "started" | "forked" | "steered" | "resumed";
 }
 
 // Details of a worker-report message, for its renderer.
@@ -108,19 +120,24 @@ interface ReportDetails extends StartDetails {
 	report: string;
 }
 
-// One transcript item: assistant text (error = failed turn), a tool call or a tool result.
+// One transcript item: a supervisor message (task, steer or resume), assistant text
+// (error = failed turn), a tool call or a tool result.
 interface Entry {
-	kind: "text" | "call" | "result";
+	kind: "prompt" | "text" | "call" | "result";
 	text: string;
 	tool?: string;
 	error?: boolean;
 }
 
-// In-memory record of one delegate call, for the widget and the live view.
+// In-memory record of one worker, for the widget, the live view, steering and resuming.
+// task is the latest prompt; turns and cost add up over all its runs; start/end are the latest run's.
 interface WorkerRun {
 	id: number;
 	task: string;
 	worker: string;
+	// --model/--thinking, reused on resume.
+	args: string[];
+	session: string;
 	turns: number;
 	cost: number;
 	status: RunStatus;
@@ -130,6 +147,8 @@ interface WorkerRun {
 	streaming: string;
 	activity?: string;
 	stop?: () => void;
+	// False when the worker can no longer take messages (it is finishing).
+	steer?: (message: string) => boolean;
 }
 
 const STATUS_COLOR = { running: "accent", done: "success", failed: "error", aborted: "warning" } as const;
@@ -256,6 +275,17 @@ export default function (pi: ExtensionAPI) {
 	let shutdown = false;
 	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
 	let liveTui: TUI | undefined;
+	let sessionDir: string | undefined;
+
+	// Worker sessions only need to live as long as this pi process.
+	function workerSessionDir() {
+		if (!sessionDir) {
+			const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-"));
+			process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+			sessionDir = dir;
+		}
+		return sessionDir;
+	}
 
 	function workerSettings(ctx: ExtensionContext) {
 		const { worker = {} } = loadConfig();
@@ -326,7 +356,9 @@ export default function (pi: ExtensionAPI) {
 			if (cached?.width === width) return cached.lines;
 			const wrap = (text: string, columns: number) => (text ? wrapTextWithAnsi(text, Math.max(1, columns)) : []);
 			let lines: string[];
-			if (entry.kind === "call") {
+			if (entry.kind === "prompt") {
+				lines = [theme.fg("muted", "Supervisor"), ...wrap(entry.text, width), ""];
+			} else if (entry.kind === "call") {
 				lines = wrap(`→ ${entry.text}`, width).map((line) => theme.fg("accent", line));
 			} else if (entry.kind === "result") {
 				lines = [
@@ -361,9 +393,6 @@ export default function (pi: ExtensionAPI) {
 					elapsed(run),
 				].join(theme.fg("dim", " · "));
 				const body = [
-					theme.fg("muted", "Task"),
-					...wrapTextWithAnsi(clean(run.task), inner),
-					"",
 					...run.transcript.flatMap((entry) => entryLines(entry, inner)),
 					...(run.streaming ? wrapTextWithAnsi(clean(run.streaming), inner) : []),
 				];
@@ -610,16 +639,16 @@ export default function (pi: ExtensionAPI) {
 		return `${cut.content}\n\n[Report truncated; full report: ${path}]`;
 	}
 
-	// Spawns a worker; `finished` resolves with its capped report once it exits.
-	function startWorker(ctx: ExtensionContext, task: string, model: string, thinking: string) {
-		let last: AssistantMessage | undefined;
-		let stderr = "";
-		let aborted = false;
-
+	// Adds a new worker to the list (without starting it).
+	function newRun(task: string, model: string, thinking: string): WorkerRun {
+		const id = ++runCount;
 		const run: WorkerRun = {
-			id: ++runCount,
+			id,
 			task,
 			worker: `${model}:${thinking}`,
+			args: ["--model", model, "--thinking", thinking],
+			// pi creates the file on the first run; later runs resume it.
+			session: join(workerSessionDir(), `worker-${id}.jsonl`),
 			turns: 0,
 			cost: 0,
 			status: "running",
@@ -631,6 +660,36 @@ export default function (pi: ExtensionAPI) {
 		// Drop the oldest finished run: running ones must stay visible and stoppable.
 		const old = runs.findIndex((candidate) => candidate.status !== "running");
 		if (runs.length > MAX_RUNS && old >= 0) runs.splice(old, 1);
+		return run;
+	}
+
+	// A forked worker's session: the supervisor's conversation without its system messages
+	// (the worker would inherit the supervisor's prompt and tools) and without the in-flight
+	// delegate call, which has no result yet.
+	function forkSession(ctx: ExtensionContext, toolCallId: string): string {
+		const session = SessionManager.create(ctx.cwd, workerSessionDir());
+		for (const message of ctx.sessionManager.buildSessionProjection().messages) {
+			if (message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === toolCallId)) break;
+			if (message.role === "compactionSummary" || message.role === "branchSummary") {
+				session.appendMessage({ role: "user", content: message.summary, timestamp: message.timestamp });
+			} else if (message.role === "custom") {
+				session.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			} else if (message.role !== "system") {
+				session.appendMessage(message);
+			}
+		}
+		return session.getSessionFile() as string;
+	}
+
+	// Runs `task` in a worker process on the run's session; resolves with the capped
+	// report once the run settles and the process exits.
+	function runWorker(ctx: ExtensionContext, run: WorkerRun, task: string): Promise<string> {
+		let last: AssistantMessage | undefined;
+		let stderr = "";
+		let aborted = false;
+		let settled = false;
+
+		Object.assign(run, { task, status: "running", start: Date.now(), end: undefined, activity: undefined });
 		showWidget(ctx);
 
 		const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
@@ -639,17 +698,36 @@ export default function (pi: ExtensionAPI) {
 		delete env.TMUX_PANE;
 
 		const [command, args] = piCommand([
-			"--mode", "json", "-p", "--no-session",
-			"--model", model,
-			"--thinking", thinking,
+			"--mode", "rpc",
+			...run.args,
 			"--append-system-prompt", WORKER_PROMPT,
+			"--session", run.session,
 		]);
+		const proc = spawn(command, args, { cwd: ctx.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+		const send = (record: object) => proc.stdin.writable && proc.stdin.write(`${JSON.stringify(record)}\n`);
 
 		const handleLine = (line: string) => {
 			let event: any;
 			try {
 				event = JSON.parse(line);
 			} catch {
+				return;
+			}
+			if (event.type === "response") {
+				if (!event.success) stderr += `${event.error}\n`;
+				// A rejected prompt starts no run, so no agent_settled would come.
+				if (event.command === "prompt" && !event.success) proc.stdin.end();
+				return;
+			}
+			if (event.type === "extension_ui_request" && DIALOGS.includes(event.method)) {
+				send({ type: "extension_ui_response", id: event.id, cancelled: true });
+				return;
+			}
+			// The run is over: closing stdin lets the process exit.
+			if (event.type === "agent_settled") {
+				settled = true;
+				aborted ||= event.aborted;
+				proc.stdin.end();
 				return;
 			}
 			// Transcript for the widget and the live view.
@@ -664,6 +742,9 @@ export default function (pi: ExtensionAPI) {
 			} else if (event.type === "tool_execution_end") {
 				const text = resultPreview(event.result);
 				run.transcript.push({ kind: "result", tool: event.toolName, error: Boolean(event.isError), text });
+			} else if (event.type === "message_end" && event.message?.role === "user") {
+				const content = event.message.content;
+				run.transcript.push({ kind: "prompt", text: clean(typeof content === "string" ? content : assistantText(event.message)) });
 			} else if (event.type === "message_end" && assistant) {
 				run.streaming = "";
 				const text = clean(assistantText(event.message));
@@ -691,9 +772,21 @@ export default function (pi: ExtensionAPI) {
 			});
 		};
 
-		const finished = new Promise<number | null>((resolve, reject) => {
-			// The task goes through stdin: no argument size limit and no @file expansion.
-			const proc = spawn(command, args, { cwd: ctx.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+		run.steer = (message) => proc.stdin.writable && (send({ type: "steer", message }), true);
+		run.stop = () => {
+			aborted = true;
+			send({ type: "abort" });
+			proc.stdin.end();
+			proc.kill("SIGTERM");
+			// A second signal makes pi exit at once if the orderly shutdown hangs.
+			setTimeout(() => proc.kill("SIGTERM"), 5000).unref();
+		};
+		// A worker that dies early must not crash pi with EPIPE.
+		proc.stdin.on("error", () => {});
+		// The task goes in a JSON record: no argument size limit and no @file expansion.
+		send({ type: "prompt", message: task });
+
+		return new Promise<number | null>((resolve, reject) => {
 			let buffer = "";
 			proc.stdout.setEncoding("utf8");
 			proc.stdout.on("data", (chunk: string) => {
@@ -709,17 +802,11 @@ export default function (pi: ExtensionAPI) {
 				if (buffer.trim()) handleLine(buffer);
 				resolve(exitCode);
 			});
-			run.stop = () => {
-				aborted = true;
-				proc.kill("SIGTERM");
-			};
-			// A worker that dies before reading stdin must not crash pi with EPIPE.
-			proc.stdin.on("error", () => {});
-			proc.stdin.end(task);
 		}).then(
 			(code) => {
 				const output = last ? assistantText(last) : "";
-				const failed = aborted || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
+				const failed =
+					aborted || !settled || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
 				run.status = aborted ? "aborted" : failed ? "failed" : "done";
 				return failed
 					? [
@@ -738,11 +825,11 @@ export default function (pi: ExtensionAPI) {
 			},
 		).then((report) => {
 			run.end = Date.now();
+			run.steer = undefined;
 			showWidget(ctx);
 			liveTui?.requestRender();
 			return capReport(run, report);
 		});
-		return { run, finished };
 	}
 
 	pi.registerMessageRenderer(REPORT, (message, options, theme) => {
@@ -752,9 +839,12 @@ export default function (pi: ExtensionAPI) {
 			`worker #${details.id}`,
 			details.worker,
 			theme.fg(STATUS_COLOR[details.status], details.status),
+			details.action === "resumed" && "resumed",
 			`${details.turns} turns`,
 			`$${details.cost.toFixed(3)}`,
-		].join(" · ");
+		]
+			.filter(Boolean)
+			.join(" · ");
 		box.addChild(new Text(theme.fg("dim", stats), 0, 0));
 		if (options.expanded) {
 			box.addChild(new Markdown(details.report, 0, 0, getMarkdownTheme()));
@@ -774,10 +864,11 @@ export default function (pi: ExtensionAPI) {
 		label: "Delegate",
 		description:
 			"Start a worker agent in the background for coding or long-running work (monitoring, waiting on a process): a separate pi process that can read, edit and write files and run commands. " +
+			"With a worker number, send more instructions to that worker instead: steer it while it runs, or resume it once finished (it keeps its context). " +
 			"Returns immediately; the worker's report arrives later as a message. " +
-			"The worker sees none of this conversation, so the task must be self-contained.",
+			"A new worker sees none of this conversation (unless fork is set), so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent for coding or long-running work (monitoring, waiting on a process); its report arrives later as a message",
+			"Start a background worker agent for coding or long-running work (monitoring, waiting on a process), or steer/resume one by its number; its report arrives later as a message",
 		promptGuidelines: [
 			"You are the supervisor in this session: you talk with the user and use your own tools directly (read, search, bash for quick commands, codemode, MCP and other tools) for lookups and quick actions; use delegate for coding (editing files, multi-step changes, builds and test runs, debugging) and for long-running work such as monitoring something or waiting on a process.",
 			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); never edit files with bash, use delegate for that.",
@@ -787,25 +878,71 @@ export default function (pi: ExtensionAPI) {
 			"delegate starts the worker in the background and returns immediately; its report arrives later as a message. After delegate, do not wait, poll or re-delegate: keep talking with the user or end your turn.",
 			"Start several workers (one delegate call each) only for independent parts that touch different files; never let two delegate workers edit the same files.",
 			"When a delegate report arrives, check it (re-read changed files when it matters) and summarize for the user; call delegate again for fixes or follow-ups.",
+			"To give a running delegate worker more instructions, call delegate with its worker number; to follow up on a finished worker's work (fixes, next steps), resume it with delegate and its worker number instead of starting a new one — it keeps its context, so describe only what is new.",
+			"Set fork on delegate only when the user explicitly asks the worker to get this conversation; otherwise workers start fresh.",
 		],
 		parameters: Type.Object({
 			task: Type.String({
 				description: "Self-contained task: goal, context, relevant files, constraints, and how to verify",
 			}),
+			worker: Type.Optional(
+				Type.Number({ description: "Worker number to steer (if running) or resume (if finished)" }),
+			),
+			fork: Type.Optional(
+				Type.Boolean({
+					description:
+						"Start the new worker with a copy of this conversation. Only when the user explicitly asks for it.",
+				}),
+			),
 		}),
 		// Not callable from other tools: a codemode script calling delegate would start
 		// workers hidden from the transcript.
 		exposure: "model-only",
 
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const { model, thinking } = workerSettings(ctx);
-			if (!model) throw new Error("No model selected for the worker");
-			if (runs.filter((run) => run.status === "running").length >= MAX_RUNNING) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
+			const full = () => {
+				if (runs.filter((run) => run.status === "running").length < MAX_RUNNING) return;
 				throw new Error(`${MAX_RUNNING} workers are already running; wait for their reports before delegating more.`);
-			}
+			};
+			let run: WorkerRun;
+			let finished: Promise<string>;
+			let action: StartDetails["action"];
 
-			const { run, finished } = startWorker(ctx, params.task, model, thinking);
-			const details: StartDetails = { id: run.id, worker: run.worker };
+			if (params.worker !== undefined) {
+				const found = runs.find((candidate) => candidate.id === params.worker);
+				if (!found) {
+					const known = runs.map((candidate) => `#${candidate.id}`).join(", ") || "none";
+					throw new Error(`Unknown worker #${params.worker}; known workers: ${known}`);
+				}
+				run = found;
+				if (run.status === "running") {
+					if (!run.steer?.(params.task)) {
+						throw new Error(`Worker #${run.id} is finishing; resume it once its report arrives.`);
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Message sent to worker #${run.id}; it gets it after its current tool calls. Its report will cover it.`,
+							},
+						],
+						details: { id: run.id, worker: run.worker, action: "steered" } satisfies StartDetails,
+					};
+				}
+				full();
+				action = "resumed";
+				finished = runWorker(ctx, run, params.task);
+			} else {
+				const { model, thinking } = workerSettings(ctx);
+				if (!model) throw new Error("No model selected for the worker");
+				full();
+				if (params.fork && !ctx.sessionManager.getSessionFile()) throw new Error("fork needs a saved session");
+				run = newRun(params.task, model, thinking);
+				if (params.fork) run.session = forkSession(ctx, toolCallId);
+				action = params.fork ? "forked" : "started";
+				finished = runWorker(ctx, run, params.task);
+			}
+			const details: StartDetails = { id: run.id, worker: run.worker, action };
 
 			if (!ctx.hasUI) {
 				// Print/json mode exits after the prompt, which would kill a background worker: wait for it.
@@ -820,7 +957,8 @@ export default function (pi: ExtensionAPI) {
 			finished.then((report) => {
 				if (shutdown) return;
 				const task = (params.task.trim().split("\n")[0] ?? "").slice(0, 120);
-				const header = `Worker #${run.id} (${run.worker}) ${run.status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${task}`;
+				const status = action === "resumed" ? `${run.status} (resumed)` : run.status;
+				const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${task}`;
 				const reportDetails: ReportDetails = { ...details, status: run.status, turns: run.turns, cost: run.cost, report };
 				pi.sendMessage(
 					{ customType: REPORT, content: `${header}\n\n${report}`, display: true, details: reportDetails },
@@ -832,7 +970,7 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text",
-						text: `Worker #${run.id} started (${run.worker}). Its report will arrive as a message when it finishes.`,
+						text: `Worker #${run.id} ${action} (${run.worker}). Its report will arrive as a message when it finishes.`,
 					},
 				],
 				details,
@@ -842,7 +980,8 @@ export default function (pi: ExtensionAPI) {
 		renderCall(args, theme, context) {
 			const task = (args.task ?? "").trim();
 			const shown = context.expanded ? task : (task.split("\n")[0] ?? "");
-			return new Text(`${theme.fg("toolTitle", theme.bold("delegate "))}${theme.fg("muted", shown)}`, 0, 0);
+			const target = args.worker !== undefined ? `#${args.worker} ` : args.fork ? "fork " : "";
+			return new Text(`${theme.fg("toolTitle", theme.bold(`delegate ${target}`))}${theme.fg("muted", shown)}`, 0, 0);
 		},
 
 		renderResult(result, _options, theme) {
@@ -851,7 +990,7 @@ export default function (pi: ExtensionAPI) {
 				const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 				return new Text(theme.fg("error", text), 0, 0);
 			}
-			return new Text(theme.fg("dim", `worker #${details.id} started · ${details.worker}`), 0, 0);
+			return new Text(theme.fg("dim", `worker #${details.id} ${details.action} · ${details.worker}`), 0, 0);
 		},
 	});
 }
