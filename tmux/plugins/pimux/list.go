@@ -25,7 +25,7 @@ func stateDisplay(state agentState) (rank int, icon, label string) {
 	case done:
 		return 2, "\x1b[38;5;142m✤\x1b[0m", "done"
 	case "stopped":
-		return 4, "\x1b[38;5;142m▢\x1b[0m", "stopped"
+		return 4, "\x1b[38;5;245m○\x1b[0m", "stopped"
 	default:
 		return 3, "\x1b[38;5;142m▢\x1b[0m", "idle"
 	}
@@ -93,13 +93,9 @@ func sidebarCounts(text string) string {
 		}
 	}
 	var parts []string
-	for i, state := range []agentState{wait, busy, done, ""} {
-		count := counts[i]
-		if i == 3 {
-			count += counts[4]
-		}
+	for i, state := range []agentState{wait, busy, done, "", "stopped"} {
 		_, icon, _ := stateDisplay(state)
-		parts = append(parts, fmt.Sprintf("%s %d", icon, count))
+		parts = append(parts, fmt.Sprintf("%s %d", icon, counts[i]))
 	}
 	return strings.Join(parts, "  ")
 }

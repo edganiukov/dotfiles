@@ -67,7 +67,8 @@ by default; new windows do not automatically get one. **`prefix + a`** still
 opens the existing popup. From a tmux shell, `pimux sidebar` also toggles it.
 
 The sidebar uses the same discovery, state/freshness ordering, project scope
-and safety checks. Its header shows state counts; each agent occupies one
+and safety checks. Its header shows counts for waiting, busy, done, idle and not running
+(`○`, stopped workspaces and shell-only sessions); each agent occupies one
 compact row with its state icon, name, project and age. Stopped rows also show
 their cleanup status; questions and separate Pi titles stay in the popup.
 Type to filter and use the same shortcuts
@@ -187,14 +188,26 @@ it back.
 
 ## Resume and shells
 
-Git's worktree records are the registry. Stopped workspaces are discovered in
-the invoking repository, repositories with a directory open in tmux, and
-workspaces recorded on pimux sessions. A session records its worktree in
-`@pimux_workspace`, so it remains listed after Pi exits, the session is
-renamed, or all its shells change directory. Existing same-named sessions
-with a pane still in a managed workspace are adopted when discovered. To
-find a workspace from a project no longer open in tmux, open the popup from
-that repository. There is no separate persistent session database.
+Stopped workspaces are discovered in the invoking repository, repositories
+with a directory open in tmux, workspaces recorded on pimux sessions, and
+the session registry. A session records its worktree in `@pimux_workspace`,
+so it remains listed after Pi exits, the session is renamed, or all its
+shells change directory. Existing same-named sessions with a pane still in a
+managed workspace are adopted when discovered.
+
+The registry, `$XDG_STATE_HOME/pimux/sessions.json` (by default
+`~/.local/state/pimux/sessions.json`), keeps every managed workspace listed
+after a tmux restart or reboot, from every project. It holds one entry per
+worktree path with the main repo, name and whether it is a clove clone,
+added when pimux creates, resumes, opens a shell in or adopts a session, and
+when the list finds a managed workspace with Pi running in it. Git's worktree
+records stay the authority: the registry only names repositories to scan, so
+Ctrl-P still narrows the list to one project and a running workspace still shows
+only its live row. An entry is dropped when Ctrl-D removes the workspace,
+when its worktree no longer exists, or when Git lists its repository without
+it as a managed workspace (removed manually, or its branch renamed). A
+repository Git cannot read is skipped and its entries kept. Writes are atomic
+and locked, so the popup and sidebar can refresh at the same time.
 
 Managed workspaces must have the path `<main-repo>/.worktrees/<name>`, or be a
 clove clone at `<clone_root>/<name>/<repo>`, and have a matching branch
@@ -257,9 +270,10 @@ bypass them.
 ## Indicators
 
 Icons use plain Unicode:
-`▢` idle/stopped, `◌` busy, `✤` done, and `◆` waiting. No Nerd Font is needed.
-Colours are yellow for busy, green for done/idle/stopped, and red for waiting
-(including the global blocked notice).
+`▢` idle, `◌` busy, `✤` done, `◆` waiting, and `○` not running (a stopped
+workspace or a shell-only pimux session) in the popup and sidebar. No Nerd
+Font is needed. Colours are yellow for busy, green for done/idle, grey for
+not running, and red for waiting (including the global blocked notice).
 Tab indicators appear before the window label, separated by a single space.
 They stay visible on the selected tab, including for its active Pi pane.
 A newly opened Pi session shows `▢` before its first turn. Shell-only windows
@@ -348,7 +362,8 @@ commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
 
 Git and tmux are invoked with argument arrays, not shell-interpolated commands.
 Only fzf callbacks and tmux's popup/status command strings need shell quoting.
-There is no daemon, persistent registry, or replacement TUI: fzf still owns
+The only persistent state is the session registry, written while listing and
+acting rather than by a daemon. There is no replacement TUI: fzf still owns
 selection and prompts, and the TypeScript Pi extension publishes state and
 registers its worktree lifecycle.
 
@@ -366,4 +381,4 @@ This runs Go unit tests and the Python integration suite (requires Python 3,
 Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an isolated
 tmux server, with Pi, fzf, clove and worktrunk stubbed, including a real popup for
 last-session removal. They do not touch existing tmux sessions, start a real
-agent, or read your Git config, so commit signing never asks for a key.
+agent, read your session registry or read your Git config, so commit signing never asks for a key.

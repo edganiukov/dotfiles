@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -162,7 +163,7 @@ func TestSidebarRows(t *testing.T) {
 		t.Fatalf("multiline sidebar row: %q", r.Sidebar)
 	}
 	counts := sidebarCounts("0" + sep + "%1" + sep + "waiting\x00" + "1" + sep + "%2" + sep + "busy\x00" + "4" + sep + "/task" + sep + "stopped\x00")
-	for _, want := range []string{"◆\x1b[0m 1", "◌\x1b[0m 1", "✤\x1b[0m 0", "▢\x1b[0m 1"} {
+	for _, want := range []string{"◆\x1b[0m 1", "◌\x1b[0m 1", "✤\x1b[0m 0", "▢\x1b[0m 0", "○\x1b[0m 1"} {
 		if !strings.Contains(counts, want) {
 			t.Fatalf("counts = %q, missing %q", counts, want)
 		}
@@ -250,5 +251,95 @@ func TestRefreshFailurePreservesSnapshot(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("temporary file leaked: %v, %v", entries, err)
+	}
+}
+
+func TestStoppedIconDiffersFromIdle(t *testing.T) {
+	rank, icon, _ := stateDisplay("stopped")
+	_, idle, _ := stateDisplay("")
+	if rank != 4 || icon != "\x1b[38;5;245m○\x1b[0m" || icon == idle {
+		t.Fatalf("stopped = %d %q, idle = %q", rank, icon, idle)
+	}
+	r := makeRow("/worktree", "task", "-", "repo", "stopped", "merged", "3d", "", 36)
+	if !strings.HasPrefix(r.Display, icon+" ") || !strings.HasPrefix(r.Sidebar, icon+" ") {
+		t.Fatalf("stopped row = %#v", r)
+	}
+}
+
+func TestRegistryRoundTrip(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	path := filepath.Join(state, "pimux", "sessions.json")
+	if registry, err := loadRegistry(); err != nil || len(registry) != 0 {
+		t.Fatalf("missing registry = %v, %v", registry, err)
+	}
+	task := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task"}
+	clone := workspace{Path: "/clones/fix/repo", Main: "/repo", Name: "fix", Clone: true}
+	if err := updateRegistry([]workspace{task, clone}, nil); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := loadRegistry()
+	if err != nil || len(registry) != 2 || registry[task.Path] != task || registry[clone.Path] != clone {
+		t.Fatalf("registry = %#v, %v", registry, err)
+	}
+	// Unchanged contents are not rewritten.
+	before, _ := os.Stat(path)
+	time.Sleep(10 * time.Millisecond)
+	if err := updateRegistry([]workspace{task}, []string{"/not/registered"}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(path); !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("unchanged registry was rewritten")
+	}
+	if err := updateRegistry(nil, []string{task.Path}); err != nil {
+		t.Fatal(err)
+	}
+	if registry, err := loadRegistry(); err != nil || len(registry) != 1 || registry[clone.Path] != clone {
+		t.Fatalf("after drop = %#v, %v", registry, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected only the registry and its lock: %v, %v", entries, err)
+	}
+	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateRegistry([]workspace{task}, nil); err == nil {
+		t.Fatal("overwrote an unreadable registry")
+	}
+}
+
+func TestRegistryPathFallsBackToHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "")
+	if path, err := registryPath(); err != nil || path != filepath.Join(home, ".local", "state", "pimux", "sessions.json") {
+		t.Fatalf("path = %q, %v", path, err)
+	}
+}
+
+func TestStaleEntries(t *testing.T) {
+	root := t.TempDir()
+	live := filepath.Join(root, "repo", ".worktrees", "live")
+	renamed := filepath.Join(root, "repo", ".worktrees", "renamed")
+	elsewhere := filepath.Join(root, "other", ".worktrees", "kept")
+	for _, dir := range []string{live, renamed, elsewhere} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	main := filepath.Join(root, "repo")
+	gone := filepath.Join(main, ".worktrees", "gone")
+	registry := map[string]workspace{
+		live:      {Path: live, Main: main, Name: "live"},
+		renamed:   {Path: renamed, Main: main, Name: "renamed"},
+		gone:      {Path: gone, Main: main, Name: "gone"},
+		elsewhere: {Path: elsewhere, Main: filepath.Join(root, "other"), Name: "kept"},
+	}
+	// Git listed repo, not other: an entry there survives the failed scan.
+	stale := staleEntries(registry, map[string]bool{main: true}, map[string]bool{live: true, gone: true})
+	sort.Strings(stale)
+	if want := []string{gone, renamed}; strings.Join(stale, ",") != strings.Join(want, ",") {
+		t.Fatalf("stale = %v, want %v", stale, want)
 	}
 }

@@ -1,0 +1,126 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// The registry remembers pimux-managed workspaces across tmux restarts and
+// reboots, so the list still scans projects no longer open in tmux. Git stays
+// the authority on what a workspace is; entries only say where to look.
+func registryPath() (string, error) {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(dir) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "pimux", "sessions.json"), nil
+}
+
+// Keyed by worktree path. A missing file is an empty registry.
+func loadRegistry() (map[string]workspace, error) {
+	path, err := registryPath()
+	if err != nil {
+		return nil, err
+	}
+	registry := make(map[string]workspace)
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return registry, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &registry); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return registry, nil
+}
+
+// Readers never lock, so the file is replaced atomically from a temporary
+// file in the same directory.
+func saveRegistry(registry map[string]workspace) error {
+	path, err := registryPath()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(registry, "", "  ")
+	if err != nil {
+		return err
+	}
+	next, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(next.Name())
+	_, writeErr := next.Write(append(data, '\n'))
+	closeErr := next.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(next.Name(), path)
+}
+
+// The popup and sidebar refresh every second and may run at once, so changes
+// are read, applied and written under an exclusive lock on a sibling file.
+// Nothing is written unless an entry actually changes.
+func updateRegistry(add []workspace, drop []string) error {
+	path, err := registryPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	registry, err := loadRegistry()
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, w := range add {
+		if registry[w.Path] != w {
+			registry[w.Path] = w
+			changed = true
+		}
+	}
+	for _, path := range drop {
+		if _, ok := registry[path]; ok {
+			delete(registry, path)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return saveRegistry(registry)
+}
+
+// An entry is stale once its worktree is gone, or once Git, having listed its
+// repository, no longer reports it as a managed tree (removed manually, or its
+// branch renamed). A repository Git could not list keeps its entries.
+func staleEntries(registry map[string]workspace, scanned, managed map[string]bool) []string {
+	var stale []string
+	for path, w := range registry {
+		if _, err := os.Stat(path); os.IsNotExist(err) || (scanned[w.Main] && !managed[path]) {
+			stale = append(stale, path)
+		}
+	}
+	return stale
+}

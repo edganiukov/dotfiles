@@ -13,8 +13,10 @@ type worktree struct {
 	Locked                   bool
 }
 type workspace struct {
-	Path, Main, Name string
-	Clone            bool
+	Path  string `json:"path"`
+	Main  string `json:"main"`
+	Name  string `json:"name"`
+	Clone bool   `json:"clone"`
 }
 
 func parseWorktrees(text string) []worktree {

@@ -521,7 +521,10 @@ func (a *app) sessionInfo(id string) (pane, error) {
 }
 
 func (a *app) recordSession(w workspace, session string) error {
-	return a.run("tmux", "set-option", "-t", session, "@pimux_workspace", w.Path)
+	if err := a.run("tmux", "set-option", "-t", session, "@pimux_workspace", w.Path); err != nil {
+		return err
+	}
+	return updateRegistry([]workspace{w}, nil)
 }
 
 // Reuse an associated session even after its shells cd away or it is renamed.
@@ -938,6 +941,8 @@ func (a *app) remove(target string) (err error) {
 	if err := a.deleteWorkspace(w); err != nil {
 		return err
 	}
+	// The workspace is gone either way; a stale entry is pruned by the next list.
+	_ = updateRegistry(nil, []string{w.Path})
 	if stopPane != "" {
 		return a.run("tmux", "kill-pane", "-t", stopPane)
 	}
@@ -1270,8 +1275,10 @@ func (a *app) rows() (string, error) {
 		}
 		rows = append(rows, r)
 	}
-	// Git remains the registry. No persistent index of projects or sessions.
-	mains := make(map[string]bool)
+	// Git remains the authority on workspaces. The registry adds repositories
+	// no longer open in tmux; a broken registry must not hide the list.
+	registered, _ := loadRegistry()
+	mains := make(map[string]bool) // false: reached only through the registry
 	if scope != "" {
 		mains[scope] = true
 	} else {
@@ -1281,12 +1288,21 @@ func (a *app) rows() (string, error) {
 				mains[main] = true
 			}
 		}
+		for _, w := range registered {
+			mains[w.Main] = mains[w.Main]
+		}
 	}
-	for main := range mains {
+	scanned, managed := make(map[string]bool), make(map[string]bool)
+	var record []workspace
+	for main, reached := range mains {
 		trees, err := a.worktrees(main)
 		if err != nil {
+			if !reached {
+				continue // A registered repository may have moved or be unreadable.
+			}
 			return "", err
 		}
+		scanned[main] = true
 		for _, tree := range trees {
 			w, ok := managedTree(main, tree)
 			if !ok {
@@ -1307,6 +1323,7 @@ func (a *app) rows() (string, error) {
 				}
 				continue
 			}
+			managed[tree.Path] = true
 			if info, err := os.Stat(tree.Path); err != nil || !info.IsDir() {
 				continue
 			}
@@ -1334,6 +1351,10 @@ func (a *app) rows() (string, error) {
 				}
 			}
 			if active {
+				// Registers sessions started before the registry existed.
+				if registered[w.Path] != w {
+					record = append(record, w)
+				}
 				continue
 			}
 			// A stopped workspace has no live state to age, so date it by its
@@ -1346,6 +1367,10 @@ func (a *app) rows() (string, error) {
 			}
 			rows = append(rows, r)
 		}
+	}
+	if stale := staleEntries(registered, scanned, managed); len(record) > 0 || len(stale) > 0 {
+		// Listing still works from Git alone if the registry cannot be written.
+		_ = updateRegistry(record, stale)
 	}
 	// A shell-only managed session has a stable session target, not a stopped
 	// workspace target: Enter switches to it without starting a second Pi.

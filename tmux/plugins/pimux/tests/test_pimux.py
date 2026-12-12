@@ -46,7 +46,9 @@ class AgentsTest(unittest.TestCase):
         # Test-side Git keeps the original PATH, so stubs in bin only affect pimux.
         self.git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         self.env = dict(self.git_env, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
-                        TMPDIR=str(self.root), TEST_DIR=str(self.root), TEST_SOCKET=self.socket, REAL_TMUX=TMUX)
+                        TMPDIR=str(self.root), TEST_DIR=str(self.root), TEST_SOCKET=self.socket, REAL_TMUX=TMUX,
+                        XDG_STATE_HOME=str(self.root / "state"))
+        self.registry = self.root / "state" / "pimux" / "sessions.json"
         for key in ("TMUX", "TMUX_PANE"):
             self.env.pop(key, None)
         self.executable("tmux", '''#!/usr/bin/env python3
@@ -1281,6 +1283,59 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.git("worktree", "add", "-qb", "unmanaged", str(self.root / "unmanaged"))
         self.assertEqual(self.listed_ids(), [str(workspace)])
 
+    def registered(self):
+        return json.loads(self.registry.read_text()) if self.registry.exists() else {}
+
+    def test_registry_lists_stopped_workspaces_after_tmux_forgets_the_project(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.assertEqual(self.registered(), {str(workspace): {
+            "path": str(workspace), "main": str(self.repo), "name": "task", "clone": False}})
+        # A running Pi still has only its live row.
+        self.assertEqual(self.listed_ids(cwd=self.root), [pane])
+        # As after a tmux restart: nothing open in tmux reaches the repository.
+        self.tmux("kill-session", "-t", "=task")
+        self.tmux("respawn-pane", "-k", "-t", "%0", "-c", str(self.root), "sleep", "600")
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir()
+        result = self.run_script("pimux-list.sh", cwd=unrelated, args=("--rows",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [row] = result.stdout.splitlines()
+        self.assertEqual(row.split(SEP)[1], str(workspace))
+        self.assertTrue(row.split(SEP)[2].startswith("\x1b[38;5;245m○\x1b[0m task "), row)
+        self.assertIn("merged", row)
+        # A registered repository that has gone does not fail the list.
+        missing = self.root / "missing"
+        entries = self.registered()
+        entries[str(missing / ".worktrees" / "x")] = {"path": str(missing / ".worktrees" / "x"),
+                                                      "main": str(missing), "name": "x", "clone": False}
+        self.registry.write_text(json.dumps(entries))
+        self.assertEqual(self.listed_ids(cwd=unrelated), [str(workspace)])
+        self.assertEqual(list(self.registered()), [str(workspace)])
+
+    def test_registry_entry_is_dropped_by_removal(self):
+        workspace = self.stopped_task()
+        self.assertIn(str(workspace), self.registered())
+        result = self.action("remove", workspace, "task")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(workspace.exists())
+        self.assertEqual(self.registered(), {})
+
+    def test_registry_prunes_manually_removed_and_renamed_workspaces(self):
+        workspace = self.stopped_task()
+        self.git("worktree", "add", "-qb", "other", str(self.worktree("other")))
+        self.tmux("new-session", "-d", "-s", "other", "-c", str(self.worktree("other")),
+                  "-P", "-F", "#{pane_id}", "sleep", "600")
+        # Unregistered workspaces with a live Pi pane get registered.
+        pane = self.tmux("list-panes", "-t", "=other", "-F", "#{pane_id}")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.listed_ids()
+        self.assertEqual(sorted(self.registered()), sorted([str(workspace), str(self.worktree("other"))]))
+        self.git("worktree", "remove", str(workspace))
+        self.git("branch", "-m", "other", "renamed", cwd=self.worktree("other"))
+        self.listed_ids(cwd=self.root)
+        self.assertEqual(self.registered(), {})
+
     def test_running_workspace_is_not_listed_twice(self):
         pane = self.create_task()
         self.assertEqual(self.listed_ids(), [pane])
@@ -1308,7 +1363,7 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(row.count("task"), 1, row)
         self.assertIn(project, row)
         self.assertIn("merged", row)
-        self.assertTrue(row.startswith("\x1b[38;5;142m▢\x1b[0m "), row)
+        self.assertTrue(row.startswith("\x1b[38;5;245m○\x1b[0m "), row)
 
     def test_row_shows_pi_session_name_only_when_it_differs(self):
         pane = self.create_task()
