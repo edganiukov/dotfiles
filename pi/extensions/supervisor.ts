@@ -6,9 +6,14 @@
  * The worker is a separate `pi` process with the normal tools and none of
  * this conversation, so the supervisor has to put all it needs in the task.
  *
- * Supervisor model and thinking level: pi's own /model and thinking controls
- * (defaults from settings.json). Worker model and thinking level: /worker,
- * saved to ~/.pi/agent/supervisor.json; unset means "same as supervisor".
+ * /supervisor-settings picks the supervisor and worker models and thinking
+ * levels, saved to ~/.pi/agent/supervisor.json. Supervisor choices apply to
+ * the current session right away and to new sessions started without
+ * --model/--models/--thinking; unset worker fields mean "same as supervisor".
+ *
+ * Running workers are listed below the editor. alt+w opens a live view of the
+ * running worker (or the last one): ←/→ switch between this session's
+ * workers, Esc closes the view without stopping anything.
  */
 
 import { spawn } from "node:child_process";
@@ -20,9 +25,29 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 	getMarkdownTheme,
+	getSelectListTheme,
+	getSettingsListTheme,
+	type KeybindingsManager,
+	type Theme,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	Container,
+	fuzzyFilter,
+	Input,
+	Key,
+	Markdown,
+	matchesKey,
+	SelectList,
+	type SettingItem,
+	SettingsList,
+	stripTerminalSequences,
+	type TUI,
+	Text,
+	truncateToWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 // Set in the worker's environment so this extension stays out of its way.
@@ -31,14 +56,27 @@ const WORKER_ENV = "PI_SUPERVISOR_WORKER";
 const WORKER_ONLY_TOOLS = ["bash", "edit", "write"];
 const SUPERVISOR_TOOLS = ["read", "grep", "find", "ls", "delegate"];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+// Explicit CLI choices win over the saved supervisor defaults.
+const MODEL_FLAGS = ["--model", "--models", "--thinking"];
+const SAME = "same as supervisor";
+const VIEW_SHORTCUT = "alt+w";
+const WIDGET = "supervisor-workers";
+const MAX_RUNS = 20;
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions.
 Do the task completely, then reply with a short report: what you changed (files), how you verified it, and anything left unresolved.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.`;
 
-interface WorkerConfig {
+type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
+
+interface ModelSettings {
 	model?: string;
 	thinking?: string;
+}
+
+interface Config {
+	supervisor?: ModelSettings;
+	worker?: ModelSettings;
 }
 
 interface DelegateDetails {
@@ -49,14 +87,53 @@ interface DelegateDetails {
 	output?: string;
 }
 
+type RunStatus = "running" | "done" | "failed" | "aborted";
+
+// One transcript item: assistant text (error = failed turn), a tool call or a tool result.
+interface Entry {
+	kind: "text" | "call" | "result";
+	text: string;
+	tool?: string;
+	error?: boolean;
+}
+
+// In-memory record of one delegate call, for the widget and the live view.
+interface WorkerRun {
+	id: number;
+	task: string;
+	details: DelegateDetails;
+	status: RunStatus;
+	start: number;
+	end?: number;
+	transcript: Entry[];
+	streaming: string;
+	activity?: string;
+}
+
+const STATUS_COLOR = { running: "accent", done: "success", failed: "error", aborted: "warning" } as const;
+
 const configPath = () => join(getAgentDir(), "supervisor.json");
 
-function loadConfig(): WorkerConfig {
+function loadConfig(): Config {
 	try {
 		return JSON.parse(readFileSync(configPath(), "utf8"));
 	} catch {
 		return {};
 	}
+}
+
+function saveSetting(section: keyof Config, key: keyof ModelSettings, value: string | undefined) {
+	const config = loadConfig();
+	// JSON.stringify drops undefined, so clearing a field removes it from the file.
+	config[section] = { ...config[section], [key]: value };
+	writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
+}
+
+const modelName = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
+
+function findModel(ctx: ExtensionContext, name: string) {
+	const slash = name.indexOf("/");
+	return ctx.modelRegistry.find(name.slice(0, slash), name.slice(slash + 1));
 }
 
 // Compiled pi is its own executable; under node or bun, rerun the CLI script.
@@ -72,50 +149,373 @@ function assistantText(message: AssistantMessage): string {
 		.trim();
 }
 
+// Worker output ends up in our own UI: drop escape sequences and control characters.
+function clean(text: string): string {
+	return stripTerminalSequences(text)
+		.replace(/\t/g, "    ")
+		.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+}
+
+function callPreview(name: string, args: any): string {
+	const main = args?.command ?? args?.path ?? args?.pattern;
+	const shown = typeof main === "string" ? main : JSON.stringify(args ?? {});
+	return clean(`${name} ${shown}`).replace(/\s+/g, " ").slice(0, 200);
+}
+
+function resultPreview(result: any): string {
+	const text = clean(
+		(result?.content ?? []).flatMap((part: any) => (part.type === "text" ? [part.text] : [])).join("\n"),
+	).trim();
+	const kept = text.split("\n").slice(0, 12).join("\n").slice(0, 1500);
+	return kept.length < text.length ? `${kept}\n…` : kept;
+}
+
+function elapsed(run: WorkerRun): string {
+	const seconds = Math.round(((run.end ?? Date.now()) - run.start) / 1000);
+	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+}
+
+// SettingsList submenu: a list with type-to-filter, since there are ~50 models.
+function picker(
+	theme: Theme,
+	keybindings: KeybindingsManager,
+	title: string,
+	options: string[],
+	current: string,
+	done: (value?: string) => void,
+): Component {
+	const listKeys = [
+		"tui.select.up",
+		"tui.select.down",
+		"tui.select.pageUp",
+		"tui.select.pageDown",
+		"tui.select.confirm",
+		"tui.select.cancel",
+	];
+	const search = new Input();
+	const build = (query: string) => {
+		const shown = fuzzyFilter(options, query, (option) => option);
+		const list = new SelectList(
+			shown.map((value) => ({ value, label: value })),
+			10,
+			getSelectListTheme(),
+		);
+		list.setSelectedIndex(query ? 0 : Math.max(0, shown.indexOf(current)));
+		list.onSelect = (item) => done(item.value);
+		list.onCancel = () => done();
+		return list;
+	};
+	let list = build("");
+	return {
+		render: (width) => [
+			truncateToWidth(theme.fg("accent", title), width),
+			...search.render(width),
+			...list.render(width),
+			truncateToWidth(theme.fg("dim", "type to search · enter select · esc back"), width),
+		],
+		invalidate() {},
+		handleInput(data) {
+			if (listKeys.some((key) => keybindings.matches(data, key as any))) {
+				list.handleInput(data);
+			} else {
+				search.handleInput(data);
+				list = build(search.getValue());
+			}
+		},
+	};
+}
+
 export default function (pi: ExtensionAPI) {
 	if (process.env[WORKER_ENV]) return;
 
+	const runs: WorkerRun[] = [];
+	let runCount = 0;
+	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
+	let liveTui: TUI | undefined;
+
 	function workerSettings(ctx: ExtensionContext) {
-		const config = loadConfig();
-		const model = config.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-		return { model, thinking: config.thinking ?? pi.getThinkingLevel() };
+		const { worker = {} } = loadConfig();
+		const model = worker.model ?? (ctx.model ? modelName(ctx.model) : undefined);
+		return { model, thinking: worker.thinking ?? pi.getThinkingLevel() };
 	}
 
 	function updateStatus(ctx: ExtensionContext) {
-		const config = loadConfig();
+		const { worker = {} } = loadConfig();
 		ctx.ui.setStatus(
 			"supervisor",
-			config.model ? `worker: ${config.model}:${config.thinking}` : "worker: same as supervisor",
+			worker.model || worker.thinking
+				? `worker: ${worker.model ?? "same model"}:${worker.thinking ?? "same thinking"}`
+				: "worker: same as supervisor",
 		);
 	}
 
-	pi.on("session_start", (_event, ctx) => {
+	async function applySupervisorDefaults(ctx: ExtensionContext) {
+		const { supervisor = {} } = loadConfig();
+		if (supervisor.model && supervisor.model !== (ctx.model && modelName(ctx.model))) {
+			const model = findModel(ctx, supervisor.model);
+			if (!model) ctx.ui.notify(`Supervisor model ${supervisor.model} not found`, "warning");
+			else if (!(await pi.setModel(model))) ctx.ui.notify(`No API key for ${supervisor.model}`, "warning");
+		}
+		if (supervisor.thinking) pi.setThinkingLevel(supervisor.thinking as ThinkingLevel);
+	}
+
+	function showWidget(ctx: ExtensionContext) {
+		if (ctx.mode !== "tui") return;
+		if (!runs.some((run) => run.status === "running")) {
+			ctx.ui.setWidget(WIDGET, undefined);
+			return;
+		}
+		ctx.ui.setWidget(
+			WIDGET,
+			(tui, theme) => {
+				liveTui = tui;
+				return {
+					render: (width: number) => [
+						...runs
+							.filter((run) => run.status === "running")
+							.map((run) => {
+								const parts = [
+									`worker #${run.id}`,
+									run.details.worker,
+									`${run.details.turns} turns`,
+									`$${run.details.cost.toFixed(3)}`,
+									run.activity && `→ ${run.activity}`,
+								];
+								const line = parts.filter(Boolean).join(" · ");
+								return truncateToWidth(` ${theme.fg("accent", "●")} ${theme.fg("muted", line)}`, width);
+							}),
+						truncateToWidth(theme.fg("dim", `   ${VIEW_SHORTCUT} to view workers`), width),
+					],
+					invalidate() {},
+				};
+			},
+			{ placement: "belowEditor" },
+		);
+	}
+
+	// Full-screen live transcript of one worker run; closing it leaves the worker alone.
+	function workerView(
+		tui: TUI,
+		theme: Theme,
+		keybindings: KeybindingsManager,
+		done: () => void,
+		initial: WorkerRun,
+	): Component & { dispose(): void } {
+		let run = initial;
+		let top = 0;
+		let follow = true;
+		let page = 1;
+		let maxTop = 0;
+		let cache = new WeakMap<Entry, { width: number; lines: string[] }>();
+		// Keep the elapsed time moving while the worker is quiet (e.g. a long command).
+		const timer = setInterval(() => run.status === "running" && tui.requestRender(), 1000);
+
+		const entryLines = (entry: Entry, width: number): string[] => {
+			const cached = cache.get(entry);
+			if (cached?.width === width) return cached.lines;
+			const wrap = (text: string, columns: number) => (text ? wrapTextWithAnsi(text, Math.max(1, columns)) : []);
+			let lines: string[];
+			if (entry.kind === "call") {
+				lines = wrap(`→ ${entry.text}`, width).map((line) => theme.fg("accent", line));
+			} else if (entry.kind === "result") {
+				lines = [
+					theme.fg(entry.error ? "error" : "muted", `  ${entry.error ? "✗" : "✓"} ${entry.tool}`),
+					...wrap(entry.text, width - 4).map((line) => theme.fg("dim", `    ${line}`)),
+					"",
+				];
+			} else {
+				lines = [...wrap(entry.text, width).map((line) => (entry.error ? theme.fg("error", line) : line)), ""];
+			}
+			cache.set(entry, { width, lines });
+			return lines;
+		};
+
+		const scroll = (delta: number) => {
+			top = Math.max(0, Math.min(maxTop, (follow ? maxTop : top) + delta));
+			follow = top >= maxTop;
+		};
+
+		const switchRun = (delta: number) => {
+			run = runs[(runs.indexOf(run) + delta + runs.length) % runs.length] ?? run;
+			follow = true;
+		};
+
+		return {
+			// PageUp/PageDown scroll this view instead of the fullscreen transcript.
+			capturesViewportInput: true,
+			render(width: number): string[] {
+				const height = Math.max(5, tui.terminal.rows);
+				const inner = Math.max(1, width - 2);
+				const header = [
+					theme.fg("accent", theme.bold(`worker #${run.id}`)),
+					run.details.worker,
+					theme.fg(STATUS_COLOR[run.status], run.status),
+					`${run.details.turns} turns`,
+					`$${run.details.cost.toFixed(3)}`,
+					elapsed(run),
+					theme.fg("dim", `${runs.indexOf(run) + 1}/${runs.length}`),
+				].join(theme.fg("dim", " · "));
+				const body = [
+					theme.fg("muted", "Task"),
+					...wrapTextWithAnsi(clean(run.task), inner),
+					"",
+					...run.transcript.flatMap((entry) => entryLines(entry, inner)),
+					...(run.streaming ? wrapTextWithAnsi(clean(run.streaming), inner) : []),
+				];
+				page = height - 4;
+				maxTop = Math.max(0, body.length - page);
+				top = follow ? maxTop : Math.min(top, maxTop);
+				const visible = body.slice(top, top + page);
+				while (visible.length < page) visible.push("");
+				const hint = `↑↓ scroll · pgup/pgdn page · ←→ switch worker · esc close · ${follow ? "following" : "scrolled"}`;
+				const rule = theme.fg("border", "─".repeat(inner));
+				// Pad every line so the overlay fully covers the chat underneath.
+				return [header, rule, ...visible, rule, theme.fg("dim", hint)].map((line) =>
+					truncateToWidth(` ${line}`, width, "…", true),
+				);
+			},
+			handleInput(data: string) {
+				if (keybindings.matches(data, "tui.select.cancel")) return done();
+				if (matchesKey(data, Key.left)) switchRun(-1);
+				else if (matchesKey(data, Key.right) || matchesKey(data, Key.tab)) switchRun(1);
+				else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
+				else if (keybindings.matches(data, "tui.select.down")) scroll(1);
+				else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
+				else if (keybindings.matches(data, "tui.select.pageDown")) scroll(page);
+				else return;
+				tui.requestRender();
+			},
+			invalidate() {
+				cache = new WeakMap();
+			},
+			dispose() {
+				clearInterval(timer);
+			},
+		};
+	}
+
+	async function openView(ctx: ExtensionContext) {
+		const run = runs.findLast((candidate) => candidate.status === "running") ?? runs.at(-1);
+		if (!run) {
+			ctx.ui.notify("No workers have run in this session yet", "info");
+			return;
+		}
+		await ctx.ui.custom<void>(
+			(tui, theme, keybindings, done) => workerView(tui, theme, keybindings, done, run),
+			{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", row: 0, col: 0 } },
+		);
+	}
+
+	pi.on("session_start", async (event, ctx) => {
 		const kept = pi.getActiveTools().filter((name) => !WORKER_ONLY_TOOLS.includes(name));
 		pi.setActiveTools([...new Set([...kept, ...SUPERVISOR_TOOLS])]);
+		const explicit = process.argv.some((arg) => MODEL_FLAGS.includes(arg.split("=")[0]));
+		if ((event.reason === "startup" || event.reason === "new") && !explicit) await applySupervisorDefaults(ctx);
 		updateStatus(ctx);
 	});
 
-	pi.registerCommand("worker", {
-		description: "Choose the worker model and thinking level",
-		handler: async (_args, ctx) => {
-			const same = "Same as supervisor";
-			const models = ctx.scopedModels.length
-				? ctx.scopedModels.map((scoped) => scoped.model)
-				: ctx.modelRegistry.getAvailable();
-			const model = await ctx.ui.select("Worker model", [
-				same,
-				...models.map((m) => `${m.provider}/${m.id}`),
-			]);
-			if (!model) return;
+	pi.registerShortcut(VIEW_SHORTCUT, {
+		description: "Show the live view of delegate workers",
+		handler: (ctx) => openView(ctx),
+	});
 
-			let config: WorkerConfig = {};
-			if (model !== same) {
-				const thinking = await ctx.ui.select("Worker thinking level", THINKING_LEVELS);
-				if (!thinking) return;
-				config = { model, thinking };
+	pi.registerCommand("supervisor-settings", {
+		description: "Choose the supervisor and worker models and thinking levels",
+		handler: async (_args, ctx) => {
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("/supervisor-settings requires the TUI", "error");
+				return;
 			}
-			writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
-			updateStatus(ctx);
+			const models = (
+				ctx.scopedModels.length ? ctx.scopedModels.map((scoped) => scoped.model) : ctx.modelRegistry.getAvailable()
+			).map(modelName);
+			const { worker = {} } = loadConfig();
+			// ctx.model is a snapshot: remember what we actually switched to.
+			let supervisorModel = ctx.model ? modelName(ctx.model) : "none";
+
+			await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+				const submenu = (title: string, options: string[]) => (current: string, close: (value?: string) => void) =>
+					picker(theme, keybindings, title, options, current, close);
+				const items: SettingItem[] = [
+					{
+						id: "supervisor-model",
+						label: "Supervisor model",
+						description: "Used now and saved as the default for new sessions",
+						currentValue: supervisorModel,
+						submenu: submenu("Supervisor model", models),
+					},
+					{
+						id: "supervisor-thinking",
+						label: "Supervisor thinking",
+						description: "Used now and saved as the default for new sessions",
+						currentValue: pi.getThinkingLevel(),
+						submenu: submenu("Supervisor thinking", THINKING_LEVELS),
+					},
+					{
+						id: "worker-model",
+						label: "Worker model",
+						description: "Model of the pi process started by delegate",
+						currentValue: worker.model ?? SAME,
+						submenu: submenu("Worker model", [SAME, ...models]),
+					},
+					{
+						id: "worker-thinking",
+						label: "Worker thinking",
+						description: "Thinking level of the pi process started by delegate",
+						currentValue: worker.thinking ?? SAME,
+						submenu: submenu("Worker thinking", [SAME, ...THINKING_LEVELS]),
+					},
+				];
+
+				const change = async (id: string, value: string) => {
+					if (id === "supervisor-model") {
+						const model = findModel(ctx, value);
+						if (model && (await pi.setModel(model))) {
+							supervisorModel = value;
+							saveSetting("supervisor", "model", value);
+							// setModel falls back to pi's default thinking; keep ours, as a new session would.
+							const { thinking } = loadConfig().supervisor ?? {};
+							if (thinking) pi.setThinkingLevel(thinking as ThinkingLevel);
+						} else {
+							ctx.ui.notify(model ? `No API key for ${value}` : `Model ${value} not found`, "error");
+						}
+						list.updateValue(id, supervisorModel);
+						list.updateValue("supervisor-thinking", pi.getThinkingLevel());
+					} else if (id === "supervisor-thinking") {
+						pi.setThinkingLevel(value as ThinkingLevel);
+						list.updateValue(id, pi.getThinkingLevel());
+						saveSetting("supervisor", "thinking", pi.getThinkingLevel());
+					} else {
+						saveSetting("worker", id === "worker-model" ? "model" : "thinking", value === SAME ? undefined : value);
+						updateStatus(ctx);
+					}
+					tui.requestRender();
+				};
+
+				const list = new SettingsList(
+					items,
+					items.length,
+					getSettingsListTheme(),
+					(id, value) => {
+						change(id, value).catch((error) => ctx.ui.notify(String(error), "error"));
+					},
+					() => done(),
+				);
+				return {
+					// Let PageUp/PageDown page the lists instead of scrolling the fullscreen transcript.
+					capturesViewportInput: true,
+					render: (width: number) => [
+						truncateToWidth(theme.fg("accent", theme.bold("Supervisor settings")), width),
+						"",
+						...list.render(width),
+					],
+					invalidate: () => list.invalidate(),
+					handleInput(data: string) {
+						list.handleInput(data);
+						tui.requestRender();
+					},
+				};
+			});
 		},
 	});
 
@@ -149,6 +549,25 @@ export default function (pi: ExtensionAPI) {
 			let stderr = "";
 			let aborted = false;
 
+			const run: WorkerRun = {
+				id: ++runCount,
+				task: params.task,
+				details,
+				status: "running",
+				start: Date.now(),
+				transcript: [],
+				streaming: "",
+			};
+			runs.push(run);
+			if (runs.length > MAX_RUNS) runs.shift();
+			showWidget(ctx);
+			const finish = (status: RunStatus) => {
+				run.status = status;
+				run.end = Date.now();
+				showWidget(ctx);
+				liveTui?.requestRender();
+			};
+
 			const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
 			// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
 			delete env.TMUX;
@@ -168,6 +587,30 @@ export default function (pi: ExtensionAPI) {
 				} catch {
 					return;
 				}
+				// Transcript for the widget and the live view.
+				const assistant = event.message?.role === "assistant";
+				if (event.type === "message_start" && assistant) {
+					run.streaming = "";
+				} else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
+					run.streaming += event.assistantMessageEvent.delta;
+				} else if (event.type === "tool_execution_start") {
+					run.activity = callPreview(event.toolName, event.args);
+					run.transcript.push({ kind: "call", text: run.activity });
+				} else if (event.type === "tool_execution_end") {
+					const text = resultPreview(event.result);
+					run.transcript.push({ kind: "result", tool: event.toolName, error: Boolean(event.isError), text });
+				} else if (event.type === "message_end" && assistant) {
+					run.streaming = "";
+					const text = clean(assistantText(event.message));
+					if (text) run.transcript.push({ kind: "text", text });
+					const error = event.message.errorMessage;
+					if (error) run.transcript.push({ kind: "text", text: clean(error), error: true });
+				} else {
+					return;
+				}
+				// Renders are deferred, so this also covers the turn and cost updates below.
+				liveTui?.requestRender();
+
 				if (event.type !== "message_end" || event.message?.role !== "assistant") return;
 
 				const message = event.message as AssistantMessage;
@@ -217,10 +660,14 @@ export default function (pi: ExtensionAPI) {
 				// A worker that dies before reading stdin must not crash pi with EPIPE.
 				proc.stdin.on("error", () => {});
 				proc.stdin.end(params.task);
+			}).catch((error) => {
+				finish("failed");
+				throw error;
 			});
 
 			const output = last ? assistantText(last) : "";
 			const failed = aborted || code !== 0 || last?.stopReason === "error" || last?.stopReason === "aborted";
+			finish(aborted ? "aborted" : failed ? "failed" : "done");
 			const report = failed
 				? [
 						aborted ? "Worker was aborted." : code !== 0 ? `Worker exited with code ${code}.` : "Worker failed.",
