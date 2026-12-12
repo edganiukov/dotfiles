@@ -96,8 +96,17 @@ const MONITOR_MAX_EVENTS = 20;
 const REPORT_LIMITS = { maxBytes: 8 * 1024, maxLines: 200 };
 // Extension dialogs in a worker would wait forever for an answer: we cancel them.
 const DIALOGS = ["select", "confirm", "input", "editor"];
+// Workers and monitors run unattended: an editor, pager or credential prompt would hang them.
+// ssh fails instead of asking for a passphrase or host key (agent keys still work); a user's own GIT_SSH_COMMAND wins.
+const UNATTENDED_ENV = {
+	GIT_EDITOR: "true",
+	GIT_TERMINAL_PROMPT: "0",
+	GIT_PAGER: "cat",
+	PAGER: "cat",
+	GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
+};
 
-const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about.
+const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about, and do not commit, push, or change branches or the stash unless the task says so.
 Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs. Aim for 20 lines or fewer.
 For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.
@@ -298,7 +307,8 @@ function readTail(path: string, bytes: number, start = 0): string {
 	}
 }
 
-const configPath = () => join(getAgentDir(), "supervisor.json");
+// PI_SUPERVISOR_CONFIG overrides the path (e.g. for tests).
+const configPath = () => process.env.PI_SUPERVISOR_CONFIG || join(getAgentDir(), "supervisor.json");
 
 function loadConfig(): Config {
 	try {
@@ -558,7 +568,7 @@ export default function (pi: ExtensionAPI) {
 	let runningWorkers = 0;
 	function emitWorkers() {
 		const running = runs.filter(isRunning).length;
-		if (running === runningWorkers) return;
+		if (shutdown || running === runningWorkers) return;
 		runningWorkers = running;
 		pi.events.emit("supervisor:workers", { running });
 	}
@@ -624,7 +634,8 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function showWidget(ctx: ExtensionContext) {
-		if (ctx.mode !== "tui") return;
+		// Workers and monitors stopped by shutdown end after it: their ctx is stale then (using it throws).
+		if (shutdown || ctx.mode !== "tui") return;
 		clearInterval(widgetTimer);
 		widgetTimer = undefined;
 		if (![...runs, ...monitors].some(isRunning)) {
@@ -741,6 +752,20 @@ export default function (pi: ExtensionAPI) {
 		busy = false;
 		for (const mon of monitors) mon.wake?.();
 	});
+
+	// /new, /resume, /fork and /clone shut this session down, which stops every running worker
+	// and monitor: ask first. Quit and /reload have no hook that can cancel them.
+	async function confirmStop(ctx: ExtensionContext) {
+		const workers = runs.filter(isRunning).length;
+		const mons = monitors.filter(isRunning).length;
+		if (!ctx.hasUI || !(workers || mons)) return;
+		const counts = [workers && plural(workers, "worker"), mons && plural(mons, "monitor")].filter(Boolean).join(" and ");
+		const one = workers + mons === 1;
+		const ok = await ctx.ui.confirm(`${counts} ${one ? "is" : "are"} running`, `Stop ${one ? "it" : "them"} and continue?`);
+		if (!ok) return { cancel: true };
+	}
+	pi.on("session_before_switch", (_event, ctx) => confirmStop(ctx));
+	pi.on("session_before_fork", (_event, ctx) => confirmStop(ctx));
 
 	pi.on("session_shutdown", () => {
 		shutdown = true;
@@ -921,7 +946,7 @@ export default function (pi: ExtensionAPI) {
 		showWidget(ctx);
 		emitWorkers();
 
-		const env: NodeJS.ProcessEnv = { ...process.env, [WORKER_ENV]: "1" };
+		const env: NodeJS.ProcessEnv = { ...process.env, ...UNATTENDED_ENV, [WORKER_ENV]: "1" };
 		// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
 		delete env.TMUX;
 		delete env.TMUX_PANE;
@@ -932,10 +957,23 @@ export default function (pi: ExtensionAPI) {
 			"--append-system-prompt", WORKER_PROMPT,
 			"--session", run.session,
 		]);
-		const proc = spawn(command, args, { cwd: ctx.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+		// detached: its own session, out of the terminal's process group (no terminal signals or prompts).
+		const proc = spawn(command, args, { cwd: ctx.cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+		// Signals the worker's whole process group, or just the worker if that fails; not once it
+		// has exited, when its pid may belong to another process.
+		const kill = (signal: NodeJS.Signals) => {
+			if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+			try {
+				process.kill(-proc.pid, signal);
+			} catch {
+				proc.kill(signal);
+			}
+		};
 		const send = (record: object) => proc.stdin.writable && proc.stdin.write(`${JSON.stringify(record)}\n`);
 
 		const handleLine = (line: string) => {
+			// A worker stopped by shutdown may still print its last events; pi is stale by then.
+			if (shutdown) return;
 			let event: any;
 			try {
 				event = JSON.parse(line);
@@ -1000,9 +1038,9 @@ export default function (pi: ExtensionAPI) {
 			aborted = true;
 			send({ type: "abort" });
 			proc.stdin.end();
-			proc.kill("SIGTERM");
+			kill("SIGTERM");
 			// A second signal makes pi exit at once if the orderly shutdown hangs.
-			setTimeout(() => proc.kill("SIGTERM"), 5000).unref();
+			setTimeout(() => kill("SIGTERM"), 5000).unref();
 		};
 		// A worker that dies early must not crash pi with EPIPE.
 		proc.stdin.on("error", () => {});
@@ -1274,7 +1312,12 @@ export default function (pi: ExtensionAPI) {
 		// Spawns one run of the command; `done` gets its exit.
 		const run = (done: (code: number | null, signal: string | null) => void) => {
 			// detached: its own process group, so stopping it kills its children too.
-			const child = spawn("bash", ["-c", command], { cwd: ctx.cwd, detached: true, stdio: ["ignore", "pipe", fd] });
+			const child = spawn("bash", ["-c", command], {
+				cwd: ctx.cwd,
+				env: { ...process.env, ...UNATTENDED_ENV },
+				detached: true,
+				stdio: ["ignore", "pipe", fd],
+			});
 			proc = child;
 			mon.pid = child.pid ?? 0;
 			buffer = "";
