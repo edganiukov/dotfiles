@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.8.0",
+  "lastChangelogVersion": "1.10.0",
   "defaultThinkingLevel": "xhigh",
   "theme": "dark",
   "collapseChangelog": true,
@@ -31,5 +31,6 @@
   "defaultProjectTrust": "always",
   "httpIdleTimeoutMs": 0,
   "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3",
-  "packages": []
+  "packages": [],
+  "radiusIntroShown": true
 }
