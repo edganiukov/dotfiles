@@ -89,6 +89,53 @@ from agent discovery and workspace-use checks, so it cannot block cleanup.
 If the last real pane in its window closes, the sidebar closes on the next
 refresh. Confirmed done-agent removal still finishes Git cleanup first.
 
+## Dashboard
+
+**`prefix + ←`** (or `pimux --native`) switches to a full-screen agents
+dashboard, modelled on Claude Code's `claude agents` view. It lives in its own
+tmux session, `pimux`, created on first use and then kept running, so later
+presses only switch to it. Pressing the key in the dashboard goes back to the
+previous session, so it toggles. Outside tmux, `pimux --native` creates the
+dashboard if needed and attaches to it. An unrelated session already named
+`pimux` is refused rather than reused.
+
+Rows sit under headings: **Needs input** (waiting), **Working** (busy) and
+**Completed** (done) always, then **Idle** and **Not running** (stopped
+workspaces and shell-only sessions) when they have rows. An empty heading says
+what lands there. Each row shows the state icon, name and window.pane, project,
+the cleanup status of a stopped row, the age and, dimmed, the question or Pi's
+own session title. The footer carries Pi's logo, the scope, the
+`@pimux-worktree` tool new sessions use, and the state counts.
+
+The keys are the popup's, with these differences:
+
+- Type to filter (fuzzy, like fzf); ↑/↓ select; `?` with an empty filter lists
+  the shortcuts.
+- Enter, Ctrl-O and Ctrl-N switch the client to their target, and the dashboard
+  returns to its list. Stop and remove return to it too. Row keys do nothing
+  when no row is selected.
+- The name, stop and remove prompts take over the input line, with the question
+  above it. Ctrl-D again in the removal prompt forces it, as in the popup.
+- Esc goes back to the previous session, or from a prompt back to the list.
+  Ctrl-C quits the dashboard and ends its session; its clients move to the most
+  recently used other session rather than detaching.
+
+Actions run with the dashboard suspended, so their output, Git progress, setup
+hooks and worktrunk prompts use the pane just as in the popup. A failed action
+stays on screen until Enter or Esc; after a setup hook warning, the client
+switches to the new session only then. The dashboard refreshes every second
+while a client shows it, and not at all otherwise. It refreshes at once when
+shown again: tmux reports the focus change with `focus-events on`, and
+otherwise it notices within a second. New sessions and Ctrl-P use the main
+checkout of the pane that first opened it. Like the sidebar, its pane is never
+an agent or a workspace user, so it cannot block cleanup.
+
+There are three ways back to it: `prefix + ←`; `pimux back`, which switches to
+a running dashboard (or, from inside it, to the previous session), does nothing
+when there is none and never creates one; and **←** in Pi when the editor is
+empty and no prompt is open, which runs `pimux back` (`pi/extensions/tmux.ts`).
+With text in the editor, ← moves the cursor as usual.
+
 ## Create
 
 Press **Ctrl-N**, enter a name, and press Enter to create it. **Esc** returns
@@ -305,7 +352,7 @@ bypass them.
 
 Icons use plain Unicode:
 `▢` idle, `◌` busy, `✤` done, `◆` waiting, and `○` not running (a stopped
-workspace or a shell-only pimux session) in the popup and sidebar. No Nerd
+workspace or a shell-only pimux session) in the popup, sidebar and dashboard. No Nerd
 Font is needed. Colours are yellow for busy, green for done/idle, grey for
 not running, and red for waiting (including the global blocked notice).
 Tab indicators appear before the window label, separated by a single space.
@@ -342,8 +389,10 @@ mid-task while you are elsewhere.
 
 Runs on Linux and macOS. Requires Git, tmux with popup support, **fzf 0.74+**
 (timer refresh and row-ID tracking), `tput` for prompt sizing, and Pi with
-`--name` and `--continue` support. **Go 1.22+** is needed to build, not to run.
-There are no third-party Go modules or C dependencies.
+`--name` and `--continue` support; the dashboard needs no fzf. **Go 1.26+** is
+needed to build, not to run. The dashboard's Bubble Tea v2 and Lip Gloss v2 are
+the only third-party Go modules, pinned in `go.sum`; the first build downloads
+them through Go's module proxy. There are no C dependencies.
 
 Install from the dotfiles root:
 
@@ -351,7 +400,8 @@ Install from the dotfiles root:
 make pimux
 ```
 
-This runs `CGO_ENABLED=0 go install -trimpath .` in the plugin directory. Go
+This runs `CGO_ENABLED=0 go install -trimpath .` in the plugin directory,
+fetching the modules on first use. Go
 installs `pimux` into `GOBIN`, or `GOPATH/bin` when `GOBIN` is unset (normally
 `~/go/bin`; these dotfiles use `~/.go/bin`). That directory must be on the
 `PATH` seen by tmux. The launcher uses the installed binary, not a local build.
@@ -369,8 +419,10 @@ it. Other agents are ignored unless their tmux session was created by pimux.
 
 Existing options: `@pimux-key` (default `a`), `@pimux-width` (`50%`),
 `@pimux-height` (`30%`), `@pimux-sidebar-key` (`A`), `@pimux-worktree` (`git`),
-`@pimux-sidebar-width` (`36` columns), and
-`@pimux-{idle,busy,done,wait}-{icon,style}`.
+`@pimux-sidebar-width` (`36` columns), `@pimux-native-key` (`Left`), and
+`@pimux-{idle,busy,done,wait}-{icon,style}`. The dashboard key deliberately
+replaces tmux's default `prefix + Left` (`select-pane -L`); set
+`@pimux-native-key` to keep it.
 Put `#{pimux}` before the label in both window status formats, and
 `#{pimux_blocked}` in `status-right`. The global notice updates with tmux's
 `status-interval` (one second in these dotfiles). `@pimux-commands` and Claude
@@ -389,17 +441,24 @@ as executable `pimux` into a directory on that machine's tmux `PATH`.
 ## Implementation
 
 `pimux.tmux` is a thin launcher for the Go executable. The binary handles tmux
-setup (`init`), the popup (`list`), optional sidebar (`sidebar`), creation
+setup (`init`), the popup (`list`), optional sidebar (`sidebar`), the dashboard
+(`--native` and `back`), creation
 (`new`), actions (`action`), and the global blocked count (`status`). Internal `list --rows` and `list --refresh`
 commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
-`protect <pane>` and `release <pane>` register Pi's worktree lifecycle.
+`protect <pane>` and `release <pane>` register Pi's worktree lifecycle, and
+`--native --run` runs the dashboard in its pane. The global `@pimux_native_pane`
+records that pane, which is marked `@pimux_native`.
 
 Git and tmux are invoked with argument arrays, not shell-interpolated commands.
 Only fzf callbacks and tmux's popup/status command strings need shell quoting.
 The only persistent state is the session registry, written while listing and
-acting rather than by a daemon. There is no replacement TUI: fzf still owns
+acting rather than by a daemon. fzf still owns the popup's and the sidebar's
 selection and prompts, and the TypeScript Pi extension publishes state and
-registers its worktree lifecycle.
+registers its worktree lifecycle. The dashboard draws its own with Bubble Tea
+and Lip Gloss, but asks the same questions and runs the same action code as the
+popup. `dashboard.go` holds its state, keys, tmux lifecycle and actions without
+any terminal library; `dashboard_tea.go` only runs the event loop, decodes keys,
+draws, and hands the terminal to actions.
 
 Action output streams directly while stderr is copied in memory for the error
 screen. Signal cancellation terminates foreground commands and releases popup
@@ -414,5 +473,5 @@ make -C tmux/plugins/pimux test
 This runs Go unit tests and the Python integration suite (requires Python 3,
 Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an isolated
 tmux server, with Pi, fzf, clove and worktrunk stubbed, including a real popup for
-last-session removal. They do not touch existing tmux sessions, start a real
+last-session removal and the dashboard driven with `send-keys`. They do not touch existing tmux sessions, start a real
 agent, read your session registry or read your Git config, so commit signing never asks for a key.

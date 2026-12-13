@@ -25,6 +25,7 @@ type app struct {
 	errOut io.Writer
 
 	sidebar    bool
+	dashboard  bool
 	navigation string
 }
 
@@ -80,6 +81,21 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			}
 			return closePopup, a.sidebarAction(args[2], target)
 		}
+	case "--native":
+		if len(args) == 1 {
+			return closePopup, a.openDashboard("")
+		}
+		// Internal: the dashboard pane runs the TUI itself.
+		if len(args) == 2 && args[1] == "--run" {
+			return closePopup, a.runDashboard()
+		}
+		if len(args) == 2 {
+			return closePopup, a.openDashboard(args[1])
+		}
+	case "back":
+		if len(args) == 1 {
+			return closePopup, a.back()
+		}
 	case "new":
 		if len(args) == 1 {
 			return a.newSession()
@@ -105,7 +121,7 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return closePopup, a.initTmux()
 		}
 	}
-	return closePopup, fmt.Errorf("usage: pimux [list [--rows|--refresh|--scope] | sidebar | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
+	return closePopup, fmt.Errorf("usage: pimux [list [--rows|--refresh|--scope] | --native | back | sidebar | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
 }
 
 func (a *app) command(name string, args ...string) *exec.Cmd {
@@ -176,7 +192,7 @@ func (a *app) panes() ([]pane, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !p.Sidebar {
+		if !p.Sidebar && !p.Native {
 			panes = append(panes, p)
 		}
 	}
@@ -251,6 +267,11 @@ func (a *app) initTmux() error {
 		}
 	}
 	if err := a.interpolate("status-right", "#{pimux_blocked}", "#("+shellQuote(a.exe)+" status)"); err != nil {
+		return err
+	}
+	// The dashboard needs no fzf. run-shell has no TMUX_PANE, so pass the pane.
+	if err := a.run("tmux", "bind-key", a.option("@pimux-native-key", "Left"), "run-shell", "-b",
+		shellQuote(a.exe)+" --native '#{pane_id}'"); err != nil {
 		return err
 	}
 	if _, err := exec.LookPath("fzf"); err != nil {
@@ -458,8 +479,8 @@ func (a *app) sidebarAction(action, target string) error {
 }
 
 func (a *app) switchClient(target string) error {
-	if a.sidebar {
-		// Keep setup warnings visible in the sidebar until acknowledged.
+	if a.sidebar || a.dashboard {
+		// Keep setup warnings visible in the sidebar or dashboard until acknowledged.
 		a.navigation = target
 		return nil
 	}
@@ -812,23 +833,35 @@ func (a *app) jump(target string) error {
 }
 
 func (a *app) stop(target string) error {
-	if strings.HasPrefix(target, "$") {
-		return fmt.Errorf("Pi is not running; close the tmux session before removing its workspace")
-	}
-	if !strings.HasPrefix(target, "%") {
-		return fmt.Errorf("this workspace is already stopped")
-	}
-	p, err := a.paneInfo(target)
+	question, err := a.stopQuestion(target)
 	if err != nil {
 		return err
 	}
-	answer, err := a.ask("Stop Pi in "+p.label()+"? Its branch and worktree will be kept. [y/N] ", "enter confirm | esc back")
+	answer, err := a.ask(question, "enter confirm | esc back")
 	if errors.Is(err, Err) {
 		return nil
 	}
 	if err != nil || (answer != "y" && answer != "Y") {
 		return err
 	}
+	return a.stopConfirmed(target)
+}
+
+func (a *app) stopQuestion(target string) (string, error) {
+	if strings.HasPrefix(target, "$") {
+		return "", fmt.Errorf("Pi is not running; close the tmux session before removing its workspace")
+	}
+	if !strings.HasPrefix(target, "%") {
+		return "", fmt.Errorf("this workspace is already stopped")
+	}
+	p, err := a.paneInfo(target)
+	if err != nil {
+		return "", err
+	}
+	return "Stop Pi in " + p.label() + "? Its branch and worktree will be kept. [y/N] ", nil
+}
+
+func (a *app) stopConfirmed(target string) error {
 	if _, err := a.paneInfo(target); err != nil {
 		return err
 	}
@@ -925,33 +958,61 @@ func (a *app) shell(target string) error {
 	return a.openSession(w, session)
 }
 
-func (a *app) remove(target string) (err error) {
+// A removal prompt: what it asks, and what confirming it acts on.
+type removal struct {
+	w                       workspace
+	stopPane                string
+	question, force, footer string
+}
+
+func (a *app) remove(target string) error {
+	r, err := a.prepareRemoval(target)
+	if err != nil {
+		return err
+	}
+	answer, err := a.ask(r.question+"\n"+r.force, r.footer, "--print-query", "--expect=ctrl-d")
+	if errors.Is(err, Err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// ctrl-d prints its name on a line after the query, which a typed query cannot do.
+	answer, key, _ := strings.Cut(answer, "\n")
+	forced := key == "ctrl-d"
+	if !forced && answer != r.w.Name {
+		return nil
+	}
+	return a.removeConfirmed(r, forced)
+}
+
+func (a *app) prepareRemoval(target string) (removal, error) {
 	path, stopPane, label, state := target, "", "", agentState("")
 	if strings.HasPrefix(target, "$") {
 		p, err := a.sessionInfo(target)
 		if err != nil {
-			return err
+			return removal{}, err
 		}
 		path = p.Workspace
 	}
 	if strings.HasPrefix(target, "%") {
 		p, err := a.paneInfo(target)
 		if err != nil {
-			return err
+			return removal{}, err
 		}
 		path, stopPane, label, state = p.Path, p.ID, p.label(), p.State
 	}
 	w, err := a.workspaceInfo(path)
 	if err != nil {
-		return err
+		return removal{}, err
 	}
 	// Force cannot override a lock pimux does not own either: nothing to offer.
 	if err := a.checkLock(w); err != nil {
-		return err
+		return removal{}, err
 	}
 	force, err := a.forceLine(w, stopPane, state)
 	if err != nil {
-		return err
+		return removal{}, err
 	}
 	question := "Remove "
 	if stopPane != "" {
@@ -965,22 +1026,14 @@ func (a *app) remove(target string) (err error) {
 	} else {
 		question += " Type " + w.Name + " to confirm:"
 	}
-	answer, err := a.ask(question+"\n"+force, footer, "--print-query", "--expect=ctrl-d")
-	if errors.Is(err, Err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	// ctrl-d prints its name on a line after the query, which a typed query cannot do.
-	answer, key, _ := strings.Cut(answer, "\n")
-	forced := key == "ctrl-d"
-	if !forced && answer != w.Name {
-		return nil
-	}
+	return removal{w, stopPane, question, force, footer}, nil
+}
+
+func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 	// Re-resolve branch conventions and recheck state, other panes and files
 	// after confirmation, before stopping anything or deleting any data.
-	w, err = a.workspaceInfo(w.Path)
+	stopPane := r.stopPane
+	w, err := a.workspaceInfo(r.w.Path)
 	if err != nil {
 		return err
 	}
@@ -1337,12 +1390,28 @@ func (a *app) listPrompt() string {
 }
 
 func (a *app) rows() (string, error) {
-	panes, err := a.panes()
+	rows, err := a.agentRows(a.scope())
 	if err != nil {
 		return "", err
 	}
+	var text strings.Builder
+	for _, r := range rows {
+		if a.sidebar {
+			fmt.Fprintf(&text, "%d%s%s%s%s\x00", r.Rank, sep, r.ID, sep, r.Sidebar)
+		} else {
+			fmt.Fprintf(&text, "%d%s%s%s%s\n", r.Rank, sep, r.ID, sep, r.Display)
+		}
+	}
+	return text.String(), nil
+}
+
+// Discovers and sorts the rows in scope (a main worktree, or "" for all).
+func (a *app) agentRows(scope string) ([]row, error) {
+	panes, err := a.panes()
+	if err != nil {
+		return nil, err
+	}
 	var rows []row
-	scope := a.scope()
 	dirs := map[string]bool{a.dir: true}
 	now := time.Now()
 	width := 0
@@ -1419,7 +1488,7 @@ func (a *app) rows() (string, error) {
 			if !reached {
 				continue // A registered repository may have moved or be unreadable.
 			}
-			return "", err
+			return nil, err
 		}
 		scanned[main] = true
 		for _, tree := range trees {
@@ -1437,7 +1506,7 @@ func (a *app) rows() (string, error) {
 				if tree.Path != main && protected {
 					w := workspace{Path: tree.Path, Main: main}
 					if err := a.setWorkspaceLock(w, workspaceInUse(tree.Path, panes, "")); err != nil {
-						return "", err
+						return nil, err
 					}
 				}
 				continue
@@ -1450,7 +1519,7 @@ func (a *app) rows() (string, error) {
 			for _, p := range panes {
 				if p.Workspace == "" && p.Session == w.Name && within(p.Path, w.Path) {
 					if err := a.recordSession(w, p.SessionID); err != nil {
-						return "", err
+						return nil, err
 					}
 					for i := range panes {
 						if panes[i].SessionID == p.SessionID {
@@ -1460,7 +1529,7 @@ func (a *app) rows() (string, error) {
 				}
 			}
 			if err := a.setWorkspaceLock(w, workspaceInUse(w.Path, panes, "")); err != nil {
-				return "", err
+				return nil, err
 			}
 			active := false
 			for _, p := range panes {
@@ -1518,15 +1587,7 @@ func (a *app) rows() (string, error) {
 		}
 		return rows[i].ID < rows[j].ID
 	})
-	var text strings.Builder
-	for _, r := range rows {
-		if a.sidebar {
-			fmt.Fprintf(&text, "%d%s%s%s%s\x00", r.Rank, sep, r.ID, sep, r.Sidebar)
-		} else {
-			fmt.Fprintf(&text, "%d%s%s%s%s\n", r.Rank, sep, r.ID, sep, r.Display)
-		}
-	}
-	return text.String(), nil
+	return rows, nil
 }
 
 func (a *app) terminalWidth() int {

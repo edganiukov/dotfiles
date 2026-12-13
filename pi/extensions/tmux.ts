@@ -15,11 +15,14 @@
  *
  * While supervisor.ts workers run ("supervisor:workers" events) the pane stays
  * busy even when the supervisor itself is idle; its monitors do not count.
+ *
+ * ← with an empty editor and no prompt open runs `pimux back`, which shows the
+ * pimux dashboard if one is running; every other key passes through.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { notify } from "./lib/notify.ts";
-import { type AgentState, inTmux, publish, publishName, publishSession } from "./lib/tmux-agent-state.ts";
+import { type AgentState, inTmux, pimuxBack, publish, publishName, publishSession } from "./lib/tmux-agent-state.ts";
 
 // pi only names a session when asked to, so fall back to a short id to keep
 // unnamed sessions distinguishable.
@@ -41,6 +44,8 @@ export default function (pi: ExtensionAPI) {
 	let current: AgentState | undefined;
 	let workers = 0;
 	let idle = true;
+	let prompting = false;
+	let stopKeys: (() => void) | undefined;
 
 	function setState(state?: AgentState) {
 		current = state;
@@ -51,6 +56,12 @@ export default function (pi: ExtensionAPI) {
 		setState();
 		await publishName("pi");
 		publishSession(sessionLabel(ctx));
+		if (ctx.mode !== "tui") return;
+		stopKeys = ctx.ui.onTerminalInput((data) => {
+			if ((data !== "\x1b[D" && data !== "\x1bOD") || prompting || ctx.ui.getEditorText() !== "") return undefined;
+			pimuxBack();
+			return { consume: true };
+		});
 	});
 
 	pi.on("session_info_changed", async (event, ctx) => {
@@ -58,6 +69,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		stopKeys?.();
+		stopKeys = undefined;
 		setState();
 		await publishName();
 		publishSession();
@@ -84,6 +97,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("ui_prompt_start", async (event, ctx) => {
 		if (ctx.mode !== "tui") return;
+		prompting = true;
 		beforePrompt = current;
 		setState("wait");
 		const label = sessionLabel(ctx) ?? "pi";
@@ -92,6 +106,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("ui_prompt_end", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
+		prompting = false;
 		setState(beforePrompt);
 		beforePrompt = undefined;
 	});

@@ -55,6 +55,13 @@ export async function publishName(name?: string) {
 	});
 }
 
+/** Show the pimux dashboard, if one is running. Without pimux this does nothing. */
+export function pimuxBack() {
+	if (!pane) return;
+
+	execFile("pimux", ["back"], () => {});
+}
+
 /** Label this pane's agent session for the agent list, or clear it. */
 export function publishSession(label?: string) {
 	if (!pane) return;

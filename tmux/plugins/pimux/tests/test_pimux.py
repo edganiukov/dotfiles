@@ -2298,6 +2298,177 @@ time.sleep(600)
         self.assertNotIn("#{pimux_blocked}", status)
         self.assertTrue(status.endswith("clock"))
 
+    def pimux(self, *args, **env):
+        return subprocess.run([str(BINARY), *args], cwd=self.repo, env=dict(self.env, **env),
+                              text=True, capture_output=True, timeout=10)
+
+    def switched(self):
+        path = self.root / "switch.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def screen(self, pane):
+        return self.tmux("capture-pane", "-p", "-t", pane)
+
+    def open_dashboard(self, **env):
+        result = self.pimux("--native", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dashboard = self.tmux("show-option", "-gqv", "@pimux_native_pane")
+        self.wait_until(lambda: "? for shortcuts" in self.screen(dashboard), "dashboard did not start")
+        self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
+        (self.root / "switch.json").unlink()
+        return dashboard
+
+    def keys(self, pane, *keys):
+        # One at a time: Escape followed at once by another key reads as Alt.
+        for key in keys:
+            self.tmux("send-keys", "-t", pane, key)
+            time.sleep(0.1)
+
+    def test_dashboard_lists_agents_by_state_and_enter_switches_to_one(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        dashboard = self.open_dashboard()
+        self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard, "#{session_name}"), "pimux")
+        self.wait_until(lambda: "✤ task" in self.screen(dashboard), "rows did not load")
+        screen = self.screen(dashboard)
+        for text in ("Needs input\n  Agents with a question or waiting on your decision land here",
+                     "Working\n  Agents at work", "Completed\n❯ ✤ task 0.0", "❯ type to filter · ctrl-n new session",
+                     "pimux · all projects · new sessions: git", "1 completed · ? for shortcuts"):
+            self.assertIn(text, screen)
+        self.assertNotIn("Not running", screen)
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: self.switched() is not None, "enter did not switch")
+        self.assertEqual(self.switched(), ["switch-client", "-t", self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
+        # The dashboard stays, back at its list.
+        self.wait_until(lambda: "❯ ✤ task" in self.screen(dashboard), "dashboard did not return to its list")
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", dashboard, "@pimux_native"), "1")
+
+    def test_dashboard_creates_a_session(self):
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "C-n")
+        self.wait_until(lambda: "Session name" in self.screen(dashboard), "name prompt did not open")
+        self.keys(dashboard, "fresh", "Enter")
+        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fresh"], "creation did not switch to it")
+        self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fresh"], "cwd": str(self.worktree("fresh"))})
+        self.wait_until(lambda: "type to filter" in self.screen(dashboard), "dashboard did not return to its list")
+
+    def test_dashboard_stops_after_confirmation(self):
+        pane = self.create_task()
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "▢ task" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "C-x")
+        self.wait_until(lambda: "Stop Pi in task?" in self.screen(dashboard), "stop confirmation did not open")
+        self.keys(dashboard, "y", "Enter")
+        self.wait_until(lambda: pane not in self.tmux("list-panes", "-a", "-F", "#{pane_id}").split(), "Pi was not stopped")
+        self.wait_until(lambda: "○ task" in self.screen(dashboard), "dashboard did not return to its list")
+        self.assertTrue(self.worktree("task").exists())
+        self.assertIsNone(self.switched())
+
+    def test_dashboard_double_ctrl_d_forces_removal(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.commit("unfinished", cwd=self.worktree("task"))
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "◌ task" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "ctrl-d to force" in self.screen(dashboard), "force line did not appear")
+        prompt = " ".join(self.screen(dashboard).split())
+        self.assertIn("Safe removal is refused: Pi is not done", prompt)
+        self.assertIn("ctrl-d to force: stops Pi (busy), discards 1 unmerged commit", prompt)
+        self.assertTrue(self.worktree("task").exists())
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: not self.worktree("task").exists(), "forced removal did not run")
+        self.wait_until(lambda: "nothing running" in self.screen(dashboard), "dashboard did not return to its list")
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").split(), ["origin", "pimux"])
+
+    def test_dashboard_escape_goes_back_and_ctrl_c_ends_it(self):
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: self.switched() == ["switch-client", "-l"], "escape did not go back")
+        (self.root / "switch.json").unlink()
+        # From a prompt, Escape only goes back to the list.
+        self.keys(dashboard, "C-n")
+        self.wait_until(lambda: "Session name" in self.screen(dashboard), "name prompt did not open")
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: "Session name" not in self.screen(dashboard), "escape did not close the prompt")
+        self.assertIsNone(self.switched())
+        self.keys(dashboard, "C-c")
+        self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],
+                                               capture_output=True).returncode != 0, "ctrl-c did not end the dashboard")
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}"), "origin")
+
+    def test_dashboard_is_reused_and_its_key_toggles_back(self):
+        dashboard = self.open_dashboard()
+        result = self.pimux("--native")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
+        self.assertEqual(self.tmux("list-panes", "-s", "-t", "=pimux", "-F", "#{pane_id}"), dashboard)
+        # The binding passes the pane; from the dashboard it goes back.
+        result = self.pimux("--native", dashboard)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.switched(), ["switch-client", "-l"])
+        (self.root / "switch.json").unlink()
+        result = self.pimux("back", TMUX_PANE=dashboard)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.switched(), ["switch-client", "-l"])
+
+    def test_dashboard_refuses_an_unrelated_pimux_session(self):
+        self.tmux("new-session", "-d", "-s", "pimux", "sleep", "600")
+        result = self.pimux("--native")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('"pimux" already exists and is not the pimux dashboard', result.stderr)
+        self.assertIsNone(self.switched())
+
+    def test_back_returns_to_the_dashboard_and_never_creates_one(self):
+        pane = self.create_task()
+        (self.root / "switch.json").unlink()
+        result = self.pimux("back", TMUX_PANE=pane)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertIsNone(self.switched())
+        self.assertNotIn("pimux", self.tmux("list-sessions", "-F", "#{session_name}").split())
+        dashboard = self.open_dashboard()
+        result = self.pimux("back", TMUX_PANE=pane)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
+        (self.root / "switch.json").unlink()
+        self.tmux("kill-pane", "-t", dashboard)
+        result = self.pimux("back", TMUX_PANE=pane)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.switched())
+
+    def test_dashboard_pane_is_not_an_agent_or_a_workspace_user(self):
+        workspace = self.stopped_task()
+        shell = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "origin:", "-c", str(workspace), "sleep", "600")
+        self.assertIn(" in use ", self.rows_text()[0])
+        # A pane marked as the dashboard is a UI pane, like the sidebar.
+        self.tmux("set-option", "-p", "-t", shell, "@pimux_native", "1")
+        self.assertIn(" merged ", self.rows_text()[0])
+        dashboard = self.open_dashboard()
+        self.assertNotIn(dashboard, self.listed_ids())
+        # It is not a sidebar either: the sidebar key opens one beside it.
+        self.addCleanup(self.close_test_sidebars)
+        result = self.run_script("pimux-sidebar", args=("toggle", dashboard))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_until(lambda: self.sidebar_panes(dashboard), "sidebar did not open beside the dashboard")
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", dashboard, "@pimux_native"), "1")
+        result = self.action("remove", workspace, "task")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(workspace.exists())
+        self.assertIn(shell, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+    def test_dashboard_key_is_bound_by_init(self):
+        result = self.run_script("pimux.tmux")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        binding = next(line for line in self.tmux("list-keys", "-T", "prefix").splitlines()
+                       if line.split()[3] == "Left")
+        self.assertIn("run-shell -b", binding)
+        self.assertIn("--native '#{pane_id}'", binding)
+        self.tmux("set-option", "-g", "@pimux-native-key", "N")
+        self.run_script("pimux.tmux")
+        self.assertTrue(any(line.split()[3] == "N" and "--native" in line
+                            for line in self.tmux("list-keys", "-T", "prefix").splitlines()))
+
 
 if __name__ == "__main__":
     unittest.main()

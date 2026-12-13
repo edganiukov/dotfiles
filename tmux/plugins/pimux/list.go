@@ -13,6 +13,9 @@ type row struct {
 	Since       int64
 	ID, Display string
 	Sidebar     string
+	// The same columns as fields, for the dashboard to lay out itself.
+	State                                       agentState
+	Name, Location, Project, Status, Age, Title string
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.
@@ -70,6 +73,7 @@ func makeRow(id, session, location, project string, state agentState, status, ag
 	}
 	r := row{Rank: rank, ID: id, Display: fmt.Sprintf("%s %-12s %-5s %-14s %-8s %4s  %s",
 		icon, truncate(session, 12), location, truncate(project, 14), label, age, truncate(title, 40))}
+	r.State, r.Name, r.Location, r.Project, r.Status, r.Age, r.Title = state, session, location, project, status, age, title
 	if sidebarWidth > 0 {
 		// The icon carries live state; stopped rows keep their cleanup status.
 		// Leave room for fzf's pointer and gutter, with age at the right edge.
