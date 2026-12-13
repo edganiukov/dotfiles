@@ -100,8 +100,9 @@ previous session, so it toggles. Outside tmux, `pimux` creates the
 dashboard if needed and attaches to it. An unrelated session already named
 `pimux` is refused rather than reused.
 
-A header carries Pi's logo, the scope, the `@pimux-worktree` tool new sessions
-use, and the state counts (or `nothing running`). Rows sit below it under
+A header, a line down and indented like the headings, carries Pi's logo, the
+scope, the `@pimux-worktree` tool new sessions use, and the state counts (or
+`nothing running`). Rows sit below it under
 headings: **Needs input** (waiting), **Working** (busy), **Completed** (done),
 **Idle** and **Not running** (stopped workspaces and shell-only sessions).
 Once any agent runs, a heading appears only when it has rows. While none does,
@@ -134,10 +135,15 @@ A row's details, dimmed, say what is known about it, leaving out the rest:
   logged out, or outside GitHub there is none, silently. A main checkout's own
   branch shows no pull request.
 
-The title and Pi's latest action stop at 40 columns, with `…`. In a narrower
-window the action, then the title, shrink further, to 12 columns each, while
-the changes and pull request stay whole. Only when even that does not fit do
-the details move to an indented line under the row, cut to the width.
+The title and Pi's latest action stop at 40 columns, with `…`. When a row does
+not fit, its changes and pull request first go compact, as in `+42 −7 ↑2 ·
+#123 ✓`: no files count, commits ahead as `↑`, and an open or draft pull
+request's state and approval shown only by its colour and checks. `merged`,
+`closed` and a red `changes` (for changes requested) stay. Then the action,
+then the title, shrink further, to 12 columns each, while the changes and pull
+request stay whole. Only when even that does not fit do the details move to an
+indented line under the row, in full if they fit there, else compact, cut to
+the width.
 
 The keys are the popup's, with these differences:
 

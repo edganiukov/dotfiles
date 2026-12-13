@@ -2353,9 +2353,11 @@ time.sleep(600)
         self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard, "#{session_name}"), "pimux")
         self.wait_until(lambda: "✤ task" in self.screen(dashboard), "rows did not load")
         screen = self.screen(dashboard)
-        # The header, then only the groups that have rows, then the input line and its hint.
+        # The header, indented like the headings, then only the groups that have
+        # rows, then the input line and its hint. screen() strips the blank
+        # line above the header and its first indent.
         self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
-                                          "█▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
+                                          "  █▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Needs input", "Working", "Not running"):
@@ -2444,8 +2446,12 @@ time.sleep(600)
             {"number": 7, "headRefName": "task", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
              "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}]))
         dashboard = self.open_dashboard()
-        # At 80 columns the details take a second line; wider, they follow the row.
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"
+        # At 80 columns the details go compact; narrower, they take a second
+        # line; wider, they follow the row in full.
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 ↑1 · #7 ✓\n"
+                        in self.screen(dashboard), "details did not go compact")
+        self.tmux("resize-window", "-t", dashboard, "-x", "60")
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n    edit base.txt · +3 −1 ↑1 · #7 ✓\n"
                         in self.screen(dashboard), "details did not wrap")
         self.tmux("resize-window", "-t", dashboard, "-x", "120")
         self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"

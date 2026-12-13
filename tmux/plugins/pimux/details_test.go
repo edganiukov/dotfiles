@@ -52,46 +52,65 @@ func TestDashboardDetailLine(t *testing.T) {
 		}
 		return b.String()
 	}
-	if got := text(d.detail(r)); got != "edit internal/auth/token.go" {
+	if got := text(d.detail(r, false)); got != "edit internal/auth/token.go" {
 		t.Fatalf("activity only = %q", got)
 	}
 	d.update(detailsResult{
 		changes: map[string]changes{r.Path: {main: "/repo", branch: "fix", adds: 42, dels: 7, files: 3, ahead: 2}},
 		pulls:   map[string]pulls{"/repo": {branches: map[string]pull{"fix": {123, "OPEN", false, "", "✓"}}}},
 	})
-	notes := d.detail(r)
+	notes := d.detail(r, false)
 	if got := text(notes); got != "edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓" {
 		t.Fatalf("detail = %q", got)
 	}
 	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123 open" {
 		t.Fatalf("badge = %+v", n)
 	}
+	// Compact, the files go, ahead is an arrow, and the open state is the colour.
+	notes = d.detail(r, true)
+	if got := text(notes); got != "edit internal/auth/token.go · +42 −7 ↑2 · #123 ✓" {
+		t.Fatalf("compact detail = %q", got)
+	}
+	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123" {
+		t.Fatalf("compact badge = %+v", n)
+	}
 	// What is missing is left out, and a row with nothing to say has no line.
 	r.Activity = ""
 	d.changes[r.Path] = changes{main: "/repo", branch: "fix", ahead: 1}
-	if got := text(d.detail(r)); got != "1 ahead · #123 open ✓" {
+	if got := text(d.detail(r, false)); got != "1 ahead · #123 open ✓" {
 		t.Fatalf("no activity or changes = %q", got)
 	}
-	if got := d.detail(row{Path: "/elsewhere"}); got != nil {
+	if got := text(d.detail(r, true)); got != "↑1 · #123 ✓" {
+		t.Fatalf("compact, no activity or changes = %q", got)
+	}
+	if got := d.detail(row{Path: "/elsewhere"}, true); got != nil {
 		t.Fatalf("nothing = %+v", got)
 	}
 	for _, tc := range []struct {
-		p    pull
-		want []note
+		p             pull
+		full, compact []note
 	}{
-		{pull{4, "OPEN", true, "CHANGES_REQUESTED", "✗"}, []note{{detailTone, "#4 draft"}, {dangerTone, " ✗"}, {dangerTone, " changes requested"}}},
-		{pull{5, "OPEN", false, "APPROVED", "…"}, []note{{okTone, "#5 open"}, {cautionTone, " …"}, {okTone, " approved"}}},
-		{pull{6, "MERGED", false, "APPROVED", "✓"}, []note{{mergedTone, "#6 merged"}}},
-		{pull{7, "CLOSED", false, "", "✗"}, []note{{detailTone, "#7 closed"}}},
+		{pull{4, "OPEN", true, "CHANGES_REQUESTED", "✗"}, []note{{detailTone, "#4 draft"}, {dangerTone, " ✗"}, {dangerTone, " changes requested"}},
+			[]note{{detailTone, "#4"}, {dangerTone, " ✗"}, {dangerTone, " changes"}}},
+		{pull{5, "OPEN", false, "APPROVED", "…"}, []note{{okTone, "#5 open"}, {cautionTone, " …"}, {okTone, " approved"}},
+			[]note{{okTone, "#5"}, {cautionTone, " …"}}},
+		{pull{6, "MERGED", false, "APPROVED", "✓"}, []note{{mergedTone, "#6 merged"}}, []note{{mergedTone, "#6 merged"}}},
+		{pull{7, "CLOSED", false, "", "✗"}, []note{{detailTone, "#7 closed"}}, []note{{detailTone, "#7 closed"}}},
 	} {
-		if got := tc.p.badge(); !reflect.DeepEqual(got, tc.want) {
+		if got := tc.p.badge(false); !reflect.DeepEqual(got, tc.full) {
 			t.Errorf("badge(%+v) = %+v", tc.p, got)
+		}
+		if got := tc.p.badge(true); !reflect.DeepEqual(got, tc.compact) {
+			t.Errorf("compact badge(%+v) = %+v", tc.p, got)
 		}
 	}
 	// The main checkout's own branch has no pull request of its own.
 	d.changes["/repo"] = changes{main: "/repo", files: 1, adds: 1}
-	if got := text(d.detail(row{Path: "/repo"})); got != "+1 −0 · 1 file" {
+	if got := text(d.detail(row{Path: "/repo"}, false)); got != "+1 −0 · 1 file" {
 		t.Fatalf("main checkout = %q", got)
+	}
+	if got := text(d.detail(row{Path: "/repo"}, true)); got != "+1 −0" {
+		t.Fatalf("compact main checkout = %q", got)
 	}
 }
 

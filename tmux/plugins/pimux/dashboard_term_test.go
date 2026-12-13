@@ -29,24 +29,25 @@ func TestDashboardViewLayout(t *testing.T) {
 	m := &dashboardModel{d: *loadedDashboard(), width: 80, height: 24}
 	m.d.tool = "worktrunk"
 	styled, plain, x, y := viewLines(t, m)
-	// The header: Pi's logo, then pimux's scope, tool and state counts.
-	if plain[0] != "▀▀█   pimux · all projects · new sessions: worktrunk" ||
-		plain[1] != "█▀ █  1 needs input · 1 completed" || plain[2] != "" {
-		t.Fatalf("header:\n%s", strings.Join(plain[:3], "\n"))
+	// The header, off the edge in line with the headings: Pi's logo, then
+	// pimux's scope, tool and state counts.
+	if plain[0] != "" || plain[1] != "  ▀▀█   pimux · all projects · new sessions: worktrunk" ||
+		plain[2] != "  █▀ █  1 needs input · 1 completed" || plain[3] != "" {
+		t.Fatalf("header:\n%s", strings.Join(plain[:4], "\n"))
 	}
 	for _, want := range []string{"\x1b[38;2;228;138;122;48;2;79;142;179m▀", "\x1b[38;2;228;138;122m▀█", "\x1b[1mpimux"} {
-		if !strings.Contains(styled[0], want) {
-			t.Errorf("header line 1 lacks %q: %q", want, styled[0])
+		if !strings.Contains(styled[1], want) {
+			t.Errorf("header line 1 lacks %q: %q", want, styled[1])
 		}
 	}
 	for _, want := range []string{"\x1b[38;2;79;142;179m█▀", "\x1b[38;2;234;182;93m█", "\x1b[38;5;245m1 needs input"} {
-		if !strings.Contains(styled[1], want) {
-			t.Errorf("header line 2 lacks %q: %q", want, styled[1])
+		if !strings.Contains(styled[2], want) {
+			t.Errorf("header line 2 lacks %q: %q", want, styled[2])
 		}
 	}
 	// Only groups with rows, straight below the header.
 	text := strings.Join(plain, "\n")
-	if !strings.HasPrefix(strings.Join(plain[3:], "\n"), "  Needs input\n❯ ◆ fix-auth 1.0  api   ") {
+	if !strings.HasPrefix(strings.Join(plain[4:], "\n"), "  Needs input\n❯ ◆ fix-auth 1.0  api   ") {
 		t.Errorf("sections do not follow the header:\n%s", text)
 	}
 	for _, want := range []string{
@@ -85,24 +86,24 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{})
 	styled, plain, _, _ := viewLines(t, m)
-	empty := "▀▀█   pimux · api · new sessions: git\n█▀ █  nothing running\n\n" +
+	empty := "\n  ▀▀█   pimux · api · new sessions: git\n  █▀ █  nothing running\n\n" +
 		"  Needs input\n  Agents with a question or waiting on your decision land here\n\n" +
 		"  Working\n  Agents at work\n\n  Completed\n  Finished turns wait here for you to review\n"
-	if got := strings.Join(plain[:12], "\n"); got != empty || plain[12] != "" ||
-		!strings.Contains(styled[4], "\x1b[38;5;245mAgents with a question") {
+	if got := strings.Join(plain[:13], "\n"); got != empty || plain[13] != "" ||
+		!strings.Contains(styled[5], "\x1b[38;5;245mAgents with a question") {
 		t.Fatalf("empty dashboard:\n%s", strings.Join(plain, "\n"))
 	}
 	// Stopped workspaces follow, and the descriptions stay.
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{rows: dashboardRows()[2:]})
 	_, plain, _, _ = viewLines(t, m)
-	if got := strings.Join(plain[:14], "\n"); got != empty+"\n  Not running\n❯ ○ old    repo  unmerged  3d" {
+	if got := strings.Join(plain[:15], "\n"); got != empty+"\n  Not running\n❯ ○ old    repo  unmerged  3d" {
 		t.Fatalf("only stopped rows:\n%s", strings.Join(plain, "\n"))
 	}
 	m.d.update(rowsResult{rows: dashboardRows()})
 	typeText(&m.d, "/zz")
 	_, plain, _, _ = viewLines(t, m)
-	if plain[3] != "  No matches" || plain[len(plain)-3] != "❯ /zz" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
+	if plain[4] != "  No matches" || plain[len(plain)-3] != "❯ /zz" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
 		t.Fatalf("no matches:\n%s", strings.Join(plain, "\n"))
 	}
 	// The shortcuts replace the hint below the input line.
@@ -294,34 +295,41 @@ func TestDashboardViewDetailsAndLongTasks(t *testing.T) {
 	// request's colours.
 	head := "❯ ◆ fix-auth 1.0  api" + strings.Repeat(" ", 14) + "4m  "
 	facts := " · +42 −7 · 3 files · 2 ahead · #123 open ✓"
-	if plain[4] != head+"Allow npm test?  edit internal/auth/token.go"+facts || plain[5] != "" ||
-		!strings.Contains(styled[4], "\x1b[38;5;241mAllow npm test?\x1b[m  \x1b[38;5;245medit internal/auth/token.go\x1b[m") ||
-		!strings.Contains(styled[4], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123 open\x1b[m\x1b[38;5;142m ✓\x1b[m") {
-		t.Fatalf("details:\n%s\n%q", strings.Join(plain, "\n"), styled[4])
+	if plain[5] != head+"Allow npm test?  edit internal/auth/token.go"+facts || plain[6] != "" ||
+		!strings.Contains(styled[5], "\x1b[38;5;241mAllow npm test?\x1b[m  \x1b[38;5;245medit internal/auth/token.go\x1b[m") ||
+		!strings.Contains(styled[5], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123 open\x1b[m\x1b[38;5;142m ✓\x1b[m") {
+		t.Fatalf("details:\n%s\n%q", strings.Join(plain, "\n"), styled[5])
 	}
-	// Narrower, the activity and then the title shrink to 12 columns; then
-	// the details wrap, with the activity shrinking again on their own line.
+	// Narrower, the details go compact, keeping the pull request's colour;
+	// then the activity and the title shrink to 12 columns; then the details
+	// wrap, compact again and with the activity shrinking only when needed.
+	compact := " · +42 −7 ↑2 · #123 ✓"
 	for _, c := range []struct {
 		width int
 		want  []string
 	}{
 		{126, []string{head + "Allow npm test?  edit internal/auth/token.go" + facts, ""}},
-		{111, []string{head + "Allow npm test?  edit intern…" + facts, ""}},
-		{108, []string{head + "Allow npm t…  edit intern…" + facts, ""}},
-		{107, []string{head + "Allow npm test?", "    edit internal/auth/token.go" + facts, ""}},
-		{60, []string{head + "Allow npm test?", "    edit interna…" + facts, ""}},
+		{125, []string{head + "Allow npm test?  edit internal/auth/token.go" + compact, ""}},
+		{89, []string{head + "Allow npm test?  edit intern…" + compact, ""}},
+		{86, []string{head + "Allow npm t…  edit intern…" + compact, ""}},
+		{85, []string{head + "Allow npm test?", "    edit internal/auth/token.go" + facts, ""}},
+		{60, []string{head + "Allow npm test?", "    edit internal/auth/token.go" + compact, ""}},
+		{50, []string{head + "Allow npm …", "    edit internal/auth/token…" + compact, ""}},
 	} {
 		m.width = c.width
-		if _, plain, _, _ = viewLines(t, m); !reflect.DeepEqual(plain[4:4+len(c.want)], c.want) {
-			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[4:7], "\n"))
+		if styled, plain, _, _ = viewLines(t, m); !reflect.DeepEqual(plain[5:5+len(c.want)], c.want) {
+			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[5:8], "\n"))
+		}
+		if c.width == 125 && !strings.Contains(styled[5], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123\x1b[m\x1b[38;5;142m ✓\x1b[m") {
+			t.Errorf("compact pull request lost its colour: %q", styled[5])
 		}
 	}
 	// A long title or activity stops at 40 columns, however wide the window.
 	rows[0].Title, rows[0].Activity = strings.Repeat("q", 50), "bash: "+strings.Repeat("x", 50)
 	m.d.update(rowsResult{rows: rows})
 	m.width = 200
-	if _, plain, _, _ = viewLines(t, m); plain[4] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 33)+"…"+facts {
-		t.Fatalf("long title and activity:\n%s", plain[4])
+	if _, plain, _, _ = viewLines(t, m); plain[5] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 33)+"…"+facts {
+		t.Fatalf("long title and activity:\n%s", plain[5])
 	}
 	m.width = 90
 	// A merged pull request says force is safe in the removal prompt.

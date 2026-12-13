@@ -322,9 +322,11 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 		return nil, 0, -1
 	}
 	d := &m.d
+	// The header stands off the screen's edge, in line with the headings.
 	top := []string{
-		logo[0] + "  " + boldStyle.render("pimux") + dimStyle.render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
-		logo[1] + "  " + dimStyle.render(d.summary()),
+		"",
+		"  " + logo[0] + "  " + boldStyle.render("pimux") + dimStyle.render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
+		"  " + logo[1] + "  " + dimStyle.render(d.summary()),
 		"",
 	}
 	var bottom []string
@@ -407,7 +409,7 @@ func (m *dashboardModel) body() ([]string, int, int) {
 			if r.ID == d.selected {
 				first = len(lines)
 			}
-			lines = append(lines, c.render(r, r.ID == d.selected, m.width, d.detail(r))...)
+			lines = append(lines, c.render(r, r.ID == d.selected, m.width, d.detail(r, false), d.detail(r, true))...)
 			if r.ID == d.selected {
 				last = len(lines) - 1
 			}
@@ -439,10 +441,10 @@ func (c *columns) fit(r row) {
 const textMax, textMin = 40, 12
 
 // A row's columns, its title, then its details: Pi's latest action, its
-// changes and its pull request. The action, then the title, shrink to fit;
-// the rest stays whole. When even that does not fit, the details take an
-// indented second line.
-func (c columns) render(r row, selected bool, width int, details []note) []string {
+// changes and its pull request. To fit, the details go compact, then the
+// action, then the title, shrink; the rest stays whole. When even that does
+// not fit, the details take an indented second line.
+func (c columns) render(r row, selected bool, width int, full, compact []note) []string {
 	_, icon, _ := stateDisplay(r.State)
 	marker, name, rest := "  ", plainStyle, dimStyle
 	if selected {
@@ -462,7 +464,7 @@ func (c columns) render(r row, selected bool, width int, details []note) []strin
 		return "  " + faintStyle.render(cut(title, width))
 	}
 	// detail() puts Pi's latest action first.
-	detailed := func(width int) string {
+	detailed := func(details []note, width int) string {
 		text := ""
 		for i, n := range details {
 			if i == 0 && r.Activity != "" {
@@ -473,24 +475,32 @@ func (c columns) render(r row, selected bool, width int, details []note) []strin
 		return text
 	}
 	titleWidth, activityWidth := min(textWidth(title), textMax), min(textWidth(r.Activity), textMax)
-	joined := func() string {
+	joined := func(details []note) string {
 		if len(details) == 0 {
 			return line + titled(titleWidth)
 		}
-		return line + titled(titleWidth) + "  " + detailed(activityWidth)
+		return line + titled(titleWidth) + "  " + detailed(details, activityWidth)
 	}
-	if shrink(textWidth(joined())-width, &activityWidth, &titleWidth) <= 0 {
-		return []string{joined()}
+	if textWidth(joined(full)) <= width {
+		return []string{joined(full)}
+	}
+	if shrink(textWidth(joined(compact))-width, &activityWidth, &titleWidth) <= 0 {
+		return []string{joined(compact)}
 	}
 	if room := width - textWidth(line) - 2; room > 1 {
 		line += titled(min(room, textMax))
 	}
-	if len(details) == 0 {
+	if len(full) == 0 {
 		return []string{line}
 	}
+	// On their own line too, the details go compact before the action shrinks.
 	activityWidth = min(textWidth(r.Activity), textMax)
-	shrink(4+textWidth(detailed(activityWidth))-width, &activityWidth)
-	return []string{line, "    " + detailed(activityWidth)}
+	details := full
+	if 4+textWidth(detailed(full, activityWidth)) > width {
+		details = compact
+	}
+	shrink(4+textWidth(detailed(details, activityWidth))-width, &activityWidth)
+	return []string{line, "    " + detailed(details, activityWidth)}
 }
 
 // Narrows widths in turn, none below textMin, to save over columns, and

@@ -166,9 +166,9 @@ func rollup(checks []check) string {
 	return result
 }
 
-// A row's details, from what is known, or nothing. Pi's latest action comes
-// first, for the drawing to shorten.
-func (d *dashboard) detail(r row) []note {
+// A row's details, from what is known, or nothing: in full, or compact for
+// a narrow window. Pi's latest action comes first, for the drawing to shorten.
+func (d *dashboard) detail(r row, compact bool) []note {
 	var notes []note
 	add := func(parts ...note) {
 		if len(notes) > 0 {
@@ -180,21 +180,34 @@ func (d *dashboard) detail(r row) []note {
 		add(note{detailTone, r.Activity})
 	}
 	c := d.changes[r.Path]
+	var counts []string
+	ahead, join := fmt.Sprintf("%d ahead", c.ahead), " · "
+	if compact {
+		// +12 −1 ↑2, without the files changed.
+		ahead, join = fmt.Sprintf("↑%d", c.ahead), " "
+	}
 	if c.files > 0 {
-		add(note{detailTone, fmt.Sprintf("+%d −%d", c.adds, c.dels)})
-		add(note{detailTone, plural(c.files, "file")})
+		counts = append(counts, fmt.Sprintf("+%d −%d", c.adds, c.dels))
+		if !compact {
+			counts = append(counts, plural(c.files, "file"))
+		}
 	}
 	if c.ahead > 0 {
-		add(note{detailTone, fmt.Sprintf("%d ahead", c.ahead)})
+		counts = append(counts, ahead)
+	}
+	if len(counts) > 0 {
+		add(note{detailTone, strings.Join(counts, join)})
 	}
 	if p, ok := d.pulls[c.main].branches[c.branch]; ok && c.branch != "" {
-		add(p.badge()...)
+		add(p.badge(compact)...)
 	}
 	return notes
 }
 
-// A pull request's number and state, and for an open one its checks and review.
-func (p pull) badge() []note {
+// A pull request's number and state, and for an open one its checks and
+// review. Compact, an open one's colour alone says whether it is a draft, and
+// of its review only changes requested is said, as changes.
+func (p pull) badge(compact bool) []note {
 	switch {
 	case p.state == "MERGED":
 		return []note{{mergedTone, fmt.Sprintf("#%d merged", p.number)}}
@@ -205,14 +218,19 @@ func (p pull) badge() []note {
 	if p.draft {
 		notes = []note{{detailTone, fmt.Sprintf("#%d draft", p.number)}}
 	}
+	if compact {
+		notes[0].text = fmt.Sprintf("#%d", p.number)
+	}
 	if tone, ok := map[string]tone{"✓": okTone, "✗": dangerTone, "…": cautionTone}[p.checks]; ok {
 		notes = append(notes, note{tone, " " + p.checks})
 	}
-	switch p.review {
-	case "APPROVED":
+	switch {
+	case p.review == "APPROVED" && !compact:
 		notes = append(notes, note{okTone, " approved"})
-	case "CHANGES_REQUESTED":
+	case p.review == "CHANGES_REQUESTED" && !compact:
 		notes = append(notes, note{dangerTone, " changes requested"})
+	case p.review == "CHANGES_REQUESTED":
+		notes = append(notes, note{dangerTone, " changes"})
 	}
 	return notes
 }
