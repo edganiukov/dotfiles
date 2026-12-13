@@ -235,41 +235,78 @@ func TestDashboardScopeAndHelp(t *testing.T) {
 	if e := press(d, "esc"); e.kind != "" || d.help {
 		t.Fatalf("esc closes the shortcuts first: %+v", e)
 	}
-	// After text, and in a search, ? is typed.
+	// After text, in a name and in a search, ? is typed.
 	typeText(d, "a?")
 	if d.help || d.input != "a?" {
 		t.Fatalf("? after text is typed: %q", d.input)
 	}
 	press(d, "ctrl+n")
+	if typeText(d, "?"); d.help || d.input != "?" {
+		t.Fatalf("? in a name: %q", d.input)
+	}
+	press(d, "esc")
 	typeText(d, "/?")
 	if d.help || d.filter != "?" {
 		t.Fatalf("? in a search: %q", d.filter)
 	}
 }
 
-func TestDashboardNameAndSearch(t *testing.T) {
+func TestDashboardTaskNameAndSearch(t *testing.T) {
 	d := loadedDashboard()
-	if text, ghost := d.inputLine(); text != "" || ghost != "new session name (name@base) · / search" {
+	if text, ghost := d.inputLine(); text != "" || ghost != "describe a task for a new session · ctrl-n name · / search" {
 		t.Fatalf("input = %q, ghost %q", text, ghost)
 	}
-	// Typing names a new session: / inside a name is typed, the list stays
-	// whole, and up and down still select.
-	typeText(d, "fix@origin/main")
+	// Typing describes a task: / inside it is typed, the list stays whole,
+	// and up and down still select. A paste keeps its newlines, shown as ↵.
+	typeText(d, "fix the login/")
+	d.update(key{text: "first\r\nsecond\rthird"})
 	press(d, "down")
-	if text, ghost := d.inputLine(); text != "fix@origin/main" || ghost != "" || d.search || len(d.visible()) != 4 || d.selected != "%2" {
-		t.Fatalf("name = %q, search %v, %d rows, selected %q", text, d.search, len(d.visible()), d.selected)
+	if text, ghost := d.inputLine(); text != "fix the login/first↵second↵third" || ghost != "" || d.mode != promptMode ||
+		len(d.visible()) != 4 || d.selected != "%2" {
+		t.Fatalf("task = %q, mode %d, %d rows, selected %q", text, d.mode, len(d.visible()), d.selected)
 	}
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix@origin/main"}) || d.input != "" {
-		t.Fatalf("enter with a name = %+v", e)
+	// Enter names it in the background, then creates it.
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "autoname", target: "fix the login/first\nsecond\nthird"}) ||
+		d.input != "" || d.hint() != "naming…" {
+		t.Fatalf("enter with a task = %+v, hint %q", e, d.hint())
 	}
-	// With no name, enter opens the selected row.
+	if e := d.update(nameResult{"fix the login", "fix-login"}); !reflect.DeepEqual(e, effect{kind: "new", target: "fix-login", prompt: "fix the login"}) ||
+		d.hint() != "? for shortcuts" {
+		t.Fatalf("named = %+v, hint %q", e, d.hint())
+	}
+	// A name found during a discovery waits for it, as actions do.
+	d.update(d.refresh(true))
+	if e := d.update(nameResult{"x", "x"}); e.kind != "" || d.pending.kind != "new" {
+		t.Fatalf("named during discovery = %+v", e)
+	}
+	d.update(rowsResult{rows: dashboardRows()})
+	// With nothing typed, or only spaces, enter opens the selected row.
+	typeText(d, "  ")
 	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "jump", target: "%2"}) {
+		t.Fatalf("enter with no task = %+v", e)
+	}
+	// Ctrl-N names the session instead, without a task; esc goes back to the task.
+	press(d, "ctrl+u", "ctrl+n")
+	if text, ghost := d.inputLine(); d.mode != nameMode || text != "" || ghost != "new session name (name@base)" ||
+		d.hint() != "enter create · esc back to the task" {
+		t.Fatalf("name mode = %d, %q, %q, hint %q", d.mode, text, ghost, d.hint())
+	}
+	if e := press(d, "enter"); e.kind != "" {
 		t.Fatalf("enter with no name = %+v", e)
+	}
+	typeText(d, "fix@origin/main")
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix@origin/main"}) || d.mode != promptMode || d.input != "" {
+		t.Fatalf("enter with a name = %+v, mode %d", e, d.mode)
+	}
+	press(d, "ctrl+n")
+	typeText(d, "x")
+	if e := press(d, "esc"); e.kind != "" || d.mode != promptMode || d.input != "" {
+		t.Fatalf("esc in a name = %+v, mode %d, %q", e, d.mode, d.input)
 	}
 	// / on an empty input searches; enter opens the match, esc ends the search.
 	typeText(d, "/")
-	if text, ghost := d.inputLine(); !d.search || text != "/" || ghost != "search" {
-		t.Fatalf("search = %v, %q, ghost %q", d.search, text, ghost)
+	if text, ghost := d.inputLine(); d.mode != searchMode || text != "/" || ghost != "search" {
+		t.Fatalf("search = %d, %q, ghost %q", d.mode, text, ghost)
 	}
 	typeText(d, "old")
 	if text, _ := d.inputLine(); text != "/old" || len(d.visible()) != 1 || d.selected != "/repo/.worktrees/old" {
@@ -278,29 +315,67 @@ func TestDashboardNameAndSearch(t *testing.T) {
 	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "resume", target: "/repo/.worktrees/old"}) {
 		t.Fatalf("enter in a search = %+v", e)
 	}
-	if e := press(d, "esc"); e.kind != "" || d.search || d.filter != "" || len(d.visible()) != 4 || d.selected != "/repo/.worktrees/old" {
-		t.Fatalf("esc in a search = %+v, search %v, filter %q", e, d.search, d.filter)
+	if e := press(d, "esc"); e.kind != "" || d.mode != promptMode || d.filter != "" || len(d.visible()) != 4 || d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("esc in a search = %+v, mode %d, filter %q", e, d.mode, d.filter)
 	}
-	// Backspace on an empty search ends it too; ctrl-n clears either input.
+	// Backspace on an empty search ends it too; ctrl-n leaves a search for a name.
 	typeText(d, "/")
-	if press(d, "backspace"); d.search {
+	if press(d, "backspace"); d.mode != promptMode {
 		t.Fatal("backspace kept an empty search")
 	}
 	typeText(d, "/do")
-	if press(d, "ctrl+n"); d.search || d.filter != "" {
-		t.Fatalf("ctrl-n in a search: %v, %q", d.search, d.filter)
+	if press(d, "ctrl+n"); d.mode != nameMode || d.filter != "" {
+		t.Fatalf("ctrl-n in a search: %d, %q", d.mode, d.filter)
 	}
-	typeText(d, "x")
-	if press(d, "ctrl+n"); d.input != "" {
-		t.Fatalf("ctrl-n kept the name %q", d.input)
-	}
-	// Esc clears a name before it goes back.
+	// Esc clears a task before it goes back.
+	press(d, "esc")
 	typeText(d, "x")
 	if e := press(d, "esc"); e.kind != "" || d.input != "" {
-		t.Fatalf("esc with a name = %+v, %q", e, d.input)
+		t.Fatalf("esc with a task = %+v, %q", e, d.input)
 	}
 	if e := press(d, "esc"); e.kind != "last" {
-		t.Fatalf("esc with no name = %+v", e)
+		t.Fatalf("esc with no task = %+v", e)
+	}
+}
+
+func TestSessionNames(t *testing.T) {
+	for _, tc := range []struct{ text, want string }{
+		{"fix-auth-token", "fix-auth-token"},
+		{"`Fix Auth_Token!`\n", "fix-auth-token"},
+		{"--Hello,,  World--", "hello-world"},
+		{"Ünïcode only", "n-code-only"},
+		{"日本語", ""},
+		{"a really long branch name that keeps on going", "a-really-long-branch-name-that"},
+		{"twenty-nine-characters-here-x y", "twenty-nine-characters-here-x"},
+	} {
+		if got := slug(tc.text); got != tc.want || (got != "" && !validName.MatchString(got)) {
+			t.Errorf("slug(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+	failed := errors.New("exit status 1")
+	for _, tc := range []struct {
+		reply string
+		err   error
+		task  string
+		want  string
+	}{
+		{"fix-login-redirect\n", nil, "Fix the login redirect", "fix-login-redirect"},
+		{"", failed, "Fix the login redirect loop on Safari", "fix-the-login-redirect"},
+		{"Sure! Here is a name:\nfix-login", nil, "Fix login", "fix-login"},
+		{"This task is about fixing the redirect loop that users see", nil, "redirect", "redirect"},
+		{"!!!", nil, "Fix it", "fix-it"},
+		{"", failed, "修复登录", "task"},
+	} {
+		if got := chooseName(tc.reply, tc.err, tc.task); got != tc.want {
+			t.Errorf("chooseName(%q, %v, %q) = %q, want %q", tc.reply, tc.err, tc.task, got, tc.want)
+		}
+	}
+	taken := map[string]bool{"fix": true, "fix-2": true, "other": true}
+	if got := uniqueName("fix", func(name string) bool { return taken[name] }); got != "fix-3" {
+		t.Fatalf("unique = %q", got)
+	}
+	if got := uniqueName("new", func(name string) bool { return taken[name] }); got != "new" {
+		t.Fatalf("unique free name = %q", got)
 	}
 }
 
@@ -505,7 +580,7 @@ func TestDashboardLineEditing(t *testing.T) {
 		{"a", key{name: "ctrl+a"}, "a"},
 		{"a", key{name: "alt+b", text: "b"}, "a"},
 		{"a", key{name: "left"}, "a"},
-		{"a", key{text: "pasted\ntext\x1b"}, "apastedtext"},
+		{"a", key{text: "pasted\r\ntext\x1b"}, "apasted\ntext"},
 	} {
 		if got := edit(tc.before, tc.k); got != tc.want {
 			t.Errorf("edit(%q, %+v) = %q, want %q", tc.before, tc.k, got, tc.want)

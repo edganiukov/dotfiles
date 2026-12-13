@@ -299,11 +299,13 @@ const (
 	errorStyle   style = "38;5;167"
 	cautionStyle style = "38;5;214"
 	okStyle      style = "38;5;142"
+	mergedStyle  style = "38;5;175" // the palette's purple, for a merged pull request
 )
 
-// The colours of dashboard.go's notes above the input line.
+// The colours of dashboard.go's notes: above the input line and in rows' details.
 var tones = [...]style{titleTone: boldStyle, detailTone: dimStyle, plainTone: plainStyle,
-	cautionTone: cautionStyle, dangerTone: errorStyle, failTone: boldStyle + ";" + errorStyle}
+	cautionTone: cautionStyle, dangerTone: errorStyle, failTone: boldStyle + ";" + errorStyle,
+	okTone: okStyle, mergedTone: mergedStyle}
 
 // Pi's own two-line logo, from its startup header: #E48A7A on #4F8EB3, #EAB65D.
 var logo = func() [2]string {
@@ -332,6 +334,7 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 		}
 	}
 	input, ghost := d.inputLine()
+	input = lastPart(input, m.width-3)
 	line := boldStyle.render("❯") + " " + input
 	if ghost != "" {
 		line += dimStyle.render(ghost)
@@ -351,12 +354,13 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 		bottom = append(bottom, "  "+dimStyle.render(d.hint()))
 	}
 
-	body, selected := m.body()
+	body, first, last := m.body()
 	height := max(m.height-len(top)-len(bottom), 0)
-	// Scroll only as far as needed to show the selected row and the two lines above it.
+	// Scroll only as far as needed to show the selected row, with its details
+	// when they wrap, and the two lines above it.
 	off := min(m.offset, max(len(body)-height, 0))
-	off = min(off, max(selected-2, 0))
-	off = max(off, selected-height+1)
+	off = min(off, max(first-2, 0))
+	off = max(off, last-height+1)
 	m.offset = off
 	lines = append(top, body[min(off, len(body)):min(off+height, len(body))]...)
 	for len(lines) < len(top)+height {
@@ -376,11 +380,11 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 	return lines, min(2+textWidth(input), m.width-1), cursor
 }
 
-// The list under its headings, and the line to keep in view.
-func (m *dashboardModel) body() ([]string, int) {
+// The list under its headings, and the selected row's first and last line.
+func (m *dashboardModel) body() ([]string, int, int) {
 	d := &m.d
 	var lines []string
-	selected := 0
+	first, last := 0, 0
 	if d.err != nil {
 		lines = append(lines, "  "+errorStyle.render("pimux: "+d.err.Error()), "")
 	}
@@ -401,13 +405,16 @@ func (m *dashboardModel) body() ([]string, int) {
 		}
 		for _, r := range s.rows {
 			if r.ID == d.selected {
-				selected = len(lines)
+				first = len(lines)
 			}
-			lines = append(lines, c.render(r, r.ID == d.selected, m.width))
+			lines = append(lines, c.render(r, r.ID == d.selected, m.width, d.detail(r))...)
+			if r.ID == d.selected {
+				last = len(lines) - 1
+			}
 		}
 		lines = append(lines, "")
 	}
-	return lines, selected
+	return lines, first, last
 }
 
 // Column widths shared by every row on screen.
@@ -427,7 +434,15 @@ func (c *columns) fit(r row) {
 	c.age = max(c.age, textWidth(r.Age))
 }
 
-func (c columns) render(r row, selected bool, width int) string {
+// The widest a row's title and Pi's latest action get, and the narrowest
+// they get to make room before the row's details wrap.
+const textMax, textMin = 40, 12
+
+// A row's columns, its title, then its details: Pi's latest action, its
+// changes and its pull request. The action, then the title, shrink to fit;
+// the rest stays whole. When even that does not fit, the details take an
+// indented second line.
+func (c columns) render(r row, selected bool, width int, details []note) []string {
 	_, icon, _ := stateDisplay(r.State)
 	marker, name, rest := "  ", plainStyle, dimStyle
 	if selected {
@@ -439,10 +454,78 @@ func (c columns) render(r row, selected bool, width int) string {
 		line += "  " + rest.render(pad(r.Status, c.status))
 	}
 	line += "  " + rest.render(strings.Repeat(" ", c.age-textWidth(r.Age))+r.Age)
-	if room := width - textWidth(line) - 2; r.Title != "" && room > 1 {
-		line += "  " + faintStyle.render(truncate(strings.Join(strings.Fields(r.Title), " "), room))
+	title := strings.Join(strings.Fields(r.Title), " ")
+	titled := func(width int) string {
+		if title == "" {
+			return ""
+		}
+		return "  " + faintStyle.render(cut(title, width))
 	}
-	return line
+	// detail() puts Pi's latest action first.
+	detailed := func(width int) string {
+		text := ""
+		for i, n := range details {
+			if i == 0 && r.Activity != "" {
+				n.text = cut(n.text, width)
+			}
+			text += tones[n.tone].render(n.text)
+		}
+		return text
+	}
+	titleWidth, activityWidth := min(textWidth(title), textMax), min(textWidth(r.Activity), textMax)
+	joined := func() string {
+		if len(details) == 0 {
+			return line + titled(titleWidth)
+		}
+		return line + titled(titleWidth) + "  " + detailed(activityWidth)
+	}
+	if shrink(textWidth(joined())-width, &activityWidth, &titleWidth) <= 0 {
+		return []string{joined()}
+	}
+	if room := width - textWidth(line) - 2; room > 1 {
+		line += titled(min(room, textMax))
+	}
+	if len(details) == 0 {
+		return []string{line}
+	}
+	activityWidth = min(textWidth(r.Activity), textMax)
+	shrink(4+textWidth(detailed(activityWidth))-width, &activityWidth)
+	return []string{line, "    " + detailed(activityWidth)}
+}
+
+// Narrows widths in turn, none below textMin, to save over columns, and
+// says how many still do not fit.
+func shrink(over int, widths ...*int) int {
+	for _, w := range widths {
+		by := min(max(over, 0), max(*w-textMin, 0))
+		*w, over = *w-by, over-by
+	}
+	return over
+}
+
+// Text cut to a width, ending in … when it does not fit.
+func cut(s string, width int) string {
+	if textWidth(s) <= width {
+		return s
+	}
+	return clip(s, width-1) + "…"
+}
+
+// The end of a line that fits a width, after an ellipsis, so that typing
+// stays in view.
+func lastPart(s string, width int) string {
+	if textWidth(s) <= width {
+		return s
+	}
+	w, i := 1, len(s)
+	for i > 0 {
+		r, n := utf8.DecodeLastRuneInString(s[:i])
+		if w+narrow.RuneWidth(r) > width {
+			break
+		}
+		w, i = w+narrow.RuneWidth(r), i-n
+	}
+	return "…" + s[i:]
 }
 
 func pad(s string, n int) string {

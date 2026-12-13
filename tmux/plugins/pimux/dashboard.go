@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -120,14 +121,26 @@ const (
 // it types, if any. Pasted text has only text.
 type key struct{ name, text string }
 
+// What the input is for.
+type inputMode int
+
+const (
+	promptMode inputMode = iota // a task for a new session, which is named for it
+	nameMode                    // ctrl-n: name or name@base
+	searchMode                  // /: the list's filter
+)
+
 // What the dashboard asks of pimux. Actions (jump, resume, shell, new, stop,
 // remove) run with the terminal handed to them; the rest are queries: rows,
-// scope, ask-stop, ask-remove, last (previous session) and switch.
+// scope, ask-stop, ask-remove, last (previous session), switch, autoname
+// and details.
 type effect struct {
 	kind, target, scope string
-	check               bool // rows: only if the dashboard is visible
+	check               bool   // rows: only if the dashboard is visible
+	prompt              string // new: Pi's first message
 	removal             removal
 	force               bool
+	paths, fresh        []string // details: workspaces to look at, main checkouts not to
 }
 
 func (e effect) suspends() bool {
@@ -162,6 +175,7 @@ type (
 		err                     error
 		output, dir, navigation string
 	}
+	nameResult struct{ prompt, name string }
 )
 
 type dashboard struct {
@@ -175,8 +189,8 @@ type dashboard struct {
 	loading, stale bool
 	pending        effect // an action waiting for a running discovery
 
-	input    string // a new session's name, or a prompt's answer
-	search   bool   // the input searches the list instead: / and the filter
+	input    string // a task, a name, or a prompt's answer
+	mode     inputMode
 	filter   string
 	selected string // a row ID, kept across refreshes
 	index    int    // its position, for when that row goes
@@ -189,6 +203,12 @@ type dashboard struct {
 	navigation  string // switch here once a setup warning has been read
 	status      string // what the last action did, until a key or statusUntil
 	statusUntil time.Time
+	naming      int // tasks waiting for a name
+
+	changes   map[string]changes // by workspace path
+	pulls     map[string]pulls   // by main checkout
+	detailing bool               // details are being fetched
+	reload    bool               // ctrl-r: fetch them again now
 }
 
 type section struct {
@@ -208,16 +228,16 @@ var sectionNotes = [...]string{
 }
 
 var dashboardKeys = [][2]string{
-	{"enter", "create the typed session, else open the selected row"},
+	{"enter", "start a session on the typed task, else open the row"},
+	{"ctrl-n", "type a session name instead: name or name@base"},
 	{"/", "search the list, from an empty input"},
-	{"ctrl-n", "clear the input for a new session name"},
 	{"ctrl-o", "shell in the agent's worktree"},
 	{"ctrl-x", "stop Pi"},
 	{"ctrl-d", "remove the workspace; again to force"},
 	{"ctrl-p", "this project only, or all projects"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
-	{"esc", "clear the input or leave a prompt, else go back to the previous session"},
+	{"esc", "clear the input, leave a prompt, or go to the last session"},
 	{"ctrl-c", "quit the dashboard"},
 }
 
@@ -241,6 +261,8 @@ const (
 	cautionTone
 	dangerTone
 	failTone
+	okTone
+	mergedTone
 )
 
 // A line of the block above the input line.
@@ -383,19 +405,22 @@ func (d *dashboard) scopeLabel() string {
 	return filepath.Base(d.scope)
 }
 
-// The input line's text, and its ghost text while nothing is typed.
+// The input line's text, and its ghost text while nothing is typed. A
+// pasted task keeps its newlines, shown as ↵.
 func (d *dashboard) inputLine() (text, ghost string) {
 	switch {
 	case d.prompt != noPrompt:
 		return d.input, ""
-	case d.search && d.filter == "":
+	case d.mode == searchMode && d.filter == "":
 		return "/", "search"
-	case d.search:
+	case d.mode == searchMode:
 		return "/" + d.filter, ""
+	case d.mode == nameMode && d.input == "":
+		return "", "new session name (name@base)"
 	case d.input == "":
-		return "", "new session name (name@base) · / search"
+		return "", "describe a task for a new session · ctrl-n name · / search"
 	}
-	return d.input, ""
+	return strings.ReplaceAll(d.input, "\n", "↵"), ""
 }
 
 // The keys that apply now, below the input line.
@@ -410,6 +435,12 @@ func (d *dashboard) hint() string {
 		return "type " + d.removal.w.Name + " to remove · ctrl-d force · esc cancel"
 	case failure:
 		return "enter/esc back to list"
+	}
+	switch {
+	case d.naming > 0:
+		return "naming…"
+	case d.mode == nameMode:
+		return "enter create · esc back to the task"
 	}
 	return "? for shortcuts"
 }
@@ -429,6 +460,10 @@ func (d *dashboard) notes() []note {
 		notes := []note{{titleTone, title}, {detailTone, tilde(r.w.Path) + " · branch " + r.w.Name}}
 		if r.refused != nil {
 			notes = append(notes, note{cautionTone, "✗ safe removal refused: " + r.refused.Error()})
+		}
+		// A squash merge looks unmerged to Git; the pull request says it is not.
+		if p, ok := d.pulls[r.w.Main].branches[r.w.Name]; ok && p.state == "MERGED" {
+			notes = append(notes, note{okTone, fmt.Sprintf("✓ PR #%d merged", p.number)})
 		}
 		if len(r.force) > 0 {
 			notes = append(notes, note{dangerTone, "⚠ force: " + strings.Join(r.force, " · ")})
@@ -489,12 +524,21 @@ func (d *dashboard) update(msg any) effect {
 	switch msg := msg.(type) {
 	case key:
 		d.status = ""
-		e := d.key(msg)
-		// Discovery reconciles locks, so an action waits for it to finish.
-		if e.suspends() && d.loading {
-			d.pending, e = e, effect{}
+		return d.wait(d.key(msg))
+	case nameResult:
+		d.naming--
+		return d.wait(effect{kind: "new", target: msg.name, prompt: msg.prompt})
+	case detailsResult:
+		d.detailing = false
+		if d.changes == nil {
+			d.changes, d.pulls = map[string]changes{}, map[string]pulls{}
 		}
-		return e
+		for path, c := range msg.changes {
+			d.changes[path] = c
+		}
+		for main, p := range msg.pulls {
+			d.pulls[main] = p
+		}
 	case rowsResult:
 		d.loading = false
 		if e := d.pending; e.kind != "" {
@@ -513,6 +557,7 @@ func (d *dashboard) update(msg any) effect {
 			d.rows = msg.rows
 		}
 		d.track()
+		return d.fetchDetails()
 	case scopeResult:
 		// Outside a repository there is no project to narrow to.
 		if msg.err == nil {
@@ -546,6 +591,14 @@ func (d *dashboard) update(msg any) effect {
 		return d.refresh(false)
 	}
 	return effect{}
+}
+
+// Discovery reconciles locks, so an action waits for a running one to finish.
+func (d *dashboard) wait(e effect) effect {
+	if e.suspends() && d.loading {
+		d.pending, e = e, effect{}
+	}
+	return e
 }
 
 func (d *dashboard) open(kind promptKind) {
@@ -617,7 +670,8 @@ func (d *dashboard) key(k key) effect {
 	return effect{}
 }
 
-// The input names a new session; from an empty input, / searches instead.
+// The input is a task for a new session, or after ctrl-n its name; from an
+// empty input, / searches instead.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
@@ -625,8 +679,8 @@ func (d *dashboard) listKey(k key) effect {
 		switch {
 		case d.help:
 			d.help = false
-		case d.search:
-			d.endSearch()
+		case d.mode != promptMode:
+			d.setMode(promptMode)
 		case d.input != "":
 			d.input = ""
 		default:
@@ -634,9 +688,19 @@ func (d *dashboard) listKey(k key) effect {
 		}
 		return effect{}
 	case "enter":
-		if name := d.input; name != "" {
-			d.input = ""
+		switch {
+		case d.mode == nameMode && d.input == "":
+			return effect{}
+		case d.mode == nameMode:
+			name := d.input
+			d.setMode(promptMode)
 			return effect{kind: "new", target: name}
+		case d.mode == promptMode && strings.TrimSpace(d.input) != "":
+			// It is named in the background, then created.
+			task := d.input
+			d.input = ""
+			d.naming++
+			return effect{kind: "autoname", target: task}
 		}
 		fallthrough
 	case "ctrl+o", "ctrl+x", "ctrl+d":
@@ -652,8 +716,7 @@ func (d *dashboard) listKey(k key) effect {
 		}
 		return effect{kind: kind, target: r.ID}
 	case "ctrl+n":
-		d.input = ""
-		d.endSearch()
+		d.setMode(nameMode)
 	case "ctrl+p":
 		if d.scope == "" {
 			return effect{kind: "scope"}
@@ -661,21 +724,22 @@ func (d *dashboard) listKey(k key) effect {
 		d.scope = ""
 		return d.refresh(false)
 	case "ctrl+r":
+		d.reload = true
 		return d.refresh(false)
 	case "up", "ctrl+k":
 		d.move(-1)
 	case "down", "ctrl+j":
 		d.move(1)
 	default:
-		blank := !d.search && d.input == ""
+		blank := d.mode == promptMode && d.input == ""
 		switch {
 		case blank && k.text == "?":
 			d.help = !d.help
 		case blank && k.text == "/":
-			d.search = true
-		case d.search && d.filter == "" && k.name == "backspace":
-			d.endSearch()
-		case d.search:
+			d.mode = searchMode
+		case d.mode == searchMode && d.filter == "" && k.name == "backspace":
+			d.setMode(promptMode)
+		case d.mode == searchMode:
 			d.filter = edit(d.filter, k)
 			d.track()
 		default:
@@ -685,12 +749,14 @@ func (d *dashboard) listKey(k key) effect {
 	return effect{}
 }
 
-func (d *dashboard) endSearch() {
-	d.search, d.filter = false, ""
+// Switches what the input is for, clearing it and any search.
+func (d *dashboard) setMode(mode inputMode) {
+	d.mode, d.input, d.filter = mode, "", ""
 	d.track()
 }
 
-// Line editing for the name, the search and the prompts.
+// Line editing for the input, the search and the prompts. Pasted newlines
+// stay, for a task.
 func edit(s string, k key) string {
 	switch k.name {
 	case "backspace":
@@ -706,11 +772,11 @@ func edit(s string, k key) string {
 		return s
 	}
 	return s + strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
+		if unicode.IsPrint(r) || r == '\n' {
 			return r
 		}
 		return -1
-	}, k.text)
+	}, strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(k.text))
 }
 
 // Answers a query; it runs off the UI's event loop, on its own copy of app.
@@ -731,6 +797,10 @@ func (a app) query(e effect) any {
 	case "ask-remove":
 		r, err := a.prepareRemoval(e.target)
 		return askResult{kind: removePrompt, target: e.target, removal: r, err: err}
+	case "autoname":
+		return nameResult{e.target, a.autoName(e.target)}
+	case "details":
+		return a.details(e.paths, e.fresh)
 	case "last":
 		a.lastSession()
 	case "switch":
@@ -750,7 +820,7 @@ func (a app) perform(e effect) doneResult {
 	result, err := backToList, error(nil)
 	switch e.kind {
 	case "new":
-		result, err = a.createSession(e.target)
+		result, err = a.createSession(e.target, e.prompt)
 	case "stop":
 		err = a.stopConfirmed(e.target)
 	case "remove":
@@ -765,4 +835,69 @@ func (a app) perform(e effect) doneResult {
 		fmt.Fprintln(a.errOut, "pimux:", err)
 	}
 	return doneResult{e, result, err, captured.String(), a.dir, a.navigation}
+}
+
+// How Pi's default model is asked to name a session for its task.
+const namingInstruction = "Reply with only a short git branch name for this task: 2 to 4 lowercase words joined by hyphens. Task: "
+
+// Names a session for its task: Pi's default model suggests a name, else
+// the task's first words make one, else a generated one. Taken names get
+// -2, -3 and so on.
+func (a app) autoName(task string) string {
+	ctx, cancel := context.WithTimeout(a.ctx, 10*time.Second)
+	defer cancel()
+	a.ctx = ctx
+	reply, err := a.output("pi", "--print", "--no-session", "--no-tools", "--no-extensions", "--no-skills",
+		"--no-prompt-templates", "--no-context-files", "--no-approve", "--thinking", "off", "--", namingInstruction+task)
+	main, _ := a.mainWorktree(a.dir)
+	return uniqueName(chooseName(reply, err, task), func(name string) bool {
+		_, err := os.Lstat(managedPath(main, name))
+		return a.nameTaken(name) != nil || !os.IsNotExist(err)
+	})
+}
+
+// The model's name if it gave one, else the task's first words, else "task".
+func chooseName(reply string, err error, task string) string {
+	if line := strings.TrimSpace(reply); err == nil && !strings.Contains(line, "\n") && len(line) <= 50 {
+		if name := slug(line); name != "" {
+			return name
+		}
+	}
+	words := strings.Fields(task)
+	if name := slug(strings.Join(words[:min(len(words), 4)], " ")); name != "" {
+		return name
+	}
+	return "task"
+}
+
+// Lower case letters and digits, with a dash for each run of anything else,
+// in at most 30 characters.
+func slug(text string) string {
+	var b strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(text) {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') {
+			dash = b.Len() > 0
+			continue
+		}
+		if dash {
+			b.WriteByte('-')
+			dash = false
+		}
+		b.WriteRune(r)
+	}
+	name := b.String()
+	if len(name) > 30 {
+		name = strings.TrimRight(name[:30], "-")
+	}
+	return name
+}
+
+// Adds -2, -3 and so on to a name until it is free.
+func uniqueName(name string, taken func(string) bool) string {
+	candidate := name
+	for n := 2; n < 100 && taken(candidate); n++ {
+		candidate = fmt.Sprintf("%s-%d", name, n)
+	}
+	return candidate
 }

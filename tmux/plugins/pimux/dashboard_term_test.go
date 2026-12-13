@@ -64,7 +64,7 @@ func TestDashboardViewLayout(t *testing.T) {
 	// The input line between rules, and the hint below them.
 	n := len(plain)
 	rule := strings.Repeat("─", 80)
-	if plain[n-4] != rule || plain[n-3] != "❯ new session name (name@base) · / search" || plain[n-2] != rule ||
+	if plain[n-4] != rule || plain[n-3] != "❯ describe a task for a new session · ctrl-n name · / search" || plain[n-2] != rule ||
 		plain[n-1] != "  ? for shortcuts" || !strings.Contains(styled[n-1], "\x1b[38;5;245m? for shortcuts") {
 		t.Fatalf("input line:\n%s", strings.Join(plain[n-4:], "\n"))
 	}
@@ -110,7 +110,7 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m.d.update(key{name: "?", text: "?"})
 	_, plain, _, _ = viewLines(t, m)
 	n := len(plain)
-	if plain[n-len(dashboardKeys)-1] != strings.Repeat("─", 70) || plain[n-len(dashboardKeys)] != "  enter   create the typed session, else open the selected row" ||
+	if plain[n-len(dashboardKeys)-1] != strings.Repeat("─", 70) || plain[n-len(dashboardKeys)] != "  enter   start a session on the typed task, else open the row" ||
 		plain[n-1] != "  ctrl-c  quit the dashboard" || strings.Contains(strings.Join(plain, "\n"), "? for shortcuts") {
 		t.Fatalf("shortcuts:\n%s", strings.Join(plain, "\n"))
 	}
@@ -158,31 +158,36 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 }
 
 func TestDashboardViewScrollsToTheSelection(t *testing.T) {
-	d := dashboard{}
-	for i := range 30 {
-		d.rows = append(d.rows, makeRow("%"+strings.Repeat("1", i+1), "task", "0.0", "repo", busy, "", "1s", "", 0))
-	}
-	d.track()
-	m := &dashboardModel{d: d, width: 50, height: 15}
-	at := func() int {
-		_, plain, _, _ := viewLines(t, m)
-		for i, line := range plain {
-			if strings.HasPrefix(line, "❯ ◌") {
-				return i
-			}
+	// At 30 columns, an activity takes a second line, which stays in view too.
+	for extra, activity := range []string{"", "bash: make test"} {
+		d := dashboard{}
+		for i := range 30 {
+			r := makeRow("%"+strings.Repeat("1", i+1), "task", "0.0", "repo", busy, "", "1s", "", 0)
+			r.Activity = activity
+			d.rows = append(d.rows, r)
 		}
-		t.Fatalf("selection scrolled away at %d:\n%s", m.d.index, strings.Join(plain, "\n"))
-		return 0
-	}
-	for range 25 {
-		m.d.update(key{name: "down"})
-		at()
-	}
-	// Going back up moves the selection, not the list, until it nears the top.
-	before := at()
-	m.d.update(key{name: "up"})
-	if after := at(); after != before-1 {
-		t.Fatalf("selection moved from line %d to %d", before, after)
+		d.track()
+		m := &dashboardModel{d: d, width: 30, height: 15}
+		at := func() int {
+			_, plain, _, _ := viewLines(t, m)
+			for i, line := range plain {
+				if strings.HasPrefix(line, "❯ ◌") && (activity == "" || plain[i+1] == "    "+activity) {
+					return i
+				}
+			}
+			t.Fatalf("selection scrolled away at %d:\n%s", m.d.index, strings.Join(plain, "\n"))
+			return 0
+		}
+		for range 25 {
+			m.d.update(key{name: "down"})
+			at()
+		}
+		// Going back up moves the selection, not the list, until it nears the top.
+		before := at()
+		m.d.update(key{name: "up"})
+		if after := at(); after != before-1-extra {
+			t.Fatalf("selection moved from line %d to %d", before, after)
+		}
 	}
 }
 
@@ -261,5 +266,79 @@ func TestDashboardClip(t *testing.T) {
 	}
 	if w := textWidth("\x1b[1m❯\x1b[m ◆ 日本"); w != 8 {
 		t.Errorf("width = %d", w)
+	}
+	// Cutting text to a width counts wide characters as two columns.
+	for _, c := range []struct {
+		in    string
+		width int
+		want  string
+	}{{"abc", 3, "abc"}, {"abcd", 3, "ab…"}, {"日本語の文", 6, "日本…"}, {"日本語の文", 7, "日本語…"}} {
+		if got := cut(c.in, c.width); got != c.want {
+			t.Errorf("cut(%q, %d) = %q, want %q", c.in, c.width, got, c.want)
+		}
+	}
+}
+
+func TestDashboardViewDetailsAndLongTasks(t *testing.T) {
+	m := &dashboardModel{d: *loadedDashboard(), width: 140, height: 24}
+	rows := dashboardRows()
+	rows[0].Path, rows[0].Activity = "/repo/.worktrees/fix-auth", "edit internal/auth/token.go"
+	m.d.update(rowsResult{rows: rows})
+	m.d.update(detailsResult{
+		changes: map[string]changes{rows[0].Path: {main: "/repo", branch: "fix-auth", adds: 42, dels: 7, files: 3, ahead: 2}},
+		pulls: map[string]pulls{"/repo": {branches: map[string]pull{
+			"fix-auth": {123, "OPEN", false, "", "✓"}, "old": {3, "MERGED", false, "", ""}}}},
+	})
+	styled, plain, _, _ := viewLines(t, m)
+	// The details follow the title on the row's line, dim but for the pull
+	// request's colours.
+	head := "❯ ◆ fix-auth 1.0  api" + strings.Repeat(" ", 14) + "4m  "
+	facts := " · +42 −7 · 3 files · 2 ahead · #123 open ✓"
+	if plain[4] != head+"Allow npm test?  edit internal/auth/token.go"+facts || plain[5] != "" ||
+		!strings.Contains(styled[4], "\x1b[38;5;241mAllow npm test?\x1b[m  \x1b[38;5;245medit internal/auth/token.go\x1b[m") ||
+		!strings.Contains(styled[4], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123 open\x1b[m\x1b[38;5;142m ✓\x1b[m") {
+		t.Fatalf("details:\n%s\n%q", strings.Join(plain, "\n"), styled[4])
+	}
+	// Narrower, the activity and then the title shrink to 12 columns; then
+	// the details wrap, with the activity shrinking again on their own line.
+	for _, c := range []struct {
+		width int
+		want  []string
+	}{
+		{126, []string{head + "Allow npm test?  edit internal/auth/token.go" + facts, ""}},
+		{111, []string{head + "Allow npm test?  edit intern…" + facts, ""}},
+		{108, []string{head + "Allow npm t…  edit intern…" + facts, ""}},
+		{107, []string{head + "Allow npm test?", "    edit internal/auth/token.go" + facts, ""}},
+		{60, []string{head + "Allow npm test?", "    edit interna…" + facts, ""}},
+	} {
+		m.width = c.width
+		if _, plain, _, _ = viewLines(t, m); !reflect.DeepEqual(plain[4:4+len(c.want)], c.want) {
+			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[4:7], "\n"))
+		}
+	}
+	// A long title or activity stops at 40 columns, however wide the window.
+	rows[0].Title, rows[0].Activity = strings.Repeat("q", 50), "bash: "+strings.Repeat("x", 50)
+	m.d.update(rowsResult{rows: rows})
+	m.width = 200
+	if _, plain, _, _ = viewLines(t, m); plain[4] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 33)+"…"+facts {
+		t.Fatalf("long title and activity:\n%s", plain[4])
+	}
+	m.width = 90
+	// A merged pull request says force is safe in the removal prompt.
+	r := removal{w: workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"},
+		refused: errors.New("workspace has commits not merged into the main checkout's HEAD"), force: []string{"discards 1 unmerged commit"}}
+	m.d.update(askResult{kind: removePrompt, removal: r})
+	styled, plain, _, _ = viewLines(t, m)
+	n := len(plain)
+	if plain[n-6] != "  ✓ PR #3 merged" || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;142m✓") || plain[n-5] != "  ⚠ force: discards 1 unmerged commit" {
+		t.Fatalf("merged pull request:\n%s", strings.Join(plain, "\n"))
+	}
+	// A task wider than the input line shows its end, where the cursor is.
+	press(&m.d, "esc")
+	m.width = 30
+	typeText(&m.d, "a task that does not fit on the input line")
+	_, plain, x, _ := viewLines(t, m)
+	if got := plain[len(plain)-3]; got != "❯ … not fit on the input line" || x != 29 {
+		t.Fatalf("long task %q, cursor at %d", got, x)
 	}
 }

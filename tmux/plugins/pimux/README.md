@@ -109,17 +109,56 @@ as in `claude agents`, Needs input, Working and Completed stay, each with a dim
 line saying what lands there, followed by Not running if it has rows. A search
 that matches nothing says `No matches` instead. Each row shows the state
 icon, name and window.pane, project, the cleanup status of a stopped row, the
-age and, dimmed, the question or Pi's own session title. The input line sits at
-the bottom between two rules, with `? for shortcuts` (or a prompt's keys) below
-it.
+age and, dimmed, the question or Pi's own session title, then its details. The
+input line sits at the bottom between two rules, with `? for shortcuts` (or a
+prompt's keys) below it.
+
+A row's details, dimmed, say what is known about it, leaving out the rest:
+
+```
+  Working
+❯ ◌ fix-auth 0.0  repo  12s  edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓
+```
+
+- Pi's latest action: a tool call (`bash: <command>`, `edit <path>`, or the
+  tool's name), then once it settles the first line of its answer. The Pi
+  extension publishes it as `@agent_activity`, at most twice a second.
+- The workspace's changes against the merge-base with its main checkout's
+  `HEAD`: lines added and removed and files changed in the working tree
+  (untracked files aside), and commits ahead. They are worked out in the
+  background, at most every 5 seconds per workspace.
+- The branch's newest pull request, from one `gh pr list` per repository every
+  minute and on Ctrl-R: `#123 open` in green, `draft` and `closed` dimmed,
+  `merged` in purple, then for an open one its checks (`✓`, `✗` in red, `…` in
+  yellow) and its review (`approved`, `changes requested`). Without `gh`,
+  logged out, or outside GitHub there is none, silently. A main checkout's own
+  branch shows no pull request.
+
+The title and Pi's latest action stop at 40 columns, with `…`. In a narrower
+window the action, then the title, shrink further, to 12 columns each, while
+the changes and pull request stay whole. Only when even that does not fit do
+the details move to an indented line under the row, cut to the width.
 
 The keys are the popup's, with these differences:
 
-- The input names a new session, like the task line of `claude agents`: type
-  `name` or `name@base` and press Enter to create it, as Ctrl-N and a name do in
-  the popup. A `/` inside a name is kept, so `fix@origin/main` works. With
-  nothing typed, Enter opens the selected row. ↑/↓ select at any time, `?` on
-  an empty input lists the shortcuts, and Ctrl-N clears the input.
+- The input describes a task for a new session, as in `claude agents`. Enter
+  names the session in the background (`naming…`), then creates it like Ctrl-N
+  and a name in the popup, from `HEAD`, and starts `pi --name <name> -- <task>`
+  so the task is Pi's first message. A task starting with `@` is still text,
+  not a file. A pasted task keeps its newlines, shown as `↵`.
+- The name comes from Pi's default model, asked once with `pi --print
+  --no-session --no-tools --no-extensions --no-skills --no-prompt-templates
+  --no-context-files --no-approve --thinking off`, within 10 seconds. It is
+  made lower case, with a dash for anything other than letters and digits, in
+  at most 30 characters. If the model fails, is slow, or answers with more
+  than a name, the task's first words make the name, else `task`. A name
+  already used by a branch, a tmux session or a workspace directory gets `-2`,
+  `-3` and so on.
+- Ctrl-N types a name instead, `name` or `name@base`; Enter creates it without
+  a task, and Esc goes back to the task. A `/` inside a name or a task is
+  kept, so `fix@origin/main` works. With nothing typed, Enter opens the
+  selected row. ↑/↓ select at any time, and `?` on an empty input lists the
+  shortcuts.
 - `/` on an empty input searches instead (fuzzy, like fzf): the input shows `/`
   and the list narrows as you type. Enter opens the selected match; Esc, or
   Backspace on an empty search, ends the search.
@@ -132,11 +171,13 @@ The keys are the popup's, with these differences:
   in red after ⚠ what force destroys, e.g. `⚠ force: stops Pi (busy) · closes
   2 panes · discards 2 unmerged commits`. The keys sit below the input, e.g.
   `type fix-auth to remove · ctrl-d force · esc cancel`. Ctrl-D again in the
-  removal prompt forces it, as in the popup.
-- Esc clears a typed name, ends a search or leaves a prompt; with nothing to
-  clear it goes back to the previous session. Ctrl-C quits the dashboard and
-  ends its session; its clients move to the most recently used other session
-  rather than detaching.
+  removal prompt forces it, as in the popup. When the branch's pull request
+  was merged, a green `✓ PR #123 merged` says so: a squash merge looks
+  unmerged to Git, so force is safe then.
+- Esc clears a typed task, leaves a name, a search or a prompt; with nothing
+  to clear it goes back to the previous session. Ctrl-C quits the dashboard
+  and ends its session; its clients move to the most recently used other
+  session rather than detaching.
 
 Actions run with the dashboard suspended, so their output, Git progress, setup
 hooks and worktrunk prompts use the pane just as in the popup. A failed action
@@ -411,7 +452,8 @@ mid-task while you are elsewhere.
 
 Runs on Linux and macOS. Requires Git, tmux with popup support, **fzf 0.74+**
 (timer refresh and row-ID tracking), `tput` for prompt sizing, and Pi with
-`--name` and `--continue` support; the dashboard needs no fzf. **Go 1.22+** is
+`--name` and `--continue` support; the dashboard needs no fzf, and uses `gh`
+for pull requests if it is installed and logged in. **Go 1.22+** is
 needed to build, not to run. The dashboard's `golang.org/x/term` (with
 `golang.org/x/sys`) and `go-runewidth` (with `uax29`) are the only third-party Go
 modules, pinned in `go.sum`; the first build downloads them through Go's module
@@ -435,7 +477,7 @@ entrypoint reports a missing binary rather than compiling during a reload.
 For development, `make -C tmux/plugins/pimux` builds a local, untracked binary
 without installing it; `make -C tmux/plugins/pimux install` installs it.
 
-Install `pi/extensions/tmux.ts` for state and session-name publishing,
+Install `pi/extensions/tmux.ts` for state, session-name and activity publishing,
 including discovery when Pi runs as `node` and worktree protection when
 `pimux` is on PATH. Reload running Pi instances with `/reload` after updating
 it. Other agents are ignored unless their tmux session was created by pimux.
@@ -480,8 +522,9 @@ acting rather than by a daemon. fzf still owns the popup's and the sidebar's
 selection and prompts, and the TypeScript Pi extension publishes state and
 registers its worktree lifecycle. The dashboard draws its own with plain escape
 sequences, but asks the same questions and runs the same action code as the
-popup. `dashboard.go` holds its state, keys, tmux lifecycle and actions without
-any terminal library; `dashboard_term.go` only takes the terminal (raw mode, the
+popup. `dashboard.go` holds its state, keys, tmux lifecycle, actions and task
+naming without any terminal library, and `details.go` the rows' details
+and their background Git and `gh` work; `dashboard_term.go` only takes the terminal (raw mode, the
 alternate screen, focus reports and bracketed paste), runs the event loop,
 decodes keys, redraws the lines that changed, and hands the terminal to actions.
 

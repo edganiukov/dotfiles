@@ -62,6 +62,44 @@ export function pimuxBack() {
 	execFile("pimux", ["back"], () => {});
 }
 
+let activityShown: string | undefined;
+let activityNext: string | undefined;
+let activityAt = 0;
+let activityTimer: ReturnType<typeof setTimeout> | undefined;
+
+function setActivity(text?: string) {
+	if (!pane || text === activityShown) return;
+	activityShown = text;
+	activityAt = Date.now();
+	const args = text
+		? ["set-option", "-p", "-t", pane, "@agent_activity", text]
+		: ["set-option", "-pu", "-t", pane, "@agent_activity"];
+	execFile("tmux", args, () => {});
+}
+
+/**
+ * Publish what the agent last did, for the pimux dashboard's detail line: one
+ * line of at most 80 characters. Calls reach tmux at most twice a second, with
+ * the latest text; nothing clears it at once.
+ */
+export function publishActivity(text?: string) {
+	if (!pane) return;
+	clearTimeout(activityTimer);
+	activityTimer = undefined;
+	if (text !== undefined) {
+		text = (text.split("\n").find((line) => line.trim()) ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim();
+		if (text.length > 80) text = `${text.slice(0, 79)}…`;
+		if (!text) return;
+	}
+	const wait = activityAt + 500 - Date.now();
+	if (text === undefined || wait <= 0) return setActivity(text);
+	activityNext = text;
+	activityTimer = setTimeout(() => {
+		activityTimer = undefined;
+		setActivity(activityNext);
+	}, wait);
+}
+
 /** Label this pane's agent session for the agent list, or clear it. */
 export function publishSession(label?: string) {
 	if (!pane) return;

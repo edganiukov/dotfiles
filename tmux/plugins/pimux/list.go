@@ -13,9 +13,11 @@ type row struct {
 	Since       int64
 	ID, Display string
 	Sidebar     string
-	// The same columns as fields, for the dashboard to lay out itself.
+	// The same columns as fields, for the dashboard to lay out itself, with
+	// the workspace and Pi's latest action for its detail line.
 	State                                       agentState
 	Name, Location, Project, Status, Age, Title string
+	Path, Activity                              string
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.

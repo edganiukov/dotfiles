@@ -66,12 +66,33 @@ if args[0] == "list-panes" and os.environ.get("FAIL_LIST_PANES"):
     sys.exit(1)
 sys.exit(subprocess.call([os.environ["REAL_TMUX"], "-S", os.environ["TEST_SOCKET"], *args]))
 ''')
+        # The dashboard's naming call (pi --print) records its arguments and
+        # answers with naming-reply when a test writes one; otherwise it fails.
         self.executable("pi", '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
+root = Path(os.environ["TEST_DIR"])
+if "--print" in sys.argv:
+    (root / "naming.json").write_text(json.dumps(sys.argv[1:]))
+    time.sleep(1)
+    if not (root / "naming-reply").exists():
+        sys.exit(1)
+    print((root / "naming-reply").read_text())
+    sys.exit(0)
 subprocess.check_call(["tmux", "set-option", "-p", "-t", os.environ["TMUX_PANE"], "@agent_name", "pi"])
-Path(os.environ["TEST_DIR"], "pi.json").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
+(root / "pi.json").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
 time.sleep(600)
+''')
+        # Never the real gh: pull requests come from gh.json when a test writes one.
+        self.executable("gh", '''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["TEST_DIR"])
+with open(root / "gh.log", "a") as f:
+    f.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}) + "\\n")
+if not (root / "gh.json").exists():
+    sys.exit("To get started with GitHub CLI, please run:  gh auth login")
+print((root / "gh.json").read_text())
 ''')
         # Never the real worktrunk: wt -C <dir> switch|remove, mapped onto plain git worktrees.
         self.executable("wt", '''#!/usr/bin/env python3
@@ -2335,7 +2356,7 @@ time.sleep(600)
         # The header, then only the groups that have rows, then the input line and its hint.
         self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
                                           "█▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
-        self.assertTrue(screen.rstrip().endswith("❯ new session name (name@base) · / search\n" + "─" * 80 + "\n"
+        self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Needs input", "Working", "Not running"):
             self.assertNotIn(text, screen)
@@ -2363,17 +2384,108 @@ time.sleep(600)
         self.keys(dashboard, "/", "zz")
         self.wait_until(lambda: "No matches" in self.screen(dashboard), "search did not say it matched nothing")
         self.keys(dashboard, "Escape")
-        # A refused name fails in a short block above the input.
+        # Ctrl-N names the session instead of describing a task; a refused
+        # name fails in a short block above the input.
+        self.keys(dashboard, "C-n")
+        self.wait_until(lambda: "❯ new session name (name@base)" in self.screen(dashboard), "name mode did not start")
+        self.assertIn("  enter create · esc back to the task", self.screen(dashboard))
         self.keys(dashboard, "bad.name", "Enter")
         self.wait_until(lambda: "✗ Could not create bad.name" in self.screen(dashboard), "failure did not show")
         self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
-        self.keys(dashboard, "Enter")
-        # The input names a new session: typing and Enter create it.
-        self.keys(dashboard, "fresh", "Enter")
+        self.keys(dashboard, "Enter", "C-n", "fresh", "Enter")
         self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fresh"], "creation did not switch to it")
         self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fresh"], "cwd": str(self.worktree("fresh"))})
         self.wait_until(lambda: "✓ created fresh" in self.screen(dashboard), "no status line after creation")
-        self.assertIn("❯ new session name", self.screen(dashboard))
+        self.assertIn("❯ describe a task for a new session", self.screen(dashboard))
+        self.assertFalse((self.root / "naming.json").exists())
+
+    def test_dashboard_names_a_task_and_starts_pi_on_it(self):
+        (self.root / "naming-reply").write_text("Fix Login Redirect\n")
+        self.git("branch", "fix-login-redirect")  # taken, so the name gets -2
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "the login page loops", "Enter")
+        self.wait_until(lambda: "  naming…" in self.screen(dashboard), "naming did not show")
+        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fix-login-redirect-2"], "creation did not switch to it")
+        self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fix-login-redirect-2", "--", "the login page loops"],
+                                              "cwd": str(self.worktree("fix-login-redirect-2"))})
+        # Pi's default model, in one shot without tools, extensions or context.
+        naming = json.loads((self.root / "naming.json").read_text())
+        self.assertEqual(naming[:-1], ["--print", "--no-session", "--no-tools", "--no-extensions", "--no-skills",
+                                       "--no-prompt-templates", "--no-context-files", "--no-approve",
+                                       "--thinking", "off", "--"])
+        self.assertTrue(naming[-1].endswith(" Task: the login page loops"), naming[-1])
+        self.wait_until(lambda: "✓ created fix-login-redirect-2" in self.screen(dashboard), "no status line after creation")
+
+    def test_dashboard_names_a_pasted_task_from_its_words_when_naming_fails(self):
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "describe a task" in self.screen(dashboard), "dashboard did not show its input")
+        # A paste keeps its newlines, shown as ↵, and a task starting with @ is not a file for Pi.
+        self.tmux("set-buffer", "@notes.md first line\nsecond line")
+        self.tmux("paste-buffer", "-p", "-t", dashboard)
+        self.wait_until(lambda: "❯ @notes.md first line↵second line" in self.screen(dashboard), "paste did not show")
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=notes-md-first-line-second"],
+                        "creation did not switch to it")
+        self.assertEqual(self.wait_for_pi()["args"], ["--name", "notes-md-first-line-second", "--",
+                                                      " @notes.md first line\nsecond line"])
+
+    def test_dashboard_rows_show_activity_changes_and_pull_request(self):
+        (self.repo / "base.txt").write_text("x\ny\n")
+        self.git("add", "base.txt")
+        self.commit("base")
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        (workspace / "new.txt").write_text("1\n2\n")
+        self.git("add", "new.txt", cwd=workspace)
+        self.commit("new", cwd=workspace)
+        (workspace / "base.txt").write_text("x\nz\n")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "edit base.txt")
+        (self.root / "gh.json").write_text(json.dumps([
+            {"number": 7, "headRefName": "task", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
+             "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}]))
+        dashboard = self.open_dashboard()
+        # At 80 columns the details take a second line; wider, they follow the row.
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"
+                        in self.screen(dashboard), "details did not wrap")
+        self.tmux("resize-window", "-t", dashboard, "-x", "120")
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"
+                        in self.screen(dashboard), "details did not follow the row")
+        calls = [json.loads(line) for line in (self.root / "gh.log").read_text().splitlines()]
+        self.assertEqual(calls[0], {"args": ["pr", "list", "--state", "all", "--limit", "100", "--json",
+                                             "number,headRefName,state,isDraft,reviewDecision,statusCheckRollup"],
+                                    "cwd": str(self.repo)})
+        # Ctrl-R fetches pull requests again. A squash merge looks unmerged to
+        # Git, so the removal prompt says the pull request was merged.
+        (self.root / "gh.json").write_text(json.dumps([
+            {"number": 7, "headRefName": "task", "state": "MERGED", "isDraft": False, "reviewDecision": "",
+             "statusCheckRollup": []}]))
+        self.keys(dashboard, "C-r")
+        self.wait_until(lambda: "· 1 ahead · #7 merged\n" in self.screen(dashboard), "ctrl-r did not fetch the pull request")
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "  ✓ PR #7 merged\n" in self.screen(dashboard), "removal prompt did not say it was merged")
+
+    def test_dashboard_rows_without_gh_show_no_pull_request(self):
+        pane = self.create_task()
+        (self.worktree("task") / "new.txt").write_text("1\n")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "bash: make test")
+        # The dashboard's PATH has the stubs, Git and Python, but no gh at all.
+        (self.bin / "gh").unlink()
+        tools = self.root / "tools"
+        tools.mkdir()
+        for tool in ("git", "python3"):
+            (tools / tool).symlink_to(shutil.which(tool))
+        self.tmux("set-environment", "-g", "PATH", f"{self.bin}:{tools}")
+        dashboard = self.open_dashboard()
+        # Untracked files are not changes; the activity shows, and nothing else.
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    bash: make test\n" in self.screen(dashboard),
+                        "details did not show")
+        (self.worktree("task") / "README").write_text("tracked\n")
+        self.git("add", "README", cwd=self.worktree("task"))
+        self.keys(dashboard, "C-r")
+        self.wait_until(lambda: "'quotes'    bash: make test · +1 −0 · 1 file\n" in self.screen(dashboard), "changes did not show")
+        time.sleep(1)
+        self.assertNotIn("#", self.screen(dashboard))
+        self.assertIn("? for shortcuts", self.screen(dashboard))
 
     def test_dashboard_stops_after_confirmation(self):
         pane = self.create_task()
@@ -2419,7 +2531,7 @@ time.sleep(600)
         self.keys(dashboard, "/")
         self.wait_until(lambda: "❯ /search" in self.screen(dashboard), "search did not start")
         self.keys(dashboard, "Escape")
-        self.wait_until(lambda: "❯ new session name" in self.screen(dashboard), "escape did not end the search")
+        self.wait_until(lambda: "❯ describe a task" in self.screen(dashboard), "escape did not end the search")
         self.assertIsNone(self.switched())
         self.keys(dashboard, "C-c")
         self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],

@@ -99,7 +99,7 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return a.newSession()
 		}
 		if len(args) == 2 {
-			return a.createSession(args[1])
+			return a.createSession(args[1], "")
 		}
 	case "action":
 		if len(args) == 3 {
@@ -774,7 +774,7 @@ func (a *app) moveOut(panes []string, dir string) error {
 	var args []string
 	for _, id := range panes {
 		args = append(args, "respawn-pane", "-k", "-t", id, "-c", dir, "--", shell, ";")
-		for _, option := range []string{"@agent_name", "@agent_state", "@agent_session", "@agent_since", "@pimux_agent_workspace"} {
+		for _, option := range []string{"@agent_name", "@agent_state", "@agent_session", "@agent_since", "@agent_activity", "@pimux_agent_workspace"} {
 			args = append(args, "set-option", "-pu", "-t", id, option, ";")
 		}
 	}
@@ -1119,7 +1119,7 @@ func (a *app) newSession() (outcome, error) {
 	if err != nil {
 		return backToList, err
 	}
-	return a.createSession(query)
+	return a.createSession(query, "")
 }
 
 // Workspaces sit inside the main checkout, where Git would otherwise report
@@ -1283,7 +1283,8 @@ func (a *app) removeWorktree(w workspace, force bool) error {
 	return a.runGit(w.Main, append(args, w.Path)...)
 }
 
-func (a *app) createSession(query string) (outcome, error) {
+// Creates a workspace and its session. A prompt, if any, is Pi's first message.
+func (a *app) createSession(query, prompt string) (outcome, error) {
 	// Branch names here cannot contain @, so it separates the base revision.
 	name, base, _ := strings.Cut(query, "@")
 	if base == "" {
@@ -1307,11 +1308,8 @@ func (a *app) createSession(query string) (outcome, error) {
 	if err != nil {
 		return backToList, fmt.Errorf("unknown base revision: %s", base)
 	}
-	if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
-		return backToList, fmt.Errorf("tmux session already exists: %s", name)
-	}
-	if _, err := a.git(a.dir, "show-ref", "--verify", "--quiet", "refs/heads/"+name); err == nil {
-		return backToList, fmt.Errorf("branch already exists: %s", name)
+	if err := a.nameTaken(name); err != nil {
+		return backToList, err
 	}
 	main, err := a.mainWorktree(a.dir)
 	if err != nil {
@@ -1335,7 +1333,15 @@ func (a *app) createSession(query string) (outcome, error) {
 	if err := a.setWorkspaceLock(w, true); err != nil {
 		return backToList, err
 	}
-	if err := a.run("tmux", "new-session", "-d", "-s", name, "-c", w.Path, "--", "pi", "--name", name); err != nil {
+	command := []string{"new-session", "-d", "-s", name, "-c", w.Path, "--", "pi", "--name", name}
+	if prompt != "" {
+		// Pi reads an argument starting with @ as a file to include, even after --.
+		if strings.HasPrefix(prompt, "@") {
+			prompt = " " + prompt
+		}
+		command = append(command, "--", prompt)
+	}
+	if err := a.run("tmux", command...); err != nil {
 		// A setup hook may have opened another Pi or shell in the workspace.
 		// Fail closed rather than rolling its worktree out from under it.
 		if panes, queryErr := a.panes(); queryErr == nil && !workspaceInUse(w.Path, panes, "") {
@@ -1356,6 +1362,17 @@ func (a *app) createSession(query string) (outcome, error) {
 		return closeWithWarning, err
 	}
 	return result, nil
+}
+
+// Why a new session cannot take a name: its tmux session or branch exists.
+func (a *app) nameTaken(name string) error {
+	if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
+		return fmt.Errorf("tmux session already exists: %s", name)
+	}
+	if _, err := a.git(a.dir, "show-ref", "--verify", "--quiet", "refs/heads/"+name); err == nil {
+		return fmt.Errorf("branch already exists: %s", name)
+	}
+	return nil
 }
 
 func (a *app) project(path string) string {
@@ -1459,6 +1476,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			}
 		}
 		r := makeRow(p.ID, p.Session, p.Location, a.project(path), p.State, "", stateAge(p.Since, now), title, width)
+		r.Path, r.Activity = path, p.Activity
 		if since, err := strconv.ParseInt(p.Since, 10, 64); err == nil && since > 0 {
 			r.Since = since
 		}
@@ -1551,6 +1569,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			committed, _ := a.git(main, "log", "-1", "--format=%ct", "refs/heads/"+tree.Branch)
 			r := makeRow(tree.Path, tree.Branch, "-", filepath.Base(main), "stopped",
 				a.removability(w, panes), stateAge(committed, now), "", width)
+			r.Path = tree.Path
 			if since, err := strconv.ParseInt(committed, 10, 64); err == nil && since > 0 {
 				r.Since = since
 			}
@@ -1574,7 +1593,9 @@ func (a *app) agentRows(scope string) ([]row, error) {
 				continue
 			}
 		}
-		rows = append(rows, makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "", width))
+		r := makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "", width)
+		r.Path = p.Workspace
+		rows = append(rows, r)
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Rank != rows[j].Rank {

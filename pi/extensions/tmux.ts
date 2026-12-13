@@ -18,11 +18,22 @@
  *
  * ← with an empty editor and no prompt open runs `pimux back`, which shows the
  * pimux dashboard if one is running; every other key passes through.
+ *
+ * The latest tool call, and once settled the first line of the final answer,
+ * go to the pane as well, for the dashboard's line under the agent's row.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { notify } from "./lib/notify.ts";
-import { type AgentState, inTmux, pimuxBack, publish, publishName, publishSession } from "./lib/tmux-agent-state.ts";
+import {
+	type AgentState,
+	inTmux,
+	pimuxBack,
+	publish,
+	publishActivity,
+	publishName,
+	publishSession,
+} from "./lib/tmux-agent-state.ts";
 
 // pi only names a session when asked to, so fall back to a short id to keep
 // unnamed sessions distinguishable.
@@ -32,6 +43,14 @@ function sessionLabel(ctx: ExtensionContext): string | undefined {
 
 	const id = ctx.sessionManager.getSessionId();
 	return id ? id.slice(0, 8) : undefined;
+}
+
+// A tool call in a few words: the command for bash, the path for tools with one.
+function describeTool(name: string, args: Record<string, unknown>, cwd: string): string {
+	if (name === "bash" && typeof args.command === "string") return `bash: ${args.command.trim()}`;
+	if (typeof args.path !== "string") return name;
+	const path = args.path.startsWith(`${cwd}/`) ? args.path.slice(cwd.length + 1) : args.path;
+	return `${name} ${path}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -45,6 +64,7 @@ export default function (pi: ExtensionAPI) {
 	let workers = 0;
 	let idle = true;
 	let prompting = false;
+	let answer = "";
 	let stopKeys: (() => void) | undefined;
 
 	function setState(state?: AgentState) {
@@ -71,6 +91,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		stopKeys?.();
 		stopKeys = undefined;
+		publishActivity();
 		setState();
 		await publishName();
 		publishSession();
@@ -86,13 +107,27 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_start", async (_event, ctx) => {
 		idle = false;
+		answer = "";
 		if (ctx.mode === "tui") setState("busy");
+	});
+
+	pi.on("tool_execution_start", async (event, ctx) => {
+		if (ctx.mode === "tui") publishActivity(describeTool(event.toolName, event.args ?? {}, ctx.cwd));
+	});
+
+	pi.on("message_end", async (event) => {
+		const message = event.message;
+		if (message.role !== "assistant") return;
+		const text = message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+		if (text.trim()) answer = text;
 	});
 
 	// agent_settled, not agent_end: pi may still retry, compact, or run follow-ups.
 	pi.on("agent_settled", async (_event, ctx) => {
 		idle = true;
-		if (ctx.mode === "tui") setState(workers ? "busy" : "done");
+		if (ctx.mode !== "tui") return;
+		setState(workers ? "busy" : "done");
+		if (answer) publishActivity(answer);
 	});
 
 	pi.on("ui_prompt_start", async (event, ctx) => {
