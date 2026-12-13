@@ -112,13 +112,12 @@ func (m *dashboardModel) View() tea.View {
 		return v
 	}
 	d := &m.d
-	var bottom []string
-	if d.help && d.prompt == noPrompt {
-		for _, k := range dashboardKeys {
-			bottom = append(bottom, "  "+boldStyle.Render(fmt.Sprintf("%-7s", k[0]))+" "+dimStyle.Render(k[1]))
-		}
-		bottom = append(bottom, "")
+	top := []string{
+		logo[0] + "  " + boldStyle.Render("pimux") + dimStyle.Render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
+		logo[1] + "  " + dimStyle.Render(d.summary()),
+		"",
 	}
+	var bottom []string
 	if d.question != "" {
 		for _, line := range strings.Split(wrap(d.question, m.width-2), "\n") {
 			bottom = append(bottom, "  "+line)
@@ -133,28 +132,30 @@ func (m *dashboardModel) View() tea.View {
 		line += dimStyle.Render(d.placeholder())
 	}
 	rule := ruleStyle.Render(strings.Repeat("─", m.width))
-	hint := strings.ReplaceAll(d.hint(), " | ", " · ")
-	// The keys matter more than the counts when both do not fit.
-	if status := d.summary() + " · " + hint; 6+lipgloss.Width(status) <= m.width {
-		hint = status
+	bottom = append(bottom, rule, line, rule)
+	cursor := len(bottom) - 2
+	// The shortcuts take the hint's place below the input, as in claude agents.
+	if d.help && d.prompt == noPrompt {
+		for _, k := range dashboardKeys {
+			bottom = append(bottom, "  "+boldStyle.Render(fmt.Sprintf("%-7s", k[0]))+" "+dimStyle.Render(k[1]))
+		}
+	} else {
+		bottom = append(bottom, "  "+dimStyle.Render(strings.ReplaceAll(d.hint(), " | ", " · ")))
 	}
-	bottom = append(bottom, rule, line, rule,
-		logo[0]+"  "+boldStyle.Render("pimux")+dimStyle.Render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
-		logo[1]+"  "+dimStyle.Render(hint))
 
 	body, selected := m.body()
-	height := max(m.height-len(bottom), 0)
+	height := max(m.height-len(top)-len(bottom), 0)
 	// Scroll only as far as needed to show the selected row and the two lines above it.
 	off := min(m.offset, max(len(body)-height, 0))
 	off = min(off, max(selected-2, 0))
 	off = max(off, selected-height+1)
 	m.offset = off
-	lines := body[min(off, len(body)):min(off+height, len(body))]
-	for len(lines) < height {
+	lines := append(top, body[min(off, len(body)):min(off+height, len(body))]...)
+	for len(lines) < len(top)+height {
 		lines = append(lines, "")
 	}
+	cursor += len(lines)
 	lines = append(lines, bottom...)
-	cursor := len(lines) - 4
 	if extra := len(lines) - m.height; extra > 0 {
 		lines, cursor = lines[extra:], cursor-extra
 	}
@@ -184,7 +185,8 @@ func (m *dashboardModel) body() ([]string, int) {
 		}
 		return lines, len(lines) - 1
 	}
-	lines, selected := []string{""}, 0
+	var lines []string
+	selected := 0
 	if d.err != nil {
 		lines = append(lines, "  "+errorStyle.Render("pimux: "+d.err.Error()), "")
 	}
@@ -195,11 +197,11 @@ func (m *dashboardModel) body() ([]string, int) {
 			c.fit(r)
 		}
 	}
+	if text := d.empty(); text != "" {
+		lines = append(lines, "  "+dimStyle.Render(text))
+	}
 	for _, s := range sections {
 		lines = append(lines, "  "+headingStyle.Render(s.title))
-		if len(s.rows) == 0 {
-			lines = append(lines, "  "+dimStyle.Render(s.description))
-		}
 		for _, r := range s.rows {
 			if r.ID == d.selected {
 				selected = len(lines)

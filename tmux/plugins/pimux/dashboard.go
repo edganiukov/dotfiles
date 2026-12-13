@@ -166,11 +166,12 @@ type (
 
 type dashboard struct {
 	a     app
-	tool  string // @pimux-worktree, for the footer
+	tool  string // @pimux-worktree, for the header
 	scope string // the main worktree the list is narrowed to, or "" for all
 
 	rows           []row
 	err            error
+	answered       bool // a discovery has finished, so no rows means none
 	loading, stale bool
 	pending        effect // an action waiting for a running discovery
 
@@ -189,18 +190,12 @@ type dashboard struct {
 }
 
 type section struct {
-	title, description string
-	rows               []row
+	title string
+	rows  []row
 }
 
-// Headings by row rank. The last two only appear when they have rows.
-var sectionInfo = [...]section{
-	{title: "Needs input", description: "Agents with a question or waiting on your decision land here"},
-	{title: "Working", description: "Agents at work"},
-	{title: "Completed", description: "Finished turns wait here for you to review"},
-	{title: "Idle", description: "Pi is open with no turn yet"},
-	{title: "Not running", description: "Saved sessions with no agent running; enter resumes"},
-}
+// Headings by row rank.
+var sectionTitles = [...]string{"Needs input", "Working", "Completed", "Idle", "Not running"}
 
 var dashboardKeys = [][2]string{
 	{"enter", "go to the agent, or resume a stopped workspace"},
@@ -252,20 +247,34 @@ func (d *dashboard) visible() []row {
 	return rows
 }
 
+// Only the headings that have rows.
 func (d *dashboard) sections() []section {
 	rows := d.visible()
 	var sections []section
-	for rank, s := range sectionInfo {
+	for rank, title := range sectionTitles {
+		s := section{title: title}
 		for _, r := range rows {
 			if r.Rank == rank {
 				s.rows = append(s.rows, r)
 			}
 		}
-		if len(s.rows) > 0 || rank < 3 {
+		if len(s.rows) > 0 {
 			sections = append(sections, s)
 		}
 	}
 	return sections
+}
+
+// What the list says when it shows no rows. Nothing until discovery has
+// answered, or when it failed: the error says it instead.
+func (d *dashboard) empty() string {
+	switch {
+	case !d.answered || d.err != nil || len(d.visible()) > 0:
+		return ""
+	case d.filter != "":
+		return "No matches"
+	}
+	return "No agents yet · ctrl-n starts a new session"
 }
 
 func (d *dashboard) current() (row, bool) {
@@ -303,7 +312,7 @@ func (d *dashboard) move(by int) {
 	d.selected = rows[d.index].ID
 }
 
-// The footer's state counts, over every row in scope.
+// The header's state counts, over every row in scope.
 func (d *dashboard) summary() string {
 	var counts [5]int
 	for _, r := range d.rows {
@@ -339,7 +348,7 @@ func (d *dashboard) placeholder() string {
 	return ""
 }
 
-// The keys that apply now, for the footer.
+// The keys that apply now, below the input line.
 func (d *dashboard) hint() string {
 	switch d.prompt {
 	case namePrompt:
@@ -388,7 +397,7 @@ func (d *dashboard) update(msg any) effect {
 		if msg.skipped {
 			return effect{}
 		}
-		d.err = msg.err
+		d.err, d.answered = msg.err, true
 		if msg.err == nil {
 			d.rows = msg.rows
 		}

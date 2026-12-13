@@ -99,13 +99,16 @@ previous session, so it toggles. Outside tmux, `pimux --native` creates the
 dashboard if needed and attaches to it. An unrelated session already named
 `pimux` is refused rather than reused.
 
-Rows sit under headings: **Needs input** (waiting), **Working** (busy) and
-**Completed** (done) always, then **Idle** and **Not running** (stopped
-workspaces and shell-only sessions) when they have rows. An empty heading says
-what lands there. Each row shows the state icon, name and window.pane, project,
-the cleanup status of a stopped row, the age and, dimmed, the question or Pi's
-own session title. The footer carries Pi's logo, the scope, the
-`@pimux-worktree` tool new sessions use, and the state counts.
+A header carries Pi's logo, the scope, the `@pimux-worktree` tool new sessions
+use, and the state counts (or `nothing running`). Rows sit below it under
+headings: **Needs input** (waiting), **Working** (busy), **Completed** (done),
+**Idle** and **Not running** (stopped workspaces and shell-only sessions). A
+heading appears only when it has rows; with none at all, one dim line says
+there are no agents yet, or no matches for the filter. Each row shows the state
+icon, name and window.pane, project, the cleanup status of a stopped row, the
+age and, dimmed, the question or Pi's own session title. The input line sits at
+the bottom between two rules, with `? for shortcuts` (or a prompt's keys) below
+it.
 
 The keys are the popup's, with these differences:
 

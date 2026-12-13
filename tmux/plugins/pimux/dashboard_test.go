@@ -46,17 +46,47 @@ func TestDashboardSections(t *testing.T) {
 		}
 		got = append(got, s.title+"="+strings.Join(ids, ","))
 	}
-	// Idle has no rows, so it is left out; Working is always shown.
-	want := "Needs input=%1|Working=|Completed=%2|Not running=/repo/.worktrees/old,$4"
+	// Working and Idle have no rows, so they are left out.
+	want := "Needs input=%1|Completed=%2|Not running=/repo/.worktrees/old,$4"
 	if strings.Join(got, "|") != want {
 		t.Fatalf("sections = %q", strings.Join(got, "|"))
 	}
-	if d.sections()[1].description != "Agents at work" {
-		t.Fatalf("description = %q", d.sections()[1].description)
+	typeText(d, "docs")
+	if s := d.sections(); len(s) != 1 || s[0].title != "Completed" {
+		t.Fatalf("filtered sections = %+v", s)
 	}
-	empty := &dashboard{}
-	if n := len(empty.sections()); n != 3 {
-		t.Fatalf("empty dashboard has %d sections", n)
+}
+
+func TestDashboardEmptyList(t *testing.T) {
+	d := &dashboard{}
+	// Nothing to say before discovery has answered.
+	if len(d.sections()) != 0 || d.empty() != "" {
+		t.Fatalf("before discovery: %+v, %q", d.sections(), d.empty())
+	}
+	d.update(d.refresh(false))
+	d.update(rowsResult{})
+	if got := d.empty(); got != "No agents yet · ctrl-n starts a new session" {
+		t.Fatalf("empty = %q", got)
+	}
+	typeText(d, "zz")
+	if got := d.empty(); got != "No matches" {
+		t.Fatalf("filtered empty = %q", got)
+	}
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: dashboardRows()})
+	if got := d.empty(); got != "No matches" {
+		t.Fatalf("no matching rows = %q", got)
+	}
+	press(d, "ctrl+u")
+	if got := d.empty(); got != "" {
+		t.Fatalf("rows shown, empty = %q", got)
+	}
+	// A failed discovery shows its error instead.
+	d = &dashboard{}
+	d.update(d.refresh(false))
+	d.update(rowsResult{err: errors.New("no server")})
+	if got := d.empty(); got != "" {
+		t.Fatalf("after an error, empty = %q", got)
 	}
 }
 

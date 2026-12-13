@@ -2331,11 +2331,13 @@ time.sleep(600)
         self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard, "#{session_name}"), "pimux")
         self.wait_until(lambda: "✤ task" in self.screen(dashboard), "rows did not load")
         screen = self.screen(dashboard)
-        for text in ("Needs input\n  Agents with a question or waiting on your decision land here",
-                     "Working\n  Agents at work", "Completed\n❯ ✤ task 0.0", "❯ type to filter · ctrl-n new session",
-                     "pimux · all projects · new sessions: git", "1 completed · ? for shortcuts"):
-            self.assertIn(text, screen)
-        self.assertNotIn("Not running", screen)
+        # The header, then only the groups that have rows, then the input line and its hint.
+        self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
+                                          "█▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
+        self.assertTrue(screen.rstrip().endswith("❯ type to filter · ctrl-n new session\n" + "─" * 80 + "\n"
+                                                 "  ? for shortcuts"), screen)
+        for text in ("Needs input", "Working", "Not running"):
+            self.assertNotIn(text, screen)
         self.keys(dashboard, "Enter")
         self.wait_until(lambda: self.switched() is not None, "enter did not switch")
         self.assertEqual(self.switched(), ["switch-client", "-t", self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
@@ -2345,7 +2347,12 @@ time.sleep(600)
 
     def test_dashboard_creates_a_session(self):
         dashboard = self.open_dashboard()
-        self.keys(dashboard, "C-n")
+        self.wait_until(lambda: "No agents yet · ctrl-n starts a new session" in self.screen(dashboard),
+                        "empty list did not say so")
+        self.assertIn("█▀ █  nothing running", self.screen(dashboard))
+        self.keys(dashboard, "zz")
+        self.wait_until(lambda: "No matches" in self.screen(dashboard), "filter did not say it matched nothing")
+        self.keys(dashboard, "C-u", "C-n")
         self.wait_until(lambda: "Session name" in self.screen(dashboard), "name prompt did not open")
         self.keys(dashboard, "fresh", "Enter")
         self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fresh"], "creation did not switch to it")
