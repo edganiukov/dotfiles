@@ -15,6 +15,11 @@
  * its process exits after every run, so idle workers cost nothing. Without a UI
  * (print/json mode) pi would exit and kill them, so delegate waits instead.
  *
+ * Workers and monitors live in a store on globalThis, so /reload, which loads a new
+ * instance of this extension in the same process, hands them over: they keep running
+ * and reach pi through whichever instance is current (Store.host), never through the
+ * stale pi and ctx of the one that started them. Quit, /new, /resume and /fork stop them.
+ *
  * /supervisor-settings turns supervisor mode off (plain pi: edit and write
  * instead of delegate and monitor) and picks the supervisor and worker models
  * and thinking levels (~/.pi/agent/supervisor.json). Running workers and
@@ -218,6 +223,38 @@ interface MonitorEventDetails {
 	header: string;
 	text: string;
 }
+
+// How running workers and monitors reach pi: through the current instance, since the one that
+// started them may have been reloaded (its pi and ctx are stale then).
+interface Host {
+	wake(customType: string, content: string, details: object): void;
+	appendUsage(message: AssistantMessage): void;
+	render(): void;
+	// Widget, running-worker count and repaint, once a worker or monitor ends.
+	update(): void;
+	busy(): boolean;
+}
+
+// This process's workers and monitors (see the header): a /reload hands the store to the new
+// instance; any other shutdown stops them and drops it.
+interface Store {
+	// Bump STORE_VERSION when Store, Host, WorkerRun or MonitorRun change shape.
+	version: number;
+	runs: WorkerRun[];
+	runCount: number;
+	monitors: MonitorRun[];
+	monitorCount: number;
+	sessionDir?: string;
+	// Set from session_start to session_shutdown.
+	host?: Host;
+	// Reports, monitor events and usage that came during a reload, for the next host.
+	queued: ((host: Host) => void)[];
+	// Stops every running worker and monitor: the one member every version must keep.
+	stop(): void;
+}
+
+const STORE = Symbol.for("pi-supervisor");
+const STORE_VERSION = 1;
 
 const STATUS_COLOR = { running: "accent", done: "success", failed: "error", aborted: "warning" } as const;
 
@@ -598,24 +635,40 @@ function liveView(
 	};
 }
 
+// The store left by the instance before a /reload, or a new one. A store of another version
+// cannot be taken over: its workers and monitors stop, as they did before reloads kept them.
+function takeStore(): Store {
+	const found = (globalThis as any)[STORE];
+	if (found?.version === STORE_VERSION) return found;
+	if (typeof found?.stop === "function") found.stop();
+	const store: Store = {
+		version: STORE_VERSION,
+		runs: [],
+		runCount: 0,
+		monitors: [],
+		monitorCount: 0,
+		queued: [],
+		stop: () => [...store.runs, ...store.monitors].forEach((item) => isRunning(item) && item.stop?.()),
+	};
+	(globalThis as any)[STORE] = store;
+	return store;
+}
+
 export default function (pi: ExtensionAPI) {
 	// Registered in workers too, so pi never rejects the flag as unknown.
 	pi.registerFlag(NO_SUPERVISOR, { description: "Run this session without supervisor mode", type: "boolean", default: false });
 	if (process.env[WORKER_ENV]) return;
 
-	const runs: WorkerRun[] = [];
-	let runCount = 0;
-	const monitors: MonitorRun[] = [];
-	let monitorCount = 0;
+	const store = takeStore();
+	const { runs, monitors } = store;
 	// Monitor events wait while the supervisor runs, then go out as one message per monitor.
 	let busy = false;
 	// Repaints the widget so monitor elapsed times move while nothing else renders.
 	let widgetTimer: NodeJS.Timeout | undefined;
-	// Reports sent after shutdown would land in a torn-down (or the next) session.
+	// This instance's pi and ctx are stale after shutdown.
 	let shutdown = false;
 	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
 	let liveTui: TUI | undefined;
-	let sessionDir: string | undefined;
 
 	// tmux.ts keeps the pane busy while workers run; monitors (e.g. a dev server) do not count.
 	let runningWorkers = 0;
@@ -632,6 +685,12 @@ export default function (pi: ExtensionAPI) {
 		pi.sendMessage({ customType, content, display: true, details }, { deliverAs: "followUp", triggerTurn: true });
 	}
 
+	// For workers and monitors: runs `action` with the current instance, or during a reload with the next.
+	function withHost(action: (host: Host) => void) {
+		if (store.host) action(store.host);
+		else store.queued.push(action);
+	}
+
 	// Drops the oldest finished item past MAX_RUNS: running ones must stay visible and stoppable.
 	function prune(list: (WorkerRun | MonitorRun)[]) {
 		const old = list.findIndex((item) => !isRunning(item));
@@ -640,12 +699,12 @@ export default function (pi: ExtensionAPI) {
 
 	// Worker sessions only need to live as long as this pi process.
 	function workerSessionDir() {
-		if (!sessionDir) {
+		if (!store.sessionDir) {
 			const dir = mkdtempSync(join(tmpdir(), "pi-supervisor-"));
 			process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
-			sessionDir = dir;
+			store.sessionDir = dir;
 		}
-		return sessionDir;
+		return store.sessionDir;
 	}
 
 	function workerSettings(ctx: ExtensionContext) {
@@ -687,7 +746,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function showWidget(ctx: ExtensionContext) {
-		// Workers and monitors stopped by shutdown end after it: their ctx is stale then (using it throws).
+		// ctx is stale after shutdown (using it throws).
 		if (shutdown || ctx.mode !== "tui") return;
 		clearInterval(widgetTimer);
 		widgetTimer = undefined;
@@ -804,6 +863,22 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event, ctx) => {
 		applyMode();
+		// Workers and monitors (also those from before a /reload) reach pi through this instance now.
+		const host: Host = {
+			wake: wakeSupervisor,
+			appendUsage: (message) =>
+				pi.appendUsage({ kind: "subagent", provider: message.provider, model: message.model, usage: message.usage, note: "worker" }),
+			render: () => liveTui?.requestRender(),
+			update() {
+				showWidget(ctx);
+				emitWorkers();
+				liveTui?.requestRender();
+			},
+			busy: () => busy,
+		};
+		store.host = host;
+		for (const action of store.queued.splice(0)) action(host);
+		host.update();
 		const explicit = process.argv.some((arg) => MODEL_FLAGS.includes(arg.split("=")[0]));
 		if ((event.reason === "startup" || event.reason === "new") && !explicit) await applySupervisorDefaults(ctx);
 	});
@@ -818,7 +893,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// /new, /resume, /fork and /clone shut this session down, which stops every running worker
-	// and monitor: ask first. Quit and /reload have no hook that can cancel them.
+	// and monitor: ask first. Quit has no hook that can cancel it; /reload keeps them running.
 	async function confirmStop(ctx: ExtensionContext) {
 		const workers = runs.filter(isRunning).length;
 		const mons = monitors.filter(isRunning).length;
@@ -831,10 +906,14 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_before_switch", (_event, ctx) => confirmStop(ctx));
 	pi.on("session_before_fork", (_event, ctx) => confirmStop(ctx));
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
 		shutdown = true;
 		clearInterval(widgetTimer);
-		for (const item of [...runs, ...monitors]) if (isRunning(item)) item.stop?.();
+		store.host = undefined;
+		// The reloaded instance takes the store over.
+		if (event.reason === "reload") return;
+		delete (globalThis as any)[STORE];
+		store.stop();
 	});
 
 	pi.registerShortcut(VIEW_SHORTCUT, {
@@ -960,7 +1039,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Adds a new worker to the list (without starting it).
 	function newRun(task: string, model: string, thinking: string): WorkerRun {
-		const id = ++runCount;
+		const id = ++store.runCount;
 		const run: WorkerRun = {
 			id,
 			task,
@@ -1037,8 +1116,6 @@ export default function (pi: ExtensionAPI) {
 		const send = (record: object) => proc.stdin.writable && proc.stdin.write(`${JSON.stringify(record)}\n`);
 
 		const handleLine = (line: string) => {
-			// A worker stopped by shutdown may still print its last events; pi is stale by then.
-			if (shutdown) return;
 			let event: any;
 			try {
 				event = JSON.parse(line);
@@ -1090,7 +1167,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			// Renders are deferred, so this also covers the turn and cost updates below.
-			liveTui?.requestRender();
+			store.host?.render();
 
 			if (event.type !== "message_end" || !assistant) return;
 
@@ -1098,7 +1175,7 @@ export default function (pi: ExtensionAPI) {
 			last = message;
 			run.turns++;
 			run.cost += message.usage.cost.total;
-			pi.appendUsage({ kind: "subagent", provider: message.provider, model: message.model, usage: message.usage, note: "worker" });
+			withHost((host) => host.appendUsage(message));
 		};
 
 		run.steer = (message) => proc.stdin.writable && (send({ type: "steer", message }), true);
@@ -1154,9 +1231,7 @@ export default function (pi: ExtensionAPI) {
 		).then((report) => {
 			run.end = Date.now();
 			run.steer = undefined;
-			showWidget(ctx);
-			emitWorkers();
-			liveTui?.requestRender();
+			store.host?.update();
 			return capReport(run, report);
 		});
 	}
@@ -1173,7 +1248,7 @@ export default function (pi: ExtensionAPI) {
 			const note = steers.length ? `\nThe user also messaged the worker directly: ${steers.join(", ")}` : "";
 			const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${first}${note}`;
 			const reportDetails: ReportDetails = { ...details, byUser, status: run.status, turns: run.turns, cost: run.cost, report };
-			wakeSupervisor(REPORT, `${header}\n\n${report}`, reportDetails);
+			withHost((host) => host.wake(REPORT, `${header}\n\n${report}`, reportDetails));
 		});
 	}
 
@@ -1317,7 +1392,9 @@ export default function (pi: ExtensionAPI) {
 	// delivers stdout lines (batched) and the exit as monitor-event messages. With a cron
 	// schedule, runs it at each matching minute instead, until stopped.
 	function startMonitor(ctx: ExtensionContext, command: string, cron?: { expr: string; parsed: Cron }): MonitorRun {
-		const id = ++monitorCount;
+		const id = ++store.monitorCount;
+		// A cron monitor's later runs may come after a /reload, when ctx is stale.
+		const cwd = ctx.cwd;
 		const log = join(tmpdir(), `pi-monitor-${id}-${Date.now()}.log`);
 		const fd = openSync(log, "a");
 		const mon: MonitorRun = { id, command, pid: 0, log, status: "running", start: Date.now(), cron: cron?.expr };
@@ -1340,11 +1417,11 @@ export default function (pi: ExtensionAPI) {
 		let delivered = 0;
 
 		const send = (content: string, header: string, text: string) =>
-			wakeSupervisor(MONITOR_EVENT, content, { id, header, text } satisfies MonitorEventDetails);
+			withHost((host) => host.wake(MONITOR_EVENT, content, { id, header, text } satisfies MonitorEventDetails));
 		// Sends the pending batch, unless the supervisor is busy: then it waits for agent_settled.
 		const deliver = () => {
 			timer = undefined;
-			if (busy || finished || !pending.length) return;
+			if (store.host?.busy() || finished || !pending.length) return;
 			const text = pending.join("\n") + (more ? `\n… +${more} more lines (see ${log})` : "");
 			pending = [];
 			more = 0;
@@ -1381,8 +1458,7 @@ export default function (pi: ExtensionAPI) {
 			clearTimeout(cronTimer);
 			closeSync(fd);
 			Object.assign(mon, { end: Date.now(), code, status: stopped || code === null ? "stopped" : "exited" });
-			showWidget(ctx);
-			liveTui?.requestRender();
+			store.host?.update();
 			const what =
 				mon.status === "exited"
 					? `exited with code ${code}`
@@ -1405,7 +1481,7 @@ export default function (pi: ExtensionAPI) {
 		const run = (done: (code: number | null, signal: string | null) => void) => {
 			// detached: its own process group, so stopping it kills its children too.
 			const child = spawn("bash", ["-c", command], {
-				cwd: ctx.cwd,
+				cwd,
 				env: { ...process.env, ...UNATTENDED_ENV },
 				detached: true,
 				stdio: ["ignore", "pipe", fd],
@@ -1456,7 +1532,7 @@ export default function (pi: ExtensionAPI) {
 					writeSync(fd, `--- run ${new Date(now).toLocaleString()}${proc ? " skipped: previous run still going" : ""} ---\n`);
 					if (!proc) run((code) => code && onLine(`run at ${at} exited with code ${code}`));
 					mon.next = nextRun(cron.parsed, mon.next as number);
-					liveTui?.requestRender();
+					store.host?.render();
 				}
 				// setTimeout waits at most ~24 days: wake at least daily until the next run is due.
 				cronTimer = setTimeout(fire, Math.min((mon.next as number) - Date.now(), 86_400_000));
