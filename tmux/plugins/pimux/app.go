@@ -31,9 +31,18 @@ type app struct {
 
 func (a *app) dispatch(args []string) (outcome, error) {
 	if len(args) == 0 {
-		return closePopup, a.list()
+		return closePopup, a.openDashboard()
 	}
 	switch args[0] {
+	case "--fzf":
+		if len(args) == 1 {
+			return closePopup, a.list()
+		}
+	case "--run":
+		// Internal: the dashboard pane runs the TUI itself.
+		if len(args) == 1 {
+			return closePopup, a.runDashboard()
+		}
 	case "list":
 		if len(args) == 3 && args[2] == "--sidebar" {
 			a.sidebarContext()
@@ -81,17 +90,6 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			}
 			return closePopup, a.sidebarAction(args[2], target)
 		}
-	case "--native":
-		if len(args) == 1 {
-			return closePopup, a.openDashboard("")
-		}
-		// Internal: the dashboard pane runs the TUI itself.
-		if len(args) == 2 && args[1] == "--run" {
-			return closePopup, a.runDashboard()
-		}
-		if len(args) == 2 {
-			return closePopup, a.openDashboard(args[1])
-		}
 	case "back":
 		if len(args) == 1 {
 			return closePopup, a.back()
@@ -121,7 +119,7 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return closePopup, a.initTmux()
 		}
 	}
-	return closePopup, fmt.Errorf("usage: pimux [list [--rows|--refresh|--scope] | --native | back | sidebar | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
+	return closePopup, fmt.Errorf("usage: pimux [--fzf | list [--rows|--refresh|--scope] | back | sidebar | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
 }
 
 func (a *app) command(name string, args ...string) *exec.Cmd {
@@ -269,9 +267,9 @@ func (a *app) initTmux() error {
 	if err := a.interpolate("status-right", "#{pimux_blocked}", "#("+shellQuote(a.exe)+" status)"); err != nil {
 		return err
 	}
-	// The dashboard needs no fzf. run-shell has no TMUX_PANE, so pass the pane.
+	// The dashboard needs no fzf. run-shell has no TMUX_PANE, so set it.
 	if err := a.run("tmux", "bind-key", a.option("@pimux-native-key", "Left"), "run-shell", "-b",
-		shellQuote(a.exe)+" --native '#{pane_id}'"); err != nil {
+		"TMUX_PANE='#{pane_id}' "+shellQuote(a.exe)); err != nil {
 		return err
 	}
 	if _, err := exec.LookPath("fzf"); err != nil {
@@ -742,10 +740,10 @@ func (a *app) workspacePanes(w workspace) ([]string, error) {
 }
 
 // Says exactly what ctrl-d in the removal prompt would destroy.
-func (a *app) forceLine(w workspace, stopPane string, state agentState) (string, error) {
+func (a *app) forceLine(w workspace, stopPane string, state agentState) ([]string, error) {
 	panes, err := a.workspacePanes(w)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	others := 0
 	for _, id := range panes {
@@ -755,7 +753,7 @@ func (a *app) forceLine(w workspace, stopPane string, state agentState) (string,
 	}
 	changes, err := a.git(w.Path, w.statusArgs()...)
 	if err != nil {
-		return "", fmt.Errorf("could not check workspace changes: %w", err)
+		return nil, fmt.Errorf("could not check workspace changes: %w", err)
 	}
 	files := 0
 	if changes != "" {
@@ -763,7 +761,7 @@ func (a *app) forceLine(w workspace, stopPane string, state agentState) (string,
 	}
 	unmerged, err := a.git(w.Main, "rev-list", "--count", "HEAD..refs/heads/"+w.Name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	commits, _ := strconv.Atoi(unmerged)
 	return forceSummary(stopPane != "", state, others, commits, files), nil
@@ -833,11 +831,11 @@ func (a *app) jump(target string) error {
 }
 
 func (a *app) stop(target string) error {
-	question, err := a.stopQuestion(target)
+	p, err := a.stopTarget(target)
 	if err != nil {
 		return err
 	}
-	answer, err := a.ask(question, "enter confirm | esc back")
+	answer, err := a.ask("Stop Pi in "+p.label()+"? Its branch and worktree will be kept. [y/N] ", "enter confirm | esc back")
 	if errors.Is(err, Err) {
 		return nil
 	}
@@ -847,18 +845,15 @@ func (a *app) stop(target string) error {
 	return a.stopConfirmed(target)
 }
 
-func (a *app) stopQuestion(target string) (string, error) {
+// The Pi pane that stopping a row would end.
+func (a *app) stopTarget(target string) (pane, error) {
 	if strings.HasPrefix(target, "$") {
-		return "", fmt.Errorf("Pi is not running; close the tmux session before removing its workspace")
+		return pane{}, fmt.Errorf("Pi is not running; close the tmux session before removing its workspace")
 	}
 	if !strings.HasPrefix(target, "%") {
-		return "", fmt.Errorf("this workspace is already stopped")
+		return pane{}, fmt.Errorf("this workspace is already stopped")
 	}
-	p, err := a.paneInfo(target)
-	if err != nil {
-		return "", err
-	}
-	return "Stop Pi in " + p.label() + "? Its branch and worktree will be kept. [y/N] ", nil
+	return a.paneInfo(target)
 }
 
 func (a *app) stopConfirmed(target string) error {
@@ -958,11 +953,13 @@ func (a *app) shell(target string) error {
 	return a.openSession(w, session)
 }
 
-// A removal prompt: what it asks, and what confirming it acts on.
+// A removal prompt's facts, and what confirming it acts on.
 type removal struct {
-	w                       workspace
-	stopPane                string
-	question, force, footer string
+	w        workspace
+	stopPane string
+	label    string   // the Pi pane removal stops, if any
+	refused  error    // why removal without force is refused, if it is
+	force    []string // what ctrl-d destroys beyond the workspace and branch
 }
 
 func (a *app) remove(target string) error {
@@ -970,7 +967,23 @@ func (a *app) remove(target string) error {
 	if err != nil {
 		return err
 	}
-	answer, err := a.ask(r.question+"\n"+r.force, r.footer, "--print-query", "--expect=ctrl-d")
+	question := "Remove "
+	if r.stopPane != "" {
+		question = "Stop Pi in " + r.label + ", then remove "
+	}
+	question += r.w.Path + " and branch " + r.w.Name + "?"
+	footer := "type the name | ctrl-d force | esc back"
+	if r.refused != nil {
+		question += "\nSafe removal is refused: " + r.refused.Error() + "."
+		footer = "ctrl-d force | esc back"
+	} else {
+		question += " Type " + r.w.Name + " to confirm:"
+	}
+	force := "ctrl-d to force"
+	if len(r.force) > 0 {
+		force += ": " + strings.Join(r.force, ", ")
+	}
+	answer, err := a.ask(question+"\n"+force, footer, "--print-query", "--expect=ctrl-d")
 	if errors.Is(err, Err) {
 		return nil
 	}
@@ -1014,19 +1027,7 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 	if err != nil {
 		return removal{}, err
 	}
-	question := "Remove "
-	if stopPane != "" {
-		question = "Stop Pi in " + label + ", then remove "
-	}
-	question += w.Path + " and branch " + w.Name + "?"
-	footer := "type the name | ctrl-d force | esc back"
-	if err := a.checkRemovable(w, stopPane); err != nil {
-		question += "\nSafe removal is refused: " + err.Error() + "."
-		footer = "ctrl-d force | esc back"
-	} else {
-		question += " Type " + w.Name + " to confirm:"
-	}
-	return removal{w, stopPane, question, force, footer}, nil
+	return removal{w, stopPane, label, a.checkRemovable(w, stopPane), force}, nil
 }
 
 func (a *app) removeConfirmed(r removal, forced bool) (err error) {

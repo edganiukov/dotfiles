@@ -58,8 +58,8 @@ func (a *app) runDashboard() error {
 			}
 		case result := <-m.results:
 			e = m.d.update(result)
-		case <-tick.C:
-			e = m.d.refresh(true)
+		case now := <-tick.C:
+			e = m.d.tick(now)
 		}
 	}
 }
@@ -295,8 +295,15 @@ const (
 	dimStyle     style = "38;5;245"
 	faintStyle   style = "38;5;241"
 	ruleStyle    style = "38;5;240"
+	// The state icons' colours: waiting's red, busy's yellow, done's green.
 	errorStyle   style = "38;5;167"
+	cautionStyle style = "38;5;214"
+	okStyle      style = "38;5;142"
 )
+
+// The colours of dashboard.go's notes above the input line.
+var tones = [...]style{titleTone: boldStyle, detailTone: dimStyle, plainTone: plainStyle,
+	cautionTone: cautionStyle, dangerTone: errorStyle, failTone: boldStyle + ";" + errorStyle}
 
 // Pi's own two-line logo, from its startup header: #E48A7A on #4F8EB3, #EAB65D.
 var logo = func() [2]string {
@@ -319,29 +326,29 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 		"",
 	}
 	var bottom []string
-	if d.question != "" {
-		for _, line := range strings.Split(wrap(d.question, m.width-2), "\n") {
-			bottom = append(bottom, "  "+line)
+	for _, n := range d.notes() {
+		for _, line := range strings.Split(wrap(n.text, m.width-2), "\n") {
+			bottom = append(bottom, "  "+tones[n.tone].render(line))
 		}
 	}
-	input := d.filter
-	if d.prompt != noPrompt {
-		input = d.input
-	}
+	input, ghost := d.inputLine()
 	line := boldStyle.render("❯") + " " + input
-	if input == "" {
-		line += dimStyle.render(d.placeholder())
+	if ghost != "" {
+		line += dimStyle.render(ghost)
 	}
 	rule := ruleStyle.render(strings.Repeat("─", m.width))
 	bottom = append(bottom, rule, line, rule)
 	cursor := len(bottom) - 2
 	// The shortcuts take the hint's place below the input, as in claude agents.
-	if d.help && d.prompt == noPrompt {
+	switch {
+	case d.help && d.prompt == noPrompt:
 		for _, k := range dashboardKeys {
 			bottom = append(bottom, "  "+boldStyle.render(fmt.Sprintf("%-7s", k[0]))+" "+dimStyle.render(k[1]))
 		}
-	} else {
-		bottom = append(bottom, "  "+dimStyle.render(strings.ReplaceAll(d.hint(), " | ", " · ")))
+	case d.status != "":
+		bottom = append(bottom, "  "+okStyle.render(d.status))
+	default:
+		bottom = append(bottom, "  "+dimStyle.render(d.hint()))
 	}
 
 	body, selected := m.body()
@@ -369,21 +376,9 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 	return lines, min(2+textWidth(input), m.width-1), cursor
 }
 
-// The list under its headings, or a failed action's output, and the line to
-// keep in view.
+// The list under its headings, and the line to keep in view.
 func (m *dashboardModel) body() ([]string, int) {
 	d := &m.d
-	if d.prompt == failure {
-		var lines []string
-		for _, line := range strings.Split(strings.TrimRight(d.output, "\n"), "\n") {
-			// Keep only what a carriage return (git progress) left on screen.
-			line = line[strings.LastIndex(line, "\r")+1:]
-			for _, part := range strings.Split(wrap(line, m.width-2), "\n") {
-				lines = append(lines, "  "+part)
-			}
-		}
-		return lines, len(lines) - 1
-	}
 	var lines []string
 	selected := 0
 	if d.err != nil {
@@ -401,6 +396,9 @@ func (m *dashboardModel) body() ([]string, int) {
 	}
 	for _, s := range sections {
 		lines = append(lines, "  "+headingStyle.render(s.title))
+		if s.note != "" {
+			lines = append(lines, "  "+dimStyle.render(s.note))
+		}
 		for _, r := range s.rows {
 			if r.ID == d.selected {
 				selected = len(lines)

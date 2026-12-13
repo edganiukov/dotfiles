@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func dashboardRows() []row {
@@ -36,28 +38,32 @@ func typeText(d *dashboard, text string) {
 	}
 }
 
-func TestDashboardSections(t *testing.T) {
-	d := loadedDashboard()
+// Sections as title=row IDs, or title=note.
+func sectionText(sections []section) string {
 	var got []string
-	for _, s := range d.sections() {
+	for _, s := range sections {
 		var ids []string
 		for _, r := range s.rows {
 			ids = append(ids, r.ID)
 		}
-		got = append(got, s.title+"="+strings.Join(ids, ","))
+		got = append(got, s.title+"="+s.note+strings.Join(ids, ","))
 	}
+	return strings.Join(got, "|")
+}
+
+func TestDashboardSections(t *testing.T) {
+	d := loadedDashboard()
 	// Working and Idle have no rows, so they are left out.
-	want := "Needs input=%1|Completed=%2|Not running=/repo/.worktrees/old,$4"
-	if strings.Join(got, "|") != want {
-		t.Fatalf("sections = %q", strings.Join(got, "|"))
+	if got := sectionText(d.sections()); got != "Needs input=%1|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("sections = %q", got)
 	}
-	typeText(d, "docs")
-	if s := d.sections(); len(s) != 1 || s[0].title != "Completed" {
-		t.Fatalf("filtered sections = %+v", s)
+	typeText(d, "/docs")
+	if got := sectionText(d.sections()); got != "Completed=%2" {
+		t.Fatalf("filtered sections = %q", got)
 	}
 }
 
-func TestDashboardEmptyList(t *testing.T) {
+func TestDashboardEmptyState(t *testing.T) {
 	d := &dashboard{}
 	// Nothing to say before discovery has answered.
 	if len(d.sections()) != 0 || d.empty() != "" {
@@ -65,28 +71,39 @@ func TestDashboardEmptyList(t *testing.T) {
 	}
 	d.update(d.refresh(false))
 	d.update(rowsResult{})
-	if got := d.empty(); got != "No agents yet · ctrl-n starts a new session" {
-		t.Fatalf("empty = %q", got)
-	}
-	typeText(d, "zz")
-	if got := d.empty(); got != "No matches" {
-		t.Fatalf("filtered empty = %q", got)
+	// While no agent runs, the live headings say what lands in them.
+	live := "Needs input=Agents with a question or waiting on your decision land here|Working=Agents at work|" +
+		"Completed=Finished turns wait here for you to review"
+	if got := sectionText(d.sections()); got != live || d.empty() != "" {
+		t.Fatalf("no rows: %q, %q", got, d.empty())
 	}
 	d.update(d.refresh(false))
-	d.update(rowsResult{rows: dashboardRows()})
-	if got := d.empty(); got != "No matches" {
-		t.Fatalf("no matching rows = %q", got)
+	d.update(rowsResult{rows: dashboardRows()[2:]})
+	if got := sectionText(d.sections()); got != live+"|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("only stopped rows: %q", got)
+	}
+	// A search that matches nothing says so instead.
+	typeText(d, "/zz")
+	if got := sectionText(d.sections()); got != "" || d.empty() != "No matches" {
+		t.Fatalf("no matches: %q, %q", got, d.empty())
 	}
 	press(d, "ctrl+u")
-	if got := d.empty(); got != "" {
-		t.Fatalf("rows shown, empty = %q", got)
+	typeText(d, "old")
+	if got := sectionText(d.sections()); got != live+"|Not running=/repo/.worktrees/old" {
+		t.Fatalf("searched: %q", got)
+	}
+	// A running agent, even one the search hides, shows only groups with rows.
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: dashboardRows()})
+	if got := sectionText(d.sections()); got != "Not running=/repo/.worktrees/old" {
+		t.Fatalf("an agent runs: %q", got)
 	}
 	// A failed discovery shows its error instead.
 	d = &dashboard{}
 	d.update(d.refresh(false))
 	d.update(rowsResult{err: errors.New("no server")})
-	if got := d.empty(); got != "" {
-		t.Fatalf("after an error, empty = %q", got)
+	if len(d.sections()) != 0 || d.empty() != "" {
+		t.Fatalf("after an error: %+v, %q", d.sections(), d.empty())
 	}
 }
 
@@ -113,7 +130,7 @@ func TestDashboardFilter(t *testing.T) {
 		}
 	}
 	d := loadedDashboard()
-	typeText(d, "repo")
+	typeText(d, "/repo")
 	if v := d.visible(); len(v) != 2 || v[0].ID != "/repo/.worktrees/old" || d.selected != v[0].ID {
 		t.Fatalf("visible = %+v, selected %q", v, d.selected)
 	}
@@ -174,21 +191,22 @@ func TestDashboardKeys(t *testing.T) {
 	} {
 		d := loadedDashboard()
 		press(d, tc.moves...)
-		if got := press(d, tc.key); got != tc.want {
+		if got := press(d, tc.key); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%v %s = %+v, want %+v", tc.moves, tc.key, got, tc.want)
 		}
 	}
 	// With nothing selected, row keys do nothing; creation still works.
 	d := loadedDashboard()
-	typeText(d, "zz")
+	typeText(d, "/zz")
 	for _, name := range []string{"enter", "ctrl+o", "ctrl+x", "ctrl+d"} {
 		if e := press(d, name); e.kind != "" {
 			t.Errorf("%s with no selection = %+v", name, e)
 		}
 	}
 	press(d, "ctrl+n")
-	if d.prompt != namePrompt {
-		t.Fatal("ctrl-n with no match did not prompt")
+	typeText(d, "fix")
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix"}) {
+		t.Fatalf("a name with no match = %+v", e)
 	}
 }
 
@@ -201,72 +219,114 @@ func TestDashboardScopeAndHelp(t *testing.T) {
 	if e := d.update(scopeResult{err: errors.New("not a repository")}); e.kind != "" || d.scope != "" {
 		t.Fatalf("scope = %q, %+v", d.scope, e)
 	}
-	if e := d.update(scopeResult{main: "/src/api"}); e != (effect{kind: "rows", scope: "/src/api"}) || d.scopeLabel() != "api" {
+	if e := d.update(scopeResult{main: "/src/api"}); !reflect.DeepEqual(e, effect{kind: "rows", scope: "/src/api"}) || d.scopeLabel() != "api" {
 		t.Fatalf("narrowed = %+v, %q", e, d.scopeLabel())
 	}
 	d.update(rowsResult{rows: dashboardRows()[:1]})
-	if e := press(d, "ctrl+p"); e != (effect{kind: "rows"}) || d.scopeLabel() != "all projects" {
+	if e := press(d, "ctrl+p"); !reflect.DeepEqual(e, effect{kind: "rows"}) || d.scopeLabel() != "all projects" {
 		t.Fatalf("widened = %+v, %q", e, d.scopeLabel())
 	}
 	d.update(rowsResult{rows: dashboardRows()})
 
 	d.update(key{name: "?", text: "?"})
-	if !d.help || d.filter != "" {
+	if !d.help || d.input != "" {
 		t.Fatal("? did not open the shortcuts")
 	}
 	if e := press(d, "esc"); e.kind != "" || d.help {
 		t.Fatalf("esc closes the shortcuts first: %+v", e)
 	}
+	// After text, and in a search, ? is typed.
 	typeText(d, "a?")
-	if d.help || d.filter != "a?" {
-		t.Fatalf("? after text is typed: %q", d.filter)
+	if d.help || d.input != "a?" {
+		t.Fatalf("? after text is typed: %q", d.input)
+	}
+	press(d, "ctrl+n")
+	typeText(d, "/?")
+	if d.help || d.filter != "?" {
+		t.Fatalf("? in a search: %q", d.filter)
 	}
 }
 
-func TestDashboardNamePrompt(t *testing.T) {
+func TestDashboardNameAndSearch(t *testing.T) {
 	d := loadedDashboard()
-	typeText(d, "doc")
-	press(d, "ctrl+n")
-	if d.prompt != namePrompt || d.question != "Session name" || d.placeholder() != "name or name@base-revision" {
-		t.Fatalf("prompt = %+v", d)
+	if text, ghost := d.inputLine(); text != "" || ghost != "new session name (name@base) · / search" {
+		t.Fatalf("input = %q, ghost %q", text, ghost)
 	}
-	if e := press(d, "enter"); e.kind != "" || d.prompt != namePrompt {
-		t.Fatal("enter with no name left the prompt")
+	// Typing names a new session: / inside a name is typed, the list stays
+	// whole, and up and down still select.
+	typeText(d, "fix@origin/main")
+	press(d, "down")
+	if text, ghost := d.inputLine(); text != "fix@origin/main" || ghost != "" || d.search || len(d.visible()) != 4 || d.selected != "%2" {
+		t.Fatalf("name = %q, search %v, %d rows, selected %q", text, d.search, len(d.visible()), d.selected)
 	}
-	typeText(d, "fix@main")
-	if e := press(d, "enter"); e != (effect{kind: "new", target: "fix@main"}) {
-		t.Fatalf("enter = %+v", e)
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix@origin/main"}) || d.input != "" {
+		t.Fatalf("enter with a name = %+v", e)
 	}
-	if d.prompt != noPrompt || d.filter != "doc" {
-		t.Fatalf("after creation: prompt %d, filter %q", d.prompt, d.filter)
+	// With no name, enter opens the selected row.
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "jump", target: "%2"}) {
+		t.Fatalf("enter with no name = %+v", e)
 	}
-	press(d, "ctrl+n")
+	// / on an empty input searches; enter opens the match, esc ends the search.
+	typeText(d, "/")
+	if text, ghost := d.inputLine(); !d.search || text != "/" || ghost != "search" {
+		t.Fatalf("search = %v, %q, ghost %q", d.search, text, ghost)
+	}
+	typeText(d, "old")
+	if text, _ := d.inputLine(); text != "/old" || len(d.visible()) != 1 || d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("search %q: %d rows, selected %q", text, len(d.visible()), d.selected)
+	}
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "resume", target: "/repo/.worktrees/old"}) {
+		t.Fatalf("enter in a search = %+v", e)
+	}
+	if e := press(d, "esc"); e.kind != "" || d.search || d.filter != "" || len(d.visible()) != 4 || d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("esc in a search = %+v, search %v, filter %q", e, d.search, d.filter)
+	}
+	// Backspace on an empty search ends it too; ctrl-n clears either input.
+	typeText(d, "/")
+	if press(d, "backspace"); d.search {
+		t.Fatal("backspace kept an empty search")
+	}
+	typeText(d, "/do")
+	if press(d, "ctrl+n"); d.search || d.filter != "" {
+		t.Fatalf("ctrl-n in a search: %v, %q", d.search, d.filter)
+	}
 	typeText(d, "x")
-	if e := press(d, "esc"); e.kind != "" || d.prompt != noPrompt {
-		t.Fatalf("esc in a prompt = %+v", e)
+	if press(d, "ctrl+n"); d.input != "" {
+		t.Fatalf("ctrl-n kept the name %q", d.input)
+	}
+	// Esc clears a name before it goes back.
+	typeText(d, "x")
+	if e := press(d, "esc"); e.kind != "" || d.input != "" {
+		t.Fatalf("esc with a name = %+v, %q", e, d.input)
+	}
+	if e := press(d, "esc"); e.kind != "last" {
+		t.Fatalf("esc with no name = %+v", e)
 	}
 }
 
 func TestDashboardStopPrompt(t *testing.T) {
+	t.Setenv("HOME", "/repo")
 	d := loadedDashboard()
-	question := "Stop Pi in fix-auth? Its branch and worktree will be kept. [y/N] "
-	d.update(askResult{kind: stopPrompt, target: "%1", question: question})
-	if d.prompt != stopPrompt || d.question != question || d.hint() != "enter confirm | esc back" {
-		t.Fatalf("prompt = %+v", d)
+	p := pane{ID: "%1", Session: "fix-auth", Path: "/repo/.worktrees/fix-auth"}
+	d.update(askResult{kind: stopPrompt, target: "%1", pane: p})
+	want := []note{{titleTone, "Stop Pi in fix-auth"}, {detailTone, "~/.worktrees/fix-auth · branch and worktree kept"}}
+	if d.prompt != stopPrompt || !reflect.DeepEqual(d.notes(), want) || d.hint() != "type y to stop · esc cancel" {
+		t.Fatalf("prompt = %+v, %q", d.notes(), d.hint())
 	}
 	typeText(d, "n")
 	if e := press(d, "enter"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("declined = %+v", e)
 	}
-	d.update(askResult{kind: stopPrompt, target: "%1", question: question})
+	d.update(askResult{kind: stopPrompt, target: "%1", pane: p})
 	typeText(d, "y")
-	if e := press(d, "enter"); e != (effect{kind: "stop", target: "%1"}) {
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "stop", target: "%1"}) {
 		t.Fatalf("confirmed = %+v", e)
 	}
 	// A refused stop shows its error like a failed action.
-	d.update(askResult{kind: stopPrompt, target: "/w", err: errors.New("this workspace is already stopped")})
-	if d.prompt != failure || d.output != "pimux: this workspace is already stopped\n" {
-		t.Fatalf("failure = %+v", d)
+	d.update(askResult{kind: stopPrompt, target: "$4", err: errors.New("Pi is not running")})
+	want = []note{{failTone, "✗ Could not stop shell"}, {plainTone, "Pi is not running"}}
+	if d.prompt != failure || !reflect.DeepEqual(d.notes(), want) {
+		t.Fatalf("failure = %+v", d.notes())
 	}
 	if e := press(d, "esc"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("esc after failure = %+v", e)
@@ -274,40 +334,51 @@ func TestDashboardStopPrompt(t *testing.T) {
 }
 
 func TestDashboardRemovePrompt(t *testing.T) {
-	r := removal{w: workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"},
-		question: "Remove /repo/.worktrees/old and branch old?\nSafe removal is refused: workspace has commits not merged into the main checkout's HEAD.",
-		force:    "ctrl-d to force: discards 1 unmerged commit", footer: "ctrl-d force | esc back"}
-	open := func() *dashboard {
+	w := workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"}
+	r := removal{w: w, refused: errors.New("workspace has commits not merged into the main checkout's HEAD"),
+		force: []string{"discards 1 unmerged commit"}}
+	open := func(r removal) *dashboard {
 		d := loadedDashboard()
-		d.update(askResult{kind: removePrompt, target: r.w.Path, removal: r})
+		d.update(askResult{kind: removePrompt, target: w.Path, removal: r})
 		return d
 	}
-	d := open()
-	if d.prompt != removePrompt || d.question != r.question+"\n"+r.force || d.hint() != r.footer {
-		t.Fatalf("prompt = %+v", d)
+	d := open(r)
+	want := []note{{titleTone, "Remove old"}, {detailTone, "/repo/.worktrees/old · branch old"},
+		{cautionTone, "✗ safe removal refused: workspace has commits not merged into the main checkout's HEAD"},
+		{dangerTone, "⚠ force: discards 1 unmerged commit"}}
+	if d.prompt != removePrompt || !reflect.DeepEqual(d.notes(), want) || d.hint() != "ctrl-d force · esc cancel" {
+		t.Fatalf("refused prompt = %+v, %q", d.notes(), d.hint())
+	}
+	// A safe removal asks for the name, and says when it stops Pi.
+	safe := removal{w: w, stopPane: "%2", label: "docs", force: []string{"stops Pi (done)", "closes 2 panes"}}
+	d = open(safe)
+	want = []note{{titleTone, "Stop Pi and remove old"}, {detailTone, "/repo/.worktrees/old · branch old"},
+		{dangerTone, "⚠ force: stops Pi (done) · closes 2 panes"}}
+	if !reflect.DeepEqual(d.notes(), want) || d.hint() != "type old to remove · ctrl-d force · esc cancel" {
+		t.Fatalf("safe prompt = %+v, %q", d.notes(), d.hint())
 	}
 	typeText(d, "ol")
 	if e := press(d, "enter"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("a wrong name = %+v", e)
 	}
-	d = open()
+	d = open(safe)
 	typeText(d, "old")
-	if e := press(d, "enter"); e != (effect{kind: "remove", removal: r}) {
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "remove", removal: safe}) {
 		t.Fatalf("typed name = %+v", e)
 	}
 	// Ctrl-D, then Ctrl-D again in the prompt, forces at once.
 	d = loadedDashboard()
 	press(d, "down", "down")
-	if e := press(d, "ctrl+d"); e != (effect{kind: "ask-remove", target: r.w.Path}) {
+	if e := press(d, "ctrl+d"); !reflect.DeepEqual(e, effect{kind: "ask-remove", target: w.Path}) {
 		t.Fatalf("ctrl-d = %+v", e)
 	}
-	d.update(askResult{kind: removePrompt, target: r.w.Path, removal: r})
+	d.update(askResult{kind: removePrompt, target: w.Path, removal: r})
 	typeText(d, "o")
-	if e := press(d, "ctrl+d"); e != (effect{kind: "remove", removal: r, force: true}) || d.prompt != noPrompt {
+	if e := press(d, "ctrl+d"); !reflect.DeepEqual(e, effect{kind: "remove", removal: r, force: true}) || d.prompt != noPrompt {
 		t.Fatalf("second ctrl-d = %+v", e)
 	}
 	// Ctrl-D in other prompts is not a removal.
-	d.update(askResult{kind: stopPrompt, target: "%1", question: "Stop?"})
+	d.update(askResult{kind: stopPrompt, target: "%1"})
 	if e := press(d, "ctrl+d"); e.kind != "" || d.prompt != stopPrompt {
 		t.Fatalf("ctrl-d in the stop prompt = %+v", e)
 	}
@@ -315,31 +386,65 @@ func TestDashboardRemovePrompt(t *testing.T) {
 
 func TestDashboardActionResults(t *testing.T) {
 	d := loadedDashboard()
-	if e := d.update(doneResult{result: closePopup, dir: "/repo"}); e.kind != "rows" || d.prompt != noPrompt || d.a.dir != "/repo" {
+	jump := effect{kind: "jump", target: "%1"}
+	if e := d.update(doneResult{action: jump, result: closePopup, dir: "/repo"}); e.kind != "rows" || d.prompt != noPrompt || d.a.dir != "/repo" {
 		t.Fatalf("navigation = %+v, prompt %d, dir %q", e, d.prompt, d.a.dir)
 	}
 	d.update(rowsResult{rows: dashboardRows()})
-	d.update(doneResult{result: backToList, err: errors.New("not merged"), output: "error: not merged\npimux: not merged\n", navigation: "=x"})
-	if d.prompt != failure || d.hint() != "enter/esc back to list" || d.navigation != "" {
-		t.Fatalf("failure = %+v", d)
+	// Success leaves a status line for a few seconds, or until a key.
+	if d.status != "✓ opened fix-auth" {
+		t.Fatalf("status = %q", d.status)
+	}
+	if d.update(d.tick(time.Now())); d.status == "" {
+		t.Fatal("the status line lapsed at once")
+	}
+	d.update(rowsResult{rows: dashboardRows()})
+	if d.update(d.tick(time.Now().Add(5 * time.Second))); d.status != "" {
+		t.Fatalf("status after 5s = %q", d.status)
+	}
+	d.update(rowsResult{rows: dashboardRows()})
+	d.update(doneResult{action: effect{kind: "remove", removal: removal{w: workspace{Name: "old"}}}})
+	d.update(rowsResult{rows: dashboardRows()})
+	if d.status != "✓ removed old" {
+		t.Fatalf("status = %q", d.status)
+	}
+	if press(d, "down"); d.status != "" {
+		t.Fatalf("status after a key = %q", d.status)
+	}
+	// A failure: what failed, the error, and the end of the output without
+	// progress overwritten by carriage returns or pimux's own lines.
+	output := "Preparing worktree\rHEAD is now at 1234\nline 2\npimux: excluded .worktrees/\nline 3\nline 4\n" +
+		"fatal: bad\npimux: git: exit status 128\n"
+	d.update(doneResult{action: effect{kind: "new", target: "fix@main"}, result: backToList,
+		err: errors.New("git: exit status 128"), output: output, navigation: "=x"})
+	want := []note{{failTone, "✗ Could not create fix"}, {plainTone, "git: exit status 128"},
+		{detailTone, "line 2"}, {detailTone, "line 3"}, {detailTone, "line 4"}, {detailTone, "fatal: bad"}}
+	if d.prompt != failure || !reflect.DeepEqual(d.notes(), want) || d.hint() != "enter/esc back to list" || d.navigation != "" {
+		t.Fatalf("failure = %+v", d.notes())
 	}
 	if e := press(d, "ctrl+n"); e.kind != "" || d.prompt != failure {
-		t.Fatal("the failure screen took another key")
+		t.Fatal("the failure took another key")
 	}
 	if e := press(d, "enter"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("enter after failure = %+v", e)
 	}
-	// A setup warning is read before switching to the new session.
+	// A setup warning, in its own words, is read before switching to the new session.
 	d.update(rowsResult{rows: dashboardRows()})
-	d.update(doneResult{result: closeWithWarning, output: "hook failed\n", navigation: "=fix"})
-	if e := press(d, "esc"); e != (effect{kind: "switch", target: "=fix"}) || d.prompt != noPrompt {
+	d.update(doneResult{action: effect{kind: "new", target: "fix"}, result: closeWithWarning,
+		output: "hook says hi\npimux: worktree setup hook failed; continuing with /repo/.worktrees/fix\n", navigation: "=fix"})
+	want = []note{{cautionTone, "⚠ created fix with a warning"}, {plainTone, "worktree setup hook failed; continuing with /repo/.worktrees/fix"},
+		{detailTone, "hook says hi"}}
+	if !reflect.DeepEqual(d.notes(), want) || d.status != "" {
+		t.Fatalf("warning = %+v, status %q", d.notes(), d.status)
+	}
+	if e := press(d, "esc"); !reflect.DeepEqual(e, effect{kind: "switch", target: "=fix"}) || d.prompt != noPrompt {
 		t.Fatalf("esc after warning = %+v", e)
 	}
 }
 
 func TestDashboardRefreshes(t *testing.T) {
 	d := &dashboard{}
-	if e := d.refresh(true); e != (effect{kind: "rows", check: true}) {
+	if e := d.refresh(true); !reflect.DeepEqual(e, effect{kind: "rows", check: true}) {
 		t.Fatalf("tick = %+v", e)
 	}
 	// Ticks while discovering wait for the next tick; an explicit refresh follows it.
@@ -349,7 +454,7 @@ func TestDashboardRefreshes(t *testing.T) {
 	if e := d.refresh(false); e.kind != "" || !d.stale {
 		t.Fatalf("refresh while loading = %+v", e)
 	}
-	if e := d.update(rowsResult{rows: dashboardRows()[:1]}); e != (effect{kind: "rows"}) || len(d.rows) != 0 {
+	if e := d.update(rowsResult{rows: dashboardRows()[:1]}); !reflect.DeepEqual(e, effect{kind: "rows"}) || len(d.rows) != 0 {
 		t.Fatalf("stale result = %+v, rows %d", e, len(d.rows))
 	}
 	if e := d.update(rowsResult{skipped: true}); e.kind != "" || d.loading {
@@ -364,7 +469,7 @@ func TestDashboardRefreshes(t *testing.T) {
 	if e := press(d, "enter"); e.kind != "" {
 		t.Fatalf("action during discovery = %+v", e)
 	}
-	if e := d.update(rowsResult{rows: dashboardRows()}); e != (effect{kind: "jump", target: "%1"}) {
+	if e := d.update(rowsResult{rows: dashboardRows()}); !reflect.DeepEqual(e, effect{kind: "jump", target: "%1"}) {
 		t.Fatalf("after discovery = %+v", e)
 	}
 	if !(effect{kind: "remove"}).suspends() || (effect{kind: "ask-remove"}).suspends() {

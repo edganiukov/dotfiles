@@ -1,7 +1,8 @@
 # pimux
 
 `prefix + a` opens a popup of running Pi panes, pimux-created tmux sessions
-(even without Pi running), and stopped managed workspaces.
+(even without Pi running), and stopped managed workspaces. From a shell,
+`pimux --fzf` runs the same list; plain `pimux` opens the [dashboard](#dashboard).
 The list checks for updates in the background every second and redraws only
 when something changes, preserving your query and selected row.
 
@@ -91,20 +92,22 @@ refresh. Confirmed done-agent removal still finishes Git cleanup first.
 
 ## Dashboard
 
-**`prefix + ←`** (or `pimux --native`) switches to a full-screen agents
+**`prefix + ←`** (or plain `pimux`) switches to a full-screen agents
 dashboard, modelled on Claude Code's `claude agents` view. It lives in its own
 tmux session, `pimux`, created on first use and then kept running, so later
 presses only switch to it. Pressing the key in the dashboard goes back to the
-previous session, so it toggles. Outside tmux, `pimux --native` creates the
+previous session, so it toggles. Outside tmux, `pimux` creates the
 dashboard if needed and attaches to it. An unrelated session already named
 `pimux` is refused rather than reused.
 
 A header carries Pi's logo, the scope, the `@pimux-worktree` tool new sessions
 use, and the state counts (or `nothing running`). Rows sit below it under
 headings: **Needs input** (waiting), **Working** (busy), **Completed** (done),
-**Idle** and **Not running** (stopped workspaces and shell-only sessions). A
-heading appears only when it has rows; with none at all, one dim line says
-there are no agents yet, or no matches for the filter. Each row shows the state
+**Idle** and **Not running** (stopped workspaces and shell-only sessions).
+Once any agent runs, a heading appears only when it has rows. While none does,
+as in `claude agents`, Needs input, Working and Completed stay, each with a dim
+line saying what lands there, followed by Not running if it has rows. A search
+that matches nothing says `No matches` instead. Each row shows the state
 icon, name and window.pane, project, the cleanup status of a stopped row, the
 age and, dimmed, the question or Pi's own session title. The input line sits at
 the bottom between two rules, with `? for shortcuts` (or a prompt's keys) below
@@ -112,21 +115,37 @@ it.
 
 The keys are the popup's, with these differences:
 
-- Type to filter (fuzzy, like fzf); ↑/↓ select; `?` with an empty filter lists
-  the shortcuts.
-- Enter, Ctrl-O and Ctrl-N switch the client to their target, and the dashboard
-  returns to its list. Stop and remove return to it too. Row keys do nothing
-  when no row is selected.
-- The name, stop and remove prompts take over the input line, with the question
-  above it. Ctrl-D again in the removal prompt forces it, as in the popup.
-- Esc goes back to the previous session, or from a prompt back to the list.
-  Ctrl-C quits the dashboard and ends its session; its clients move to the most
-  recently used other session rather than detaching.
+- The input names a new session, like the task line of `claude agents`: type
+  `name` or `name@base` and press Enter to create it, as Ctrl-N and a name do in
+  the popup. A `/` inside a name is kept, so `fix@origin/main` works. With
+  nothing typed, Enter opens the selected row. ↑/↓ select at any time, `?` on
+  an empty input lists the shortcuts, and Ctrl-N clears the input.
+- `/` on an empty input searches instead (fuzzy, like fzf): the input shows `/`
+  and the list narrows as you type. Enter opens the selected match; Esc, or
+  Backspace on an empty search, ends the search.
+- Enter, Ctrl-O and creation switch the client to their target, and the
+  dashboard returns to its list. Stop and remove return to it too. Row keys do
+  nothing when no row is selected.
+- The stop and remove prompts take over the input line, with a short block
+  above it: a bold title naming the action and target, a dim line with the path
+  (`~` for home) and branch, the reason safe removal is refused in yellow, and
+  in red after ⚠ what force destroys, e.g. `⚠ force: stops Pi (busy) · closes
+  2 panes · discards 2 unmerged commits`. The keys sit below the input, e.g.
+  `type fix-auth to remove · ctrl-d force · esc cancel`. Ctrl-D again in the
+  removal prompt forces it, as in the popup.
+- Esc clears a typed name, ends a search or leaves a prompt; with nothing to
+  clear it goes back to the previous session. Ctrl-C quits the dashboard and
+  ends its session; its clients move to the most recently used other session
+  rather than detaching.
 
 Actions run with the dashboard suspended, so their output, Git progress, setup
 hooks and worktrunk prompts use the pane just as in the popup. A failed action
-stays on screen until Enter or Esc; after a setup hook warning, the client
-switches to the new session only then. The dashboard refreshes every second
+leaves a block above the input until Enter or Esc: a red title naming what
+failed, the error, and dimmed the last few lines of its output. A setup hook
+warning shows the same way in yellow, and the client switches to the new
+session only then. A successful action leaves a green line such as
+`✓ removed fix-auth` in place of the hint, until a key or for a few seconds.
+The dashboard refreshes every second
 while a client shows it, and not at all otherwise. It refreshes at once when
 shown again: tmux reports the focus change with `focus-events on`, and
 otherwise it notices within a second. New sessions and Ctrl-P use the main
@@ -445,12 +464,13 @@ as executable `pimux` into a directory on that machine's tmux `PATH`.
 ## Implementation
 
 `pimux.tmux` is a thin launcher for the Go executable. The binary handles tmux
-setup (`init`), the popup (`list`), optional sidebar (`sidebar`), the dashboard
-(`--native` and `back`), creation
+setup (`init`), the popup (`list`, or `--fzf` from a shell), optional sidebar
+(`sidebar`), the dashboard (no arguments, and `back`), creation
 (`new`), actions (`action`), and the global blocked count (`status`). Internal `list --rows` and `list --refresh`
 commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
 `protect <pane>` and `release <pane>` register Pi's worktree lifecycle, and
-`--native --run` runs the dashboard in its pane. The global `@pimux_native_pane`
+`--run` runs the dashboard in its pane. The dashboard key's `run-shell` has no
+`TMUX_PANE`, so its binding sets it for plain `pimux`. The global `@pimux_native_pane`
 records that pane, which is marked `@pimux_native`.
 
 Git and tmux are invoked with argument arrays, not shell-interpolated commands.

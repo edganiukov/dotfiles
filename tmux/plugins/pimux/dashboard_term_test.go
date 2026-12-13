@@ -64,7 +64,7 @@ func TestDashboardViewLayout(t *testing.T) {
 	// The input line between rules, and the hint below them.
 	n := len(plain)
 	rule := strings.Repeat("─", 80)
-	if plain[n-4] != rule || plain[n-3] != "❯ type to filter · ctrl-n new session" || plain[n-2] != rule ||
+	if plain[n-4] != rule || plain[n-3] != "❯ new session name (name@base) · / search" || plain[n-2] != rule ||
 		plain[n-1] != "  ? for shortcuts" || !strings.Contains(styled[n-1], "\x1b[38;5;245m? for shortcuts") {
 		t.Fatalf("input line:\n%s", strings.Join(plain[n-4:], "\n"))
 	}
@@ -80,57 +80,80 @@ func TestDashboardViewLayout(t *testing.T) {
 	viewLines(t, m) // narrow terminals clip rather than wrap
 }
 
-func TestDashboardViewEmptyAndHelp(t *testing.T) {
+func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m := &dashboardModel{d: dashboard{tool: "git", scope: "/src/api"}, width: 70, height: 30}
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{})
-	_, plain, _, _ := viewLines(t, m)
-	if strings.Join(plain[:4], "\n") != "▀▀█   pimux · api · new sessions: git\n█▀ █  nothing running\n\n"+
-		"  No agents yet · ctrl-n starts a new session" || plain[4] != "" {
+	styled, plain, _, _ := viewLines(t, m)
+	empty := "▀▀█   pimux · api · new sessions: git\n█▀ █  nothing running\n\n" +
+		"  Needs input\n  Agents with a question or waiting on your decision land here\n\n" +
+		"  Working\n  Agents at work\n\n  Completed\n  Finished turns wait here for you to review\n"
+	if got := strings.Join(plain[:12], "\n"); got != empty || plain[12] != "" ||
+		!strings.Contains(styled[4], "\x1b[38;5;245mAgents with a question") {
 		t.Fatalf("empty dashboard:\n%s", strings.Join(plain, "\n"))
 	}
-	m.d.update(rowsResult{rows: dashboardRows()})
-	typeText(&m.d, "zz")
+	// Stopped workspaces follow, and the descriptions stay.
+	m.d.update(m.d.refresh(false))
+	m.d.update(rowsResult{rows: dashboardRows()[2:]})
 	_, plain, _, _ = viewLines(t, m)
-	if plain[3] != "  No matches" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
+	if got := strings.Join(plain[:14], "\n"); got != empty+"\n  Not running\n❯ ○ old    repo  unmerged  3d" {
+		t.Fatalf("only stopped rows:\n%s", strings.Join(plain, "\n"))
+	}
+	m.d.update(rowsResult{rows: dashboardRows()})
+	typeText(&m.d, "/zz")
+	_, plain, _, _ = viewLines(t, m)
+	if plain[3] != "  No matches" || plain[len(plain)-3] != "❯ /zz" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
 		t.Fatalf("no matches:\n%s", strings.Join(plain, "\n"))
 	}
 	// The shortcuts replace the hint below the input line.
-	press(&m.d, "ctrl+u")
+	press(&m.d, "esc")
 	m.d.update(key{name: "?", text: "?"})
 	_, plain, _, _ = viewLines(t, m)
 	n := len(plain)
-	if plain[n-len(dashboardKeys)-1] != strings.Repeat("─", 70) || plain[n-len(dashboardKeys)] != "  enter   go to the agent, or resume a stopped workspace" ||
+	if plain[n-len(dashboardKeys)-1] != strings.Repeat("─", 70) || plain[n-len(dashboardKeys)] != "  enter   create the typed session, else open the selected row" ||
 		plain[n-1] != "  ctrl-c  quit the dashboard" || strings.Contains(strings.Join(plain, "\n"), "? for shortcuts") {
 		t.Fatalf("shortcuts:\n%s", strings.Join(plain, "\n"))
 	}
 }
 
-func TestDashboardViewPromptAndFailure(t *testing.T) {
+func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 	m := &dashboardModel{d: *loadedDashboard(), width: 60, height: 20}
-	r := removal{w: workspace{Name: "old"}, question: "Remove /repo/.worktrees/old and branch old? Type old to confirm:",
-		force: "ctrl-d to force", footer: "type the name | ctrl-d force | esc back"}
+	r := removal{w: workspace{Path: "/repo/.worktrees/old", Name: "old"}, stopPane: "%1", label: "fix-auth",
+		refused: errors.New("Pi is not done; stop it before removing the workspace"),
+		force:   []string{"stops Pi (busy)", "discards 1 unmerged commit"}}
 	m.d.update(askResult{kind: removePrompt, removal: r})
-	typeText(&m.d, "ol")
-	_, plain, x, y := viewLines(t, m)
+	styled, plain, x, y := viewLines(t, m)
 	n := len(plain)
-	want := []string{"  Remove /repo/.worktrees/old and branch old? Type old to", "  confirm:", "  ctrl-d to force",
-		strings.Repeat("─", 60), "❯ ol"}
-	if got := plain[n-7 : n-2]; strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("prompt:\n%s", strings.Join(plain, "\n"))
+	rule := strings.Repeat("─", 60)
+	want := []string{"  Stop Pi and remove old", "  /repo/.worktrees/old · branch old",
+		"  ✗ safe removal refused: Pi is not done; stop it before", "  removing the workspace",
+		"  ⚠ force: stops Pi (busy) · discards 1 unmerged commit", rule, "❯", rule, "  ctrl-d force · esc cancel"}
+	if got := plain[n-9:]; strings.Join(got, "\n") != strings.Join(want, "\n") || x != 2 || y != n-3 {
+		t.Fatalf("prompt, cursor %d,%d:\n%s", x, y, strings.Join(plain, "\n"))
 	}
-	if plain[n-1] != "  type the name · ctrl-d force · esc back" || x != 4 || y != n-3 {
-		t.Fatalf("hint %q, cursor %d,%d", plain[n-1], x, y)
+	for i, colour := range map[int]string{n - 9: "\x1b[1mStop", n - 8: "\x1b[38;5;245m/repo", n - 7: "\x1b[38;5;214m✗",
+		n - 6: "\x1b[38;5;214mremoving", n - 5: "\x1b[38;5;167m⚠"} {
+		if !strings.HasPrefix(styled[i], "  "+colour) {
+			t.Errorf("line %d lacks %q: %q", i, colour, styled[i])
+		}
 	}
-	m.d.update(key{name: "esc"})
-	m.d.update(doneResult{result: backToList, err: errors.New("not merged"),
+	// A failure: a red title, the error, and the end of the output dimmed.
+	press(&m.d, "esc")
+	m.d.update(doneResult{action: effect{kind: "remove", removal: r}, err: errors.New("not merged"),
 		output: "Preparing\rdone\nerror: the branch is not fully merged\n\tbranch old\npimux: not merged\n"})
-	_, plain, _, y = viewLines(t, m)
-	text := strings.Join(plain, "\n")
-	// Tabs become four spaces, as Lip Gloss had them.
-	if !strings.Contains(text, "  done\n  error: the branch is not fully merged\n      branch old\n  pimux: not merged\n") ||
-		strings.Contains(text, "Preparing") || !strings.HasSuffix(text, "enter/esc back to list") || y != -1 {
-		t.Fatalf("failure:\n%s", text)
+	styled, plain, _, y = viewLines(t, m)
+	n = len(plain)
+	want = []string{"  ✗ Could not remove old", "  not merged", "  done", "  error: the branch is not fully merged",
+		"      branch old", rule, "❯", rule, "  enter/esc back to list"}
+	if got := plain[n-9:]; strings.Join(got, "\n") != strings.Join(want, "\n") || y != -1 ||
+		!strings.HasPrefix(styled[n-9], "  \x1b[1;38;5;167m✗") || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;245merror") {
+		t.Fatalf("failure, cursor %d:\n%s", y, strings.Join(styled[n-9:], "\n"))
+	}
+	// After a success, a green status line takes the hint's place.
+	press(&m.d, "enter")
+	m.d.update(doneResult{action: effect{kind: "stop", target: "%1"}})
+	if styled, _, _, _ = viewLines(t, m); styled[len(styled)-1] != "  \x1b[38;5;142m✓ stopped fix-auth\x1b[m" {
+		t.Fatalf("status: %q", styled[len(styled)-1])
 	}
 }
 
@@ -180,7 +203,7 @@ func TestDashboardFrameRedrawsOnlyChanges(t *testing.T) {
 		t.Fatalf("selection frame: %q", moved)
 	}
 	// A failure hides the cursor; a resize redraws everything.
-	m.d.update(doneResult{err: errors.New("x"), output: "x\n"})
+	m.d.update(doneResult{action: effect{kind: "new", target: "x"}, err: errors.New("x"), output: "x\n"})
 	if failed := m.frame(); strings.Contains(failed, "\x1b[?25h") {
 		t.Fatalf("failure frame shows the cursor: %q", failed)
 	}

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import select
+import shlex
 from pathlib import Path
 import shutil
 import struct
@@ -2310,7 +2311,7 @@ time.sleep(600)
         return self.tmux("capture-pane", "-p", "-t", pane)
 
     def open_dashboard(self, **env):
-        result = self.pimux("--native", **env)
+        result = self.pimux(**env)
         self.assertEqual(result.returncode, 0, result.stderr)
         dashboard = self.tmux("show-option", "-gqv", "@pimux_native_pane")
         self.wait_until(lambda: "? for shortcuts" in self.screen(dashboard), "dashboard did not start")
@@ -2334,7 +2335,7 @@ time.sleep(600)
         # The header, then only the groups that have rows, then the input line and its hint.
         self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
                                           "█▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
-        self.assertTrue(screen.rstrip().endswith("❯ type to filter · ctrl-n new session\n" + "─" * 80 + "\n"
+        self.assertTrue(screen.rstrip().endswith("❯ new session name (name@base) · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Needs input", "Working", "Not running"):
             self.assertNotIn(text, screen)
@@ -2344,30 +2345,47 @@ time.sleep(600)
         # The dashboard stays, back at its list.
         self.wait_until(lambda: "❯ ✤ task" in self.screen(dashboard), "dashboard did not return to its list")
         self.assertEqual(self.tmux("show-option", "-pqv", "-t", dashboard, "@pimux_native"), "1")
+        # / searches the list, and Enter opens the match.
+        (self.root / "switch.json").unlink()
+        self.keys(dashboard, "/", "tas")
+        self.wait_until(lambda: "❯ /tas" in self.screen(dashboard), "search did not start")
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: self.switched() is not None, "enter in a search did not switch")
 
     def test_dashboard_creates_a_session(self):
         dashboard = self.open_dashboard()
-        self.wait_until(lambda: "No agents yet · ctrl-n starts a new session" in self.screen(dashboard),
+        # With no agent running, the live groups say what lands in them.
+        self.wait_until(lambda: "Agents with a question or waiting on your decision land here" in self.screen(dashboard),
                         "empty list did not say so")
-        self.assertIn("█▀ █  nothing running", self.screen(dashboard))
-        self.keys(dashboard, "zz")
-        self.wait_until(lambda: "No matches" in self.screen(dashboard), "filter did not say it matched nothing")
-        self.keys(dashboard, "C-u", "C-n")
-        self.wait_until(lambda: "Session name" in self.screen(dashboard), "name prompt did not open")
+        screen = self.screen(dashboard)
+        self.assertIn("█▀ █  nothing running", screen)
+        self.assertIn("  Working\n  Agents at work\n\n  Completed\n  Finished turns wait here for you to review\n", screen)
+        self.keys(dashboard, "/", "zz")
+        self.wait_until(lambda: "No matches" in self.screen(dashboard), "search did not say it matched nothing")
+        self.keys(dashboard, "Escape")
+        # A refused name fails in a short block above the input.
+        self.keys(dashboard, "bad.name", "Enter")
+        self.wait_until(lambda: "✗ Could not create bad.name" in self.screen(dashboard), "failure did not show")
+        self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
+        self.keys(dashboard, "Enter")
+        # The input names a new session: typing and Enter create it.
         self.keys(dashboard, "fresh", "Enter")
         self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fresh"], "creation did not switch to it")
         self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fresh"], "cwd": str(self.worktree("fresh"))})
-        self.wait_until(lambda: "type to filter" in self.screen(dashboard), "dashboard did not return to its list")
+        self.wait_until(lambda: "✓ created fresh" in self.screen(dashboard), "no status line after creation")
+        self.assertIn("❯ new session name", self.screen(dashboard))
 
     def test_dashboard_stops_after_confirmation(self):
         pane = self.create_task()
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "▢ task" in self.screen(dashboard), "rows did not load")
         self.keys(dashboard, "C-x")
-        self.wait_until(lambda: "Stop Pi in task?" in self.screen(dashboard), "stop confirmation did not open")
+        self.wait_until(lambda: "Stop Pi in task" in self.screen(dashboard), "stop confirmation did not open")
+        self.assertIn("  type y to stop · esc cancel", self.screen(dashboard))
         self.keys(dashboard, "y", "Enter")
         self.wait_until(lambda: pane not in self.tmux("list-panes", "-a", "-F", "#{pane_id}").split(), "Pi was not stopped")
         self.wait_until(lambda: "○ task" in self.screen(dashboard), "dashboard did not return to its list")
+        self.assertIn("✓ stopped task", self.screen(dashboard))
         self.assertTrue(self.worktree("task").exists())
         self.assertIsNone(self.switched())
 
@@ -2378,14 +2396,17 @@ time.sleep(600)
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "◌ task" in self.screen(dashboard), "rows did not load")
         self.keys(dashboard, "C-d")
-        self.wait_until(lambda: "ctrl-d to force" in self.screen(dashboard), "force line did not appear")
+        self.wait_until(lambda: "⚠ force:" in self.screen(dashboard), "force line did not appear")
         prompt = " ".join(self.screen(dashboard).split())
-        self.assertIn("Safe removal is refused: Pi is not done", prompt)
-        self.assertIn("ctrl-d to force: stops Pi (busy), discards 1 unmerged commit", prompt)
+        self.assertIn("Stop Pi and remove task ~/repo with 'quotes'/.worktrees/task · branch task", prompt)
+        self.assertIn("✗ safe removal refused: Pi is not done", prompt)
+        self.assertIn("⚠ force: stops Pi (busy) · discards 1 unmerged commit", prompt)
+        self.assertIn("ctrl-d force · esc cancel", prompt)
         self.assertTrue(self.worktree("task").exists())
         self.keys(dashboard, "C-d")
         self.wait_until(lambda: not self.worktree("task").exists(), "forced removal did not run")
         self.wait_until(lambda: "nothing running" in self.screen(dashboard), "dashboard did not return to its list")
+        self.assertIn("✓ removed task", self.screen(dashboard))
         self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
         self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").split(), ["origin", "pimux"])
 
@@ -2394,11 +2415,11 @@ time.sleep(600)
         self.keys(dashboard, "Escape")
         self.wait_until(lambda: self.switched() == ["switch-client", "-l"], "escape did not go back")
         (self.root / "switch.json").unlink()
-        # From a prompt, Escape only goes back to the list.
-        self.keys(dashboard, "C-n")
-        self.wait_until(lambda: "Session name" in self.screen(dashboard), "name prompt did not open")
+        # From a search, Escape only goes back to the list.
+        self.keys(dashboard, "/")
+        self.wait_until(lambda: "❯ /search" in self.screen(dashboard), "search did not start")
         self.keys(dashboard, "Escape")
-        self.wait_until(lambda: "Session name" not in self.screen(dashboard), "escape did not close the prompt")
+        self.wait_until(lambda: "❯ new session name" in self.screen(dashboard), "escape did not end the search")
         self.assertIsNone(self.switched())
         self.keys(dashboard, "C-c")
         self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],
@@ -2407,12 +2428,12 @@ time.sleep(600)
 
     def test_dashboard_is_reused_and_its_key_toggles_back(self):
         dashboard = self.open_dashboard()
-        result = self.pimux("--native")
+        result = self.pimux()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
         self.assertEqual(self.tmux("list-panes", "-s", "-t", "=pimux", "-F", "#{pane_id}"), dashboard)
-        # The binding passes the pane; from the dashboard it goes back.
-        result = self.pimux("--native", dashboard)
+        # From the dashboard itself it goes back.
+        result = self.pimux(TMUX_PANE=dashboard)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.switched(), ["switch-client", "-l"])
         (self.root / "switch.json").unlink()
@@ -2422,7 +2443,7 @@ time.sleep(600)
 
     def test_dashboard_refuses_an_unrelated_pimux_session(self):
         self.tmux("new-session", "-d", "-s", "pimux", "sleep", "600")
-        result = self.pimux("--native")
+        result = self.pimux()
         self.assertEqual(result.returncode, 1)
         self.assertIn('"pimux" already exists and is not the pimux dashboard', result.stderr)
         self.assertIsNone(self.switched())
@@ -2470,11 +2491,30 @@ time.sleep(600)
         binding = next(line for line in self.tmux("list-keys", "-T", "prefix").splitlines()
                        if line.split()[3] == "Left")
         self.assertIn("run-shell -b", binding)
-        self.assertIn("--native '#{pane_id}'", binding)
+        # run-shell has no TMUX_PANE, so the binding sets it for plain pimux,
+        # which opens the dashboard and from the dashboard goes back.
+        command = shlex.split(binding)[-1]
+        self.assertTrue(command.startswith("TMUX_PANE='#{pane_id}' "), command)
+        dashboard = self.open_dashboard()
+        self.tmux("run-shell", "-t", dashboard, command)
+        self.wait_until(lambda: self.switched() == ["switch-client", "-l"], "the key did not go back")
+        (self.root / "switch.json").unlink()
+        self.tmux("run-shell", "-t", "%0", command)
+        self.wait_until(lambda: self.switched() == ["switch-client", "-t", dashboard], "the key did not switch to it")
         self.tmux("set-option", "-g", "@pimux-native-key", "N")
         self.run_script("pimux.tmux")
-        self.assertTrue(any(line.split()[3] == "N" and "--native" in line
+        self.assertTrue(any(line.split()[3] == "N" and "TMUX_PANE=" in line
                             for line in self.tmux("list-keys", "-T", "prefix").splitlines()))
+
+    def test_plain_pimux_is_the_dashboard_and_fzf_flag_the_list(self):
+        result = self.pimux("--fzf")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "picker-count").read_text(), "1")
+        self.assertIsNone(self.switched())
+        result = self.pimux("--native")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: pimux [--fzf | list", result.stderr)
+        self.open_dashboard()
 
 
 if __name__ == "__main__":

@@ -97,14 +97,14 @@ func TestForceSummary(t *testing.T) {
 		panes, commits, files int
 		want                  string
 	}{
-		{false, "", 0, 0, 0, "ctrl-d to force"},
-		{true, busy, 2, 2, 5, "ctrl-d to force: stops Pi (busy), closes 2 panes, discards 2 unmerged commits and 5 changed files"},
-		{true, "", 0, 0, 0, "ctrl-d to force: stops Pi (idle)"},
-		{true, done, 0, 0, 1, "ctrl-d to force: stops Pi (done), discards 1 changed file"},
-		{false, "", 1, 1, 0, "ctrl-d to force: closes 1 pane, discards 1 unmerged commit"},
-		{false, wait, 0, 3, 0, "ctrl-d to force: discards 3 unmerged commits"},
+		{false, "", 0, 0, 0, ""},
+		{true, busy, 2, 2, 5, "stops Pi (busy)|closes 2 panes|discards 2 unmerged commits and 5 changed files"},
+		{true, "", 0, 0, 0, "stops Pi (idle)"},
+		{true, done, 0, 0, 1, "stops Pi (done)|discards 1 changed file"},
+		{false, "", 1, 1, 0, "closes 1 pane|discards 1 unmerged commit"},
+		{false, wait, 0, 3, 0, "discards 3 unmerged commits"},
 	} {
-		if got := forceSummary(tc.stopsPi, tc.state, tc.panes, tc.commits, tc.files); got != tc.want {
+		if got := forceSummary(tc.stopsPi, tc.state, tc.panes, tc.commits, tc.files); strings.Join(got, "|") != tc.want {
 			t.Errorf("forceSummary(%+v) = %q", tc, got)
 		}
 	}

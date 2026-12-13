@@ -60,9 +60,9 @@ func usesWorkspace(p pane, path string) bool {
 	return !p.Sidebar && !p.Native && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path))
 }
 
-// The removal prompt's force line says exactly what ctrl-d destroys beyond
-// the workspace and branch, leaving out what does not apply.
-func forceSummary(stopsPi bool, state agentState, panes, commits, files int) string {
+// What ctrl-d in the removal prompt destroys beyond the workspace and branch,
+// leaving out what does not apply.
+func forceSummary(stopsPi bool, state agentState, panes, commits, files int) []string {
 	var parts, discards []string
 	if stopsPi {
 		if state == "" {
@@ -82,10 +82,7 @@ func forceSummary(stopsPi bool, state agentState, panes, commits, files int) str
 	if len(discards) > 0 {
 		parts = append(parts, "discards "+strings.Join(discards, " and "))
 	}
-	if len(parts) == 0 {
-		return "ctrl-d to force"
-	}
-	return "ctrl-d to force: " + strings.Join(parts, ", ")
+	return parts
 }
 
 func plural(n int, noun string) string {

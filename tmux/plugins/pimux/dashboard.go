@@ -7,10 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 )
 
-// The dashboard (pimux --native) is a persistent agents view in its own tmux
+// The dashboard (plain pimux) is a persistent agents view in its own tmux
 // session. This file holds what does not depend on a terminal library: its
 // tmux lifecycle, its state and keys, and running its actions.
 // dashboard_term.go draws it and feeds it keys and results.
@@ -31,10 +32,8 @@ func (a *app) dashboardPane() string {
 
 // Switches to the dashboard, creating it first if needed. From the dashboard
 // itself it goes back to the previous session, so one key toggles.
-func (a *app) openDashboard(pane string) error {
-	if pane == "" {
-		pane = os.Getenv("TMUX_PANE")
-	}
+func (a *app) openDashboard() error {
+	pane := os.Getenv("TMUX_PANE")
 	id := a.dashboardPane()
 	if id != "" && id == pane {
 		a.lastSession()
@@ -70,7 +69,7 @@ func (a *app) newDashboard(pane string) (string, error) {
 	// One command list marks the pane before its process can discover panes.
 	target := "=" + dashboardSession + ":"
 	id, err := a.output("tmux", "new-session", "-d", "-s", dashboardSession, "-c", dir, "-P", "-F", "#{pane_id}",
-		"--", a.exe, "--native", "--run", ";",
+		"--", a.exe, "--run", ";",
 		"set-option", "-p", "-t", target, "@pimux_native", "1", ";",
 		"set-option", "-p", "-t", target, "remain-on-exit", "off", ";",
 		// Ctrl-C ends the session: move its clients on rather than detach them.
@@ -112,10 +111,9 @@ type promptKind int
 
 const (
 	noPrompt promptKind = iota
-	namePrompt
 	stopPrompt
 	removePrompt
-	failure // a failed action's output, until enter or esc
+	failure // a failed action, until enter or esc
 )
 
 // A key press: a name such as "enter", "esc", "up" or "ctrl+n", and the text
@@ -152,12 +150,14 @@ type (
 		err  error
 	}
 	askResult struct {
-		kind             promptKind
-		target, question string
-		removal          removal
-		err              error
+		kind    promptKind
+		target  string
+		pane    pane // the Pi a stop ends
+		removal removal
+		err     error
 	}
 	doneResult struct {
+		action                  effect
 		result                  outcome
 		err                     error
 		output, dir, navigation string
@@ -175,39 +175,78 @@ type dashboard struct {
 	loading, stale bool
 	pending        effect // an action waiting for a running discovery
 
+	input    string // a new session's name, or a prompt's answer
+	search   bool   // the input searches the list instead: / and the filter
 	filter   string
 	selected string // a row ID, kept across refreshes
 	index    int    // its position, for when that row goes
 	help     bool
 
-	prompt     promptKind
-	input      string
-	question   string
-	target     string
-	removal    removal
-	output     string
-	navigation string // switch here once a setup warning has been read
+	prompt      promptKind
+	stopping    pane
+	removal     removal
+	failed      []note // what a failure says
+	navigation  string // switch here once a setup warning has been read
+	status      string // what the last action did, until a key or statusUntil
+	statusUntil time.Time
 }
 
 type section struct {
 	title string
+	note  string // said in place of rows
 	rows  []row
 }
 
 // Headings by row rank.
 var sectionTitles = [...]string{"Needs input", "Working", "Completed", "Idle", "Not running"}
 
+// What the first headings say while no agent runs, as in claude agents.
+var sectionNotes = [...]string{
+	"Agents with a question or waiting on your decision land here",
+	"Agents at work",
+	"Finished turns wait here for you to review",
+}
+
 var dashboardKeys = [][2]string{
-	{"enter", "go to the agent, or resume a stopped workspace"},
-	{"ctrl-n", "new session: name or name@base"},
+	{"enter", "create the typed session, else open the selected row"},
+	{"/", "search the list, from an empty input"},
+	{"ctrl-n", "clear the input for a new session name"},
 	{"ctrl-o", "shell in the agent's worktree"},
 	{"ctrl-x", "stop Pi"},
 	{"ctrl-d", "remove the workspace; again to force"},
 	{"ctrl-p", "this project only, or all projects"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
-	{"esc", "back to the previous session; in a prompt, back to the list"},
+	{"esc", "clear the input or leave a prompt, else go back to the previous session"},
 	{"ctrl-c", "quit the dashboard"},
+}
+
+// Each action's verb, for its failure and for the status line after it.
+var actionVerbs = map[string][2]string{
+	"new":    {"create", "created"},
+	"jump":   {"open", "opened"},
+	"resume": {"resume", "resumed"},
+	"shell":  {"open a shell in", "opened a shell in"},
+	"stop":   {"stop", "stopped"},
+	"remove": {"remove", "removed"},
+}
+
+// How dashboard_term.go colours a line above the input.
+type tone int
+
+const (
+	titleTone tone = iota
+	detailTone
+	plainTone
+	cautionTone
+	dangerTone
+	failTone
+)
+
+// A line of the block above the input line.
+type note struct {
+	tone tone
+	text string
 }
 
 // Every term of the filter must match in order, fuzzily as fzf does, and
@@ -247,9 +286,16 @@ func (d *dashboard) visible() []row {
 	return rows
 }
 
-// Only the headings that have rows.
+// The headings that have rows. While no agent runs, the first three stay to
+// say what lands in them.
 func (d *dashboard) sections() []section {
 	rows := d.visible()
+	noneRunning := d.answered && d.err == nil && d.empty() == ""
+	for _, r := range d.rows {
+		if r.State != "stopped" {
+			noneRunning = false
+		}
+	}
 	var sections []section
 	for rank, title := range sectionTitles {
 		s := section{title: title}
@@ -258,23 +304,23 @@ func (d *dashboard) sections() []section {
 				s.rows = append(s.rows, r)
 			}
 		}
-		if len(s.rows) > 0 {
+		if len(s.rows) == 0 && noneRunning && rank < len(sectionNotes) {
+			s.note = sectionNotes[rank]
+		}
+		if len(s.rows) > 0 || s.note != "" {
 			sections = append(sections, s)
 		}
 	}
 	return sections
 }
 
-// What the list says when it shows no rows. Nothing until discovery has
-// answered, or when it failed: the error says it instead.
+// What the list says when the search matches nothing. Nothing until
+// discovery has answered, or when it failed: the error says it instead.
 func (d *dashboard) empty() string {
-	switch {
-	case !d.answered || d.err != nil || len(d.visible()) > 0:
-		return ""
-	case d.filter != "":
+	if d.answered && d.err == nil && d.filter != "" && len(d.visible()) == 0 {
 		return "No matches"
 	}
-	return "No agents yet · ctrl-n starts a new session"
+	return ""
 }
 
 func (d *dashboard) current() (row, bool) {
@@ -337,30 +383,86 @@ func (d *dashboard) scopeLabel() string {
 	return filepath.Base(d.scope)
 }
 
-// The input line's ghost text.
-func (d *dashboard) placeholder() string {
-	switch d.prompt {
-	case noPrompt:
-		return "type to filter · ctrl-n new session"
-	case namePrompt:
-		return "name or name@base-revision"
+// The input line's text, and its ghost text while nothing is typed.
+func (d *dashboard) inputLine() (text, ghost string) {
+	switch {
+	case d.prompt != noPrompt:
+		return d.input, ""
+	case d.search && d.filter == "":
+		return "/", "search"
+	case d.search:
+		return "/" + d.filter, ""
+	case d.input == "":
+		return "", "new session name (name@base) · / search"
 	}
-	return ""
+	return d.input, ""
 }
 
 // The keys that apply now, below the input line.
 func (d *dashboard) hint() string {
 	switch d.prompt {
-	case namePrompt:
-		return "enter create | esc back"
 	case stopPrompt:
-		return "enter confirm | esc back"
+		return "type y to stop · esc cancel"
 	case removePrompt:
-		return d.removal.footer
+		if d.removal.refused != nil {
+			return "ctrl-d force · esc cancel"
+		}
+		return "type " + d.removal.w.Name + " to remove · ctrl-d force · esc cancel"
 	case failure:
 		return "enter/esc back to list"
 	}
 	return "? for shortcuts"
+}
+
+// The block above the input line: a prompt's question, or a failure.
+func (d *dashboard) notes() []note {
+	switch d.prompt {
+	case stopPrompt:
+		return []note{{titleTone, "Stop Pi in " + d.stopping.label()},
+			{detailTone, tilde(d.stopping.Path) + " · branch and worktree kept"}}
+	case removePrompt:
+		r := d.removal
+		title := "Remove " + r.w.Name
+		if r.stopPane != "" {
+			title = "Stop Pi and remove " + r.w.Name
+		}
+		notes := []note{{titleTone, title}, {detailTone, tilde(r.w.Path) + " · branch " + r.w.Name}}
+		if r.refused != nil {
+			notes = append(notes, note{cautionTone, "✗ safe removal refused: " + r.refused.Error()})
+		}
+		if len(r.force) > 0 {
+			notes = append(notes, note{dangerTone, "⚠ force: " + strings.Join(r.force, " · ")})
+		}
+		return notes
+	case failure:
+		return d.failed
+	}
+	return nil
+}
+
+// A path with the home directory as ~.
+func tilde(path string) string {
+	if home, err := os.UserHomeDir(); err == nil && within(path, home) {
+		return "~" + path[len(home):]
+	}
+	return path
+}
+
+// What an action acts on, as the list names it.
+func (d *dashboard) label(e effect) string {
+	if e.kind == "new" {
+		name, _, _ := strings.Cut(e.target, "@")
+		return name
+	}
+	if e.removal.w.Name != "" {
+		return e.removal.w.Name
+	}
+	for _, r := range d.rows {
+		if r.ID == e.target {
+			return r.Name
+		}
+	}
+	return e.target
 }
 
 // Starts a discovery unless one is running; an explicit refresh then follows
@@ -374,10 +476,19 @@ func (d *dashboard) refresh(check bool) effect {
 	return effect{kind: "rows", scope: d.scope, check: check}
 }
 
+// Every second the status line may lapse, and a shown dashboard refreshes.
+func (d *dashboard) tick(now time.Time) effect {
+	if now.After(d.statusUntil) {
+		d.status = ""
+	}
+	return d.refresh(true)
+}
+
 // Applies a key or a result, and says what to do next.
 func (d *dashboard) update(msg any) effect {
 	switch msg := msg.(type) {
 	case key:
+		d.status = ""
 		e := d.key(msg)
 		// Discovery reconciles locks, so an action waits for it to finish.
 		if e.suspends() && d.loading {
@@ -410,36 +521,60 @@ func (d *dashboard) update(msg any) effect {
 		}
 	case askResult:
 		if msg.err != nil {
-			d.fail("pimux: " + msg.err.Error() + "\n")
+			kind := "stop"
+			if msg.kind == removePrompt {
+				kind = "remove"
+			}
+			d.fail(effect{kind: kind, target: msg.target}, msg.err, "")
 			return effect{}
 		}
-		d.open(msg.kind, msg.question)
-		d.target, d.removal = msg.target, msg.removal
-		if msg.kind == removePrompt {
-			d.question = msg.removal.question + "\n" + msg.removal.force
-		}
+		d.open(msg.kind)
+		d.stopping, d.removal = msg.pane, msg.removal
 	case doneResult:
 		if msg.dir != "" {
 			d.a.dir = msg.dir
 		}
 		if msg.err != nil || msg.result == closeWithWarning {
-			d.fail(msg.output)
+			d.fail(msg.action, msg.err, msg.output)
 			if msg.err == nil {
 				d.navigation = msg.navigation
 			}
+		} else {
+			d.status = "✓ " + actionVerbs[msg.action.kind][1] + " " + d.label(msg.action)
+			d.statusUntil = time.Now().Add(4 * time.Second)
 		}
 		return d.refresh(false)
 	}
 	return effect{}
 }
 
-func (d *dashboard) open(kind promptKind, question string) {
-	d.prompt, d.question, d.input, d.help = kind, question, "", false
+func (d *dashboard) open(kind promptKind) {
+	d.prompt, d.input, d.help = kind, "", false
 }
 
-func (d *dashboard) fail(output string) {
-	d.open(failure, "")
-	d.output = output
+// Says what failed and why, or for a warning its own words, then the end of
+// the action's output.
+func (d *dashboard) fail(e effect, err error, output string) {
+	d.open(failure)
+	title, message := note{failTone, "✗ Could not " + actionVerbs[e.kind][0] + " " + d.label(e)}, ""
+	if err != nil {
+		message = err.Error()
+	} else {
+		title = note{cautionTone, "⚠ " + actionVerbs[e.kind][1] + " " + d.label(e) + " with a warning"}
+	}
+	var tail []note
+	for _, line := range strings.Split(output, "\n") {
+		// Keep only what a carriage return (git progress) left on screen.
+		line = strings.TrimRight(line[strings.LastIndex(line, "\r")+1:], " \t")
+		if text, ok := strings.CutPrefix(line, "pimux: "); ok {
+			if err == nil {
+				message = text
+			}
+		} else if line != "" && !strings.Contains(message, line) {
+			tail = append(tail, note{detailTone, line})
+		}
+	}
+	d.failed = append([]note{title, {plainTone, message}}, tail[max(len(tail)-4, 0):]...)
 }
 
 func (d *dashboard) key(k key) effect {
@@ -451,7 +586,7 @@ func (d *dashboard) key(k key) effect {
 		return d.listKey(k)
 	case failure:
 		if k.name == "enter" || k.name == "esc" {
-			d.open(noPrompt, "")
+			d.open(noPrompt)
 			if target := d.navigation; target != "" {
 				d.navigation = ""
 				return effect{kind: "switch", target: target}
@@ -461,23 +596,18 @@ func (d *dashboard) key(k key) effect {
 	}
 	switch k.name {
 	case "esc":
-		d.open(noPrompt, "")
+		d.open(noPrompt)
 	case "ctrl+d":
 		if d.prompt == removePrompt {
-			d.open(noPrompt, "")
+			d.open(noPrompt)
 			return effect{kind: "remove", removal: d.removal, force: true}
 		}
 	case "enter":
 		kind, input := d.prompt, d.input
-		if kind == namePrompt && input == "" {
-			return effect{}
-		}
-		d.open(noPrompt, "")
+		d.open(noPrompt)
 		switch {
-		case kind == namePrompt:
-			return effect{kind: "new", target: input}
 		case kind == stopPrompt && (input == "y" || input == "Y"):
-			return effect{kind: "stop", target: d.target}
+			return effect{kind: "stop", target: d.stopping.ID}
 		case kind == removePrompt && input == d.removal.w.Name:
 			return effect{kind: "remove", removal: d.removal}
 		}
@@ -487,16 +617,29 @@ func (d *dashboard) key(k key) effect {
 	return effect{}
 }
 
+// The input names a new session; from an empty input, / searches instead.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
 	case "esc":
-		if d.help {
+		switch {
+		case d.help:
 			d.help = false
-			return effect{}
+		case d.search:
+			d.endSearch()
+		case d.input != "":
+			d.input = ""
+		default:
+			return effect{kind: "last"}
 		}
-		return effect{kind: "last"}
-	case "enter", "ctrl+o", "ctrl+x", "ctrl+d":
+		return effect{}
+	case "enter":
+		if name := d.input; name != "" {
+			d.input = ""
+			return effect{kind: "new", target: name}
+		}
+		fallthrough
+	case "ctrl+o", "ctrl+x", "ctrl+d":
 		if !selected {
 			return effect{}
 		}
@@ -509,7 +652,8 @@ func (d *dashboard) listKey(k key) effect {
 		}
 		return effect{kind: kind, target: r.ID}
 	case "ctrl+n":
-		d.open(namePrompt, "Session name")
+		d.input = ""
+		d.endSearch()
 	case "ctrl+p":
 		if d.scope == "" {
 			return effect{kind: "scope"}
@@ -523,17 +667,30 @@ func (d *dashboard) listKey(k key) effect {
 	case "down", "ctrl+j":
 		d.move(1)
 	default:
-		if k.text == "?" && d.filter == "" {
+		blank := !d.search && d.input == ""
+		switch {
+		case blank && k.text == "?":
 			d.help = !d.help
-			return effect{}
+		case blank && k.text == "/":
+			d.search = true
+		case d.search && d.filter == "" && k.name == "backspace":
+			d.endSearch()
+		case d.search:
+			d.filter = edit(d.filter, k)
+			d.track()
+		default:
+			d.input = edit(d.input, k)
 		}
-		d.filter = edit(d.filter, k)
-		d.track()
 	}
 	return effect{}
 }
 
-// Line editing for the filter and the prompts.
+func (d *dashboard) endSearch() {
+	d.search, d.filter = false, ""
+	d.track()
+}
+
+// Line editing for the name, the search and the prompts.
 func edit(s string, k key) string {
 	switch k.name {
 	case "backspace":
@@ -569,8 +726,8 @@ func (a app) query(e effect) any {
 		main, err := a.mainWorktree(a.dir)
 		return scopeResult{main, err}
 	case "ask-stop":
-		question, err := a.stopQuestion(e.target)
-		return askResult{kind: stopPrompt, target: e.target, question: question, err: err}
+		p, err := a.stopTarget(e.target)
+		return askResult{kind: stopPrompt, target: e.target, pane: p, err: err}
 	case "ask-remove":
 		r, err := a.prepareRemoval(e.target)
 		return askResult{kind: removePrompt, target: e.target, removal: r, err: err}
@@ -607,5 +764,5 @@ func (a app) perform(e effect) doneResult {
 	if err != nil {
 		fmt.Fprintln(a.errOut, "pimux:", err)
 	}
-	return doneResult{result, err, captured.String(), a.dir, a.navigation}
+	return doneResult{e, result, err, captured.String(), a.dir, a.navigation}
 }
