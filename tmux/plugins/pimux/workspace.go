@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -48,11 +49,50 @@ func within(path, root string) bool {
 // Session associations survive cd, renaming and Pi exiting to a shell.
 func workspaceInUse(path string, panes []pane, except string) bool {
 	for _, p := range panes {
-		if !p.Sidebar && p.ID != except && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path)) {
+		if p.ID != except && usesWorkspace(p, path) {
 			return true
 		}
 	}
 	return false
+}
+
+func usesWorkspace(p pane, path string) bool {
+	return !p.Sidebar && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path))
+}
+
+// The removal prompt's force line says exactly what ctrl-d destroys beyond
+// the workspace and branch, leaving out what does not apply.
+func forceSummary(stopsPi bool, state agentState, panes, commits, files int) string {
+	var parts, discards []string
+	if stopsPi {
+		if state == "" {
+			state = "idle"
+		}
+		parts = append(parts, "stops Pi ("+string(state)+")")
+	}
+	if panes > 0 {
+		parts = append(parts, "closes "+plural(panes, "pane"))
+	}
+	if commits > 0 {
+		discards = append(discards, plural(commits, "unmerged commit"))
+	}
+	if files > 0 {
+		discards = append(discards, plural(files, "changed file"))
+	}
+	if len(discards) > 0 {
+		parts = append(parts, "discards "+strings.Join(discards, " and "))
+	}
+	if len(parts) == 0 {
+		return "ctrl-d to force"
+	}
+	return "ctrl-d to force: " + strings.Join(parts, ", ")
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return strconv.Itoa(n) + " " + noun + "s"
 }
 
 // Managed worktrees live inside the main checkout, which keeps a project in

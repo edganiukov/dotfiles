@@ -17,7 +17,7 @@ so a heading would look selected along with the row under it.
 | Ctrl-N | Create a new session, even when the list is empty or the filter has no matches |
 | Ctrl-O | Open a shell window in the selected agent's worktree |
 | Ctrl-X | Stop the selected Pi pane, after confirmation |
-| Ctrl-D | Remove the selected workspace and branch; also stop Pi if it is done, after safety checks and confirmation |
+| Ctrl-D | Remove the selected workspace and branch; also stop Pi if it is done, after safety checks and confirmation. Ctrl-D again in the confirmation forces removal |
 | Ctrl-P | Narrow the list to the invoking pane's project, or widen it again |
 | Ctrl-R | Refresh immediately |
 | Esc | Close the popup; from any prompt, go back to the list instead |
@@ -42,7 +42,7 @@ tmux's own activity clock would not do: it ticks on any output, including
 pi's spinner. Sessions started before this stamp existed show no age.
 A stopped workspace has no live state, so it is dated by its branch's last
 commit instead, which shows how stale the branch is. Its status column says
-whether **Ctrl-D** would take it: `merged` when the branch is merged into the
+whether **Ctrl-D** would take it without force: `merged` when the branch is merged into the
 main checkout and the worktree is clean, otherwise `in use`, `locked`,
 `changes` or `unmerged` for the check that would refuse. A pimux-created tmux
 session without a running Pi shows `session` in the stopped group; Enter
@@ -235,7 +235,7 @@ the bare pane id.
 
 Ctrl-D removes a stopped workspace, or stops a **done** Pi pane and removes
 its workspace in one confirmed action. You do not need to use Ctrl-X first.
-The confirmation explicitly says when Pi will be stopped. Removal is refused if:
+The confirmation explicitly says when Pi will be stopped. Safe removal is refused if:
 
 - The selected Pi pane is not `done` (including busy, waiting, or idle).
 - Any other tmux pane is in the workspace or a subdirectory, including shells.
@@ -249,9 +249,43 @@ The confirmation explicitly says when Pi will be stopped. Removal is refused if:
 
 Type the workspace name to confirm. State and safety checks run again before
 stopping Pi, so an agent that resumes work while the prompt is open is left
-running. Git removal/deletion never uses force, and worktree locks are respected.
+running. Typing the name never uses force, and worktree locks are respected.
 If Git fails after Pi has stopped, a shell in the main repo remains so the error
 can be shown. Separately stored Pi conversation history is not deleted.
+
+When safe removal is refused, the confirmation still opens for a managed
+workspace and shows the reason; typing the name still only tries safe removal.
+The prompt's last line says exactly what force would destroy, leaving out what
+does not apply, e.g. `ctrl-d to force: stops Pi (busy), closes 2 panes,
+discards 2 unmerged commits and 5 changed files`. **Ctrl-D** again forces
+removal at once, without typing the name; Esc goes back. Force overrides the
+checks above:
+
+- Pi is stopped in any state.
+- Associated pimux sessions are closed, including extra shell windows, and so
+  is any other pane inside the workspace, even in unrelated sessions. The
+  sidebar is never closed by it.
+- Uncommitted, untracked and ignored files are discarded (a clone's ignored
+  dependencies go to clove's trash with it), and unmerged commits are dropped.
+
+Force still refuses a lock pimux does not own (a user's or another tmux
+server's; the prompt then does not open), a workspace off the managed
+convention, and Pi panes outside a managed workspace. Right before acting it
+resolves the workspace and checks the lock again, then respawns every affected
+pane as a shell in the main checkout, which stops Pi and anything else using
+the files. It releases pimux's own lock and removes the workspace:
+
+- `git`: `git worktree remove --force <path>`, then `git branch -D <name>`.
+- `worktrunk`: `wt remove --foreground --no-delete-branch --force <name>`, then
+  `git branch -D <name>`. worktrunk saves the uncommitted changes to
+  `refs/wt-backup/<branch>`.
+- A clove clone: `clove rm --force --keep-branch -- <name>`, then
+  `git branch -D <name>`. The clone goes to clove's trash; `clove restore`
+  brings it back.
+
+Only then are the panes closed, so the popup or sidebar finishes even when its
+own session is one of them. If removal fails, the shells stay in the main repo,
+the lock is restored and the error is shown.
 
 Pimux locks worktrees with `git worktree lock` while they are in use. This
 also blocks ordinary `git worktree remove`, not just Ctrl-D. The Pi extension
@@ -263,7 +297,7 @@ Confirmed done-pane removal releases pimux's own lock only after the safety
 checks and stopping Pi, and restores it if cleanup fails. If a session is
 closed outside pimux, its lock remains conservatively in place until the
 next list refresh or confirmed removal. Close a non-Pi managed tmux session
-before removing its workspace. Locks are an accidental-deletion guard, not
+before removing its workspace, or force removal. Locks are an accidental-deletion guard, not
 a security boundary: deliberate unlocking, forced removal or `rm -rf` can
 bypass them.
 

@@ -84,7 +84,8 @@ if command == "switch":
     base, path = args[args.index("--base") + 1], args[args.index("--path") + 1]
     subprocess.check_call(["git", "-C", directory, "worktree", "add", "-q", "-b", name, path, base])
 elif command == "remove":
-    subprocess.check_call(["git", "-C", directory, "worktree", "remove",
+    force = ["--force"] if "--force" in args else []
+    subprocess.check_call(["git", "-C", directory, "worktree", "remove", *force,
                            str(Path(directory) / ".worktrees" / name)])
 ''')
         # Never the real clove: a clone is a worktree at clones/<name>/<repo>, locked as clove does.
@@ -112,8 +113,9 @@ if args[0] == "new":
                            f"clove clone: remove it with `clove rm {name}`", str(path)])
     print(json.dumps({"name": name, "path": str(path), "branch": name}))
 elif args[0] == "rm":
+    force = ["--force"] if "--force" in args else []
     subprocess.check_call(["git", "-C", str(main), "worktree", "unlock", str(path)])
-    subprocess.check_call(["git", "-C", str(main), "worktree", "remove", "--force", str(path)])
+    subprocess.check_call(["git", "-C", str(main), "worktree", "remove", *force, str(path)])
 ''')
         self.executable("fzf", '''#!/usr/bin/env python3
 import json, os, sys
@@ -132,6 +134,11 @@ if "--disabled" in sys.argv:
     if os.environ.get("NEW_CANCEL"):
         sys.exit(130)
     print(os.environ["NEW_NAME"])
+    # Like real fzf, an --expect key follows the query and returns 1 on the empty list.
+    key = os.environ.get("PROMPT_KEY")
+    if key and "--expect=" + key in sys.argv:
+        print(key)
+        sys.exit(1)
     sys.exit(0)
 rows = sys.stdin.read()
 (root / "rows").write_text(rows)
@@ -971,6 +978,22 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
         self.wait_until(lambda: not list(self.root.glob("pimux-list.*")), "sidebar snapshot leaked")
 
+    def test_real_sidebar_double_ctrl_d_forces_removal_of_its_own_session(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.commit("unfinished", cwd=self.worktree("task"))
+        sidebar = self.open_test_sidebar(pane, real=True)
+        self.tmux("send-keys", "-t", sidebar, "C-d")
+        self.wait_until(lambda: "ctrl-d to force" in self.sidebar_screen(sidebar), "force line did not appear")
+        self.assertTrue(self.worktree("task").exists())
+        self.tmux("send-keys", "-t", sidebar, "C-d")
+        def session_closed():
+            return subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=task"], capture_output=True).returncode != 0
+        self.wait_until(session_closed, "forced removal kept the session alive")
+        self.assertFalse(self.worktree("task").exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.wait_until(lambda: not list(self.root.glob("pimux-list.*")), "sidebar snapshot leaked")
+
     def test_real_sidebar_survives_source_removal_and_uses_main_checkout(self):
         pane = self.create_task()
         self.tmux("rename-session", "-t", "=task", "manual")
@@ -1513,7 +1536,7 @@ sys.exit(130)
         self.assertGreater(len(lines), 1, "long question was not folded")
         self.assertLessEqual(max(len(l) for l in lines), 40 - 4)
         self.assertEqual(" ".join(" ".join(lines).split()),
-                         f"Remove {workspace} and branch task? Type task to confirm:")
+                         f"Remove {workspace} and branch task? Type task to confirm: ctrl-d to force")
         # The input row has its own short prompt, so typing is on a new line.
         self.assertEqual((self.root / "raw-prompt").read_text(), "> ")
 
@@ -1797,12 +1820,26 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
 
     def test_remove_done_from_its_own_popup_finishes_before_session_closes(self):
         pane = self.create_task()
-        workspace = self.worktree("task")
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        self.remove_from_own_popup(KEY="ctrl-d", PICK=pane, NEW_NAME="task", KEY_ONCE="1")
+
+    def test_force_remove_from_its_own_popup_finishes_before_session_closes(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.make_unsafe(self.worktree("task"))
+        # Closed after the popup's own session, in the same tmux command list.
+        self.tmux("new-session", "-d", "-s", "unrelated", "-c", str(self.worktree("task")), "sleep", "600")
+        self.remove_from_own_popup(KEY="ctrl-d", PICK=pane, NEW_NAME="", PROMPT_KEY="ctrl-d", KEY_ONCE="1")
+        self.assertNotEqual(subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=unrelated"],
+                                           capture_output=True).returncode, 0)
+        self.assertEqual(self.registered(), {})
+
+    def remove_from_own_popup(self, **keys):
+        workspace = self.worktree("task")
         # Exercise even the last session on the server. A plain kill-pane
         # would close the popup and terminate the action before Git cleanup.
         self.tmux("kill-session", "-t", "origin")
-        for key, value in (("KEY", "ctrl-d"), ("PICK", pane), ("NEW_NAME", "task"), ("KEY_ONCE", "1")):
+        for key, value in keys.items():
             self.tmux("set-environment", "-g", key, value)
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
@@ -1952,6 +1989,144 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("branch has changed", result.stderr)
         self.assertTrue(workspace.exists())
+
+    def make_unsafe(self, workspace):
+        """Two unmerged commits, then a modified, an untracked and an ignored file."""
+        (workspace / "tracked").write_text("committed")
+        self.git("add", "tracked", cwd=workspace)
+        self.commit("one", cwd=workspace)
+        self.commit("two", cwd=workspace)
+        (workspace / "tracked").write_text("modified")
+        (workspace / "untracked").write_text("new")
+        with open(self.exclude_file(), "a") as f:
+            f.write("*.log\n")
+        (workspace / "debug.log").write_text("ignored")
+
+    def test_force_remove_closes_every_pane_and_discards_work(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.make_unsafe(workspace)
+        # A shell window of the task session elsewhere, and an unrelated
+        # session's pane cd'd into the workspace.
+        self.tmux("new-window", "-d", "-t", "=task:", "-c", str(self.root), "sleep", "600")
+        (workspace / "nested").mkdir()
+        self.tmux("new-window", "-d", "-t", "origin:", "-c", str(workspace / "nested"), "sleep", "600")
+        result = self.run_script("pimux-list.sh", PICK=pane, KEY="ctrl-d", KEY_ONCE="1", PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ctrl-d to force: stops Pi (busy), closes 2 panes, "
+                      "discards 2 unmerged commits and 3 changed files", self.prompts()[-1])
+        self.assertFalse(workspace.exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}"), "origin")
+        self.assertEqual(self.tmux("list-panes", "-a", "-F", "#{pane_id}"), "%0")
+        self.assertEqual(self.registered(), {})
+        # Back to the (now empty) list after removal, then Esc closed it.
+        self.assertEqual((self.root / "picker-count").read_text(), "2")
+
+    def test_force_line_appears_when_safe_removal_is_refused(self):
+        workspace = self.stopped_task()
+        self.commit("unfinished", cwd=workspace)
+        result = self.action("remove", workspace, NEW_CANCEL="1")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.prompts()[-1], f"Remove {workspace} and branch task? Safe removal is refused: "
+                         "workspace has commits not merged into the main checkout's HEAD. "
+                         "ctrl-d to force: discards 1 unmerged commit")
+        self.assertEqual(self.footers()[-1], "ctrl-d force | esc back")
+        self.assertTrue(workspace.exists())
+        # A removable workspace keeps the typed confirmation; ctrl-d skips it.
+        self.git("merge", "-q", "task")
+        self.action("remove", workspace, NEW_CANCEL="1")
+        self.assertEqual(self.prompts()[-1], f"Remove {workspace} and branch task? Type task to confirm: "
+                                             "ctrl-d to force")
+        self.assertEqual(self.footers()[-1], "type the name | ctrl-d force | esc back")
+        result = self.action("remove", workspace, PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertFalse(workspace.exists())
+
+    def test_typing_the_name_never_forces(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.make_unsafe(workspace)
+        shell = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=task:", "sleep", "600")
+        for state, reason in (("busy", "not done"), ("done", "in use")):
+            with self.subTest(state=state):
+                self.tmux("set-option", "-p", "-t", pane, "@agent_state", state)
+                result = self.action("remove", pane, "task")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("ctrl-d to force", self.prompts()[-1])
+                self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@agent_name"), "pi")
+                self.assertIn(shell, self.tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines())
+                self.assertEqual((workspace / "untracked").read_text(), "new")
+                self.assertEqual((workspace / "debug.log").read_text(), "ignored")
+                self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
+                self.assertIn(str(workspace), self.registered())
+                self.assert_git_removal_blocked(workspace)
+
+    def test_force_never_clears_a_lock_pimux_does_not_own(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.commit("unfinished", cwd=workspace)
+        self.git("worktree", "unlock", str(workspace))
+        prompts = len(self.prompts())
+        for lock in ((), ("--reason", "pimux: /other/socket")):  # a user's, another server's
+            with self.subTest(lock=lock):
+                self.git("worktree", "lock", *lock, str(workspace))
+                result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+                self.git("worktree", "unlock", str(workspace))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("locked", result.stderr)
+                self.assertEqual(len(self.prompts()), prompts)  # Force could not override it either.
+        # A foreign lock taken while the prompt is open stops force before it acts.
+        self.executable("fzf", f'''#!/usr/bin/env python3
+import subprocess, sys
+subprocess.check_call(["git", "-C", {str(self.repo)!r}, "worktree", "lock", "--reason", "pimux: /other/socket",
+                       {str(workspace)!r}])
+print()
+print("ctrl-d")
+sys.exit(1)
+''')
+        result = self.action("remove", pane)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("locked", result.stderr)
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@agent_state"), "busy")
+        self.assertIn(pane, self.listed_ids())
+        self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
+        self.assertIn("locked pimux: /other/socket", self.git("worktree", "list", "--porcelain"))
+
+    def test_force_remove_through_worktrunk(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "worktrunk")
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.make_unsafe(workspace)
+        result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "wt.log").read_text().splitlines()]
+        self.assertEqual(calls[-1], ["-C", str(self.repo), "remove", "--foreground", "--no-delete-branch",
+                                     "--force", "task"])
+        self.assertFalse(workspace.exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}"), "origin")
+
+    def test_force_remove_through_clove(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "clove")
+        result = self.run_script("pimux-new.sh", "task", CLOVE_MANAGED="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for_pi()
+        pane = self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")
+        clone = self.root / "clones" / "task" / self.repo.name
+        self.make_unsafe(clone)
+        result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        # The clone's ignored files are its dependencies, kept in clove's trash.
+        self.assertIn("discards 2 unmerged commits and 2 changed files", self.prompts()[-1])
+        self.assertEqual(self.clove_calls()[-1], ["-C", str(self.repo), "rm", "--force", "--keep-branch", "--", "task"])
+        self.assertFalse(clone.exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+        self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}"), "origin")
 
     def test_picker_refreshes_and_tracks_stable_row_ids(self):
         self.run_script("pimux-list.sh")

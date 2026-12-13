@@ -675,12 +675,8 @@ func (a *app) checkWorkspace(w workspace, except string) error {
 	if workspaceInUse(w.Path, panes, except) {
 		return fmt.Errorf("workspace is in use; stop Pi and close its tmux session and shell windows first")
 	}
-	tree, err := a.workspaceLock(w)
-	if err != nil {
+	if err := a.checkLock(w); err != nil {
 		return err
-	}
-	if tree.Locked && tree.LockReason != a.lockReason() && !w.Clone {
-		return fmt.Errorf("workspace is locked: %s", tree.LockReason)
 	}
 	changes, err := a.git(w.Path, w.statusArgs()...)
 	if err != nil {
@@ -693,6 +689,77 @@ func (a *app) checkWorkspace(w workspace, except string) error {
 		return fmt.Errorf("workspace has commits not merged into the main checkout's HEAD")
 	}
 	return nil
+}
+
+// Neither safe nor forced removal clears a user's lock or another tmux
+// server's. clove keeps every clone locked, so its lock does not count.
+func (a *app) checkLock(w workspace) error {
+	tree, err := a.workspaceLock(w)
+	if err != nil {
+		return err
+	}
+	if tree.Locked && tree.LockReason != a.lockReason() && !w.Clone {
+		return fmt.Errorf("workspace is locked: %s", tree.LockReason)
+	}
+	return nil
+}
+
+// Every pane a forced removal closes: in the workspace, in a session
+// associated with it, or Pi registered there. The UI pane is never one.
+func (a *app) workspacePanes(w workspace) ([]string, error) {
+	panes, err := a.panes()
+	if err != nil {
+		return nil, fmt.Errorf("could not check active tmux panes: %w", err)
+	}
+	var ids []string
+	for _, p := range panes {
+		if usesWorkspace(p, w.Path) {
+			ids = append(ids, p.ID)
+		}
+	}
+	return ids, nil
+}
+
+// Says exactly what ctrl-d in the removal prompt would destroy.
+func (a *app) forceLine(w workspace, stopPane string, state agentState) (string, error) {
+	panes, err := a.workspacePanes(w)
+	if err != nil {
+		return "", err
+	}
+	others := 0
+	for _, id := range panes {
+		if id != stopPane {
+			others++
+		}
+	}
+	changes, err := a.git(w.Path, w.statusArgs()...)
+	if err != nil {
+		return "", fmt.Errorf("could not check workspace changes: %w", err)
+	}
+	files := 0
+	if changes != "" {
+		files = strings.Count(changes, "\n") + 1
+	}
+	unmerged, err := a.git(w.Main, "rev-list", "--count", "HEAD..refs/heads/"+w.Name)
+	if err != nil {
+		return "", err
+	}
+	commits, _ := strconv.Atoi(unmerged)
+	return forceSummary(stopPane != "", state, others, commits, files), nil
+}
+
+// Respawning a shell in dir stops Pi and anything else running in the
+// workspace, without closing a popup's session before cleanup finishes.
+func (a *app) moveOut(panes []string, dir string) error {
+	shell := a.option("default-shell", "/bin/sh")
+	var args []string
+	for _, id := range panes {
+		args = append(args, "respawn-pane", "-k", "-t", id, "-c", dir, "--", shell, ";")
+		for _, option := range []string{"@agent_name", "@agent_state", "@agent_session", "@agent_since", "@pimux_agent_workspace"} {
+			args = append(args, "set-option", "-pu", "-t", id, option, ";")
+		}
+	}
+	return a.run("tmux", args[:len(args)-1]...)
 }
 
 func (a *app) action(action, target string) (outcome, error) {
@@ -859,7 +926,7 @@ func (a *app) shell(target string) error {
 }
 
 func (a *app) remove(target string) (err error) {
-	path, stopPane, label := target, "", ""
+	path, stopPane, label, state := target, "", "", agentState("")
 	if strings.HasPrefix(target, "$") {
 		p, err := a.sessionInfo(target)
 		if err != nil {
@@ -872,25 +939,44 @@ func (a *app) remove(target string) (err error) {
 		if err != nil {
 			return err
 		}
-		path, stopPane, label = p.Path, p.ID, p.label()
+		path, stopPane, label, state = p.Path, p.ID, p.label(), p.State
 	}
 	w, err := a.workspaceInfo(path)
 	if err != nil {
 		return err
 	}
-	if err := a.checkRemovable(w, stopPane); err != nil {
+	// Force cannot override a lock pimux does not own either: nothing to offer.
+	if err := a.checkLock(w); err != nil {
+		return err
+	}
+	force, err := a.forceLine(w, stopPane, state)
+	if err != nil {
 		return err
 	}
 	question := "Remove "
 	if stopPane != "" {
 		question = "Stop Pi in " + label + ", then remove "
 	}
-	answer, err := a.ask(question+w.Path+" and branch "+w.Name+"? Type "+w.Name+" to confirm: ", "type the name | esc back")
+	question += w.Path + " and branch " + w.Name + "?"
+	footer := "type the name | ctrl-d force | esc back"
+	if err := a.checkRemovable(w, stopPane); err != nil {
+		question += "\nSafe removal is refused: " + err.Error() + "."
+		footer = "ctrl-d force | esc back"
+	} else {
+		question += " Type " + w.Name + " to confirm:"
+	}
+	answer, err := a.ask(question+"\n"+force, footer, "--print-query", "--expect=ctrl-d")
 	if errors.Is(err, Err) {
 		return nil
 	}
-	if err != nil || answer != w.Name {
+	if err != nil {
 		return err
+	}
+	// ctrl-d prints its name on a line after the query, which a typed query cannot do.
+	answer, key, _ := strings.Cut(answer, "\n")
+	forced := key == "ctrl-d"
+	if !forced && answer != w.Name {
+		return nil
 	}
 	// Re-resolve branch conventions and recheck state, other panes and files
 	// after confirmation, before stopping anything or deleting any data.
@@ -898,27 +984,38 @@ func (a *app) remove(target string) (err error) {
 	if err != nil {
 		return err
 	}
-	if err := a.checkRemovable(w, stopPane); err != nil {
-		return err
+	var panes []string
+	if forced {
+		// Force overrides every other check and takes every pane using the workspace.
+		if err := a.checkLock(w); err != nil {
+			return err
+		}
+		if panes, err = a.workspacePanes(w); err != nil {
+			return err
+		}
+	} else {
+		if err := a.checkRemovable(w, stopPane); err != nil {
+			return err
+		}
+		if stopPane != "" {
+			panes = []string{stopPane}
+		}
 	}
 	// Do not start subsequent subprocesses inside a deleted directory. Keep
 	// the caller's cwd for unrelated removals (and hence Ctrl-N's project).
 	if within(a.dir, w.Path) {
 		a.dir = w.Main
 	}
-	if stopPane != "" {
-		// Keep the pane until Git finishes: deleting the popup's own last pane
-		// would terminate the action mid-delete. Failure leaves a usable shell.
-		if err := a.run("tmux", "respawn-pane", "-k", "-t", stopPane, "-c", w.Main, "--", a.option("default-shell", "/bin/sh"), ";",
-			"set-option", "-pu", "-t", stopPane, "@agent_name", ";",
-			"set-option", "-pu", "-t", stopPane, "@agent_state", ";",
-			"set-option", "-pu", "-t", stopPane, "@agent_session", ";",
-			"set-option", "-pu", "-t", stopPane, "@agent_since", ";",
-			"set-option", "-pu", "-t", stopPane, "@pimux_agent_workspace"); err != nil {
+	if len(panes) > 0 {
+		// Keep the panes until Git finishes: deleting the popup's own last pane
+		// would terminate the action mid-delete. Failure leaves usable shells.
+		if err := a.moveOut(panes, w.Main); err != nil {
 			return err
 		}
-		if err := a.checkWorkspace(w, stopPane); err != nil {
-			return err
+		if !forced {
+			if err := a.checkWorkspace(w, stopPane); err != nil {
+				return err
+			}
 		}
 	}
 	if err := a.setWorkspaceLock(w, false); err != nil {
@@ -938,15 +1035,20 @@ func (a *app) remove(target string) (err error) {
 			}
 		}
 	}()
-	if err := a.deleteWorkspace(w); err != nil {
+	if err := a.deleteWorkspace(w, forced); err != nil {
 		return err
 	}
 	// The workspace is gone either way; a stale entry is pruned by the next list.
 	_ = updateRegistry(nil, []string{w.Path})
-	if stopPane != "" {
-		return a.run("tmux", "kill-pane", "-t", stopPane)
+	if len(panes) == 0 {
+		return nil
 	}
-	return nil
+	// One command list: tmux finishes it even after closing the popup's own session.
+	var args []string
+	for _, id := range panes {
+		args = append(args, "kill-pane", "-t", id, ";")
+	}
+	return a.run("tmux", args[:len(args)-1]...)
 }
 
 func (a *app) newSession() (outcome, error) {
@@ -1084,30 +1186,47 @@ func (a *app) addWorktree(w workspace, base, commit, tool string) (outcome, erro
 	return result, nil
 }
 
-// Nothing is forced: the tools refuse changes, and branch -d refuses unmerged commits.
+// Unless forced, nothing is: the tools refuse changes, and branch -d refuses unmerged commits.
 // clove and worktrunk keep the branch so the same merge check decides its deletion.
-func (a *app) deleteWorkspace(w workspace) error {
-	if err := a.removeWorktree(w); err != nil {
+func (a *app) deleteWorkspace(w workspace, force bool) error {
+	if err := a.removeWorktree(w, force); err != nil {
 		return err
+	}
+	if force {
+		return a.runGit(w.Main, "branch", "-D", w.Name)
 	}
 
 	return a.runGit(w.Main, "branch", "-d", w.Name)
 }
 
 // A clone is always removed by clove; other workspaces by the configured tool.
-func (a *app) removeWorktree(w workspace) error {
+// Forced, worktrunk backs changes up to refs/wt-backup/<branch> and clove
+// moves the clone to its trash; git discards them.
+func (a *app) removeWorktree(w workspace, force bool) error {
 	if w.Clone {
-		return a.run("clove", "-C", w.Main, "rm", "--keep-branch", "--", w.Name)
+		args := []string{"-C", w.Main, "rm"}
+		if force {
+			args = append(args, "--force")
+		}
+		return a.run("clove", append(args, "--keep-branch", "--", w.Name)...)
 	}
 	tool, err := a.worktreeTool()
 	if err != nil {
 		return err
 	}
 	if tool == "worktrunk" {
-		return a.run("wt", "-C", w.Main, "remove", "--foreground", "--no-delete-branch", w.Name)
+		args := []string{"-C", w.Main, "remove", "--foreground", "--no-delete-branch"}
+		if force {
+			args = append(args, "--force")
+		}
+		return a.run("wt", append(args, w.Name)...)
+	}
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
 	}
 
-	return a.runGit(w.Main, "worktree", "remove", w.Path)
+	return a.runGit(w.Main, append(args, w.Path)...)
 }
 
 func (a *app) createSession(query string) (outcome, error) {
@@ -1167,7 +1286,7 @@ func (a *app) createSession(query string) (outcome, error) {
 		// Fail closed rather than rolling its worktree out from under it.
 		if panes, queryErr := a.panes(); queryErr == nil && !workspaceInUse(w.Path, panes, "") {
 			if unlock := a.setWorkspaceLock(w, false); unlock == nil {
-				_ = a.deleteWorkspace(w)
+				_ = a.deleteWorkspace(w, false)
 			}
 		}
 		return backToList, fmt.Errorf("could not create tmux session: %s: %w", name, err)
@@ -1434,15 +1553,18 @@ func (a *app) prompt(options []string) (string, error) {
 	cmd := a.command("fzf", args...)
 	cmd.Stderr = a.errOut
 	out, err := cmd.Output() // nil stdin is /dev/null; fzf reads keys from /dev/tty
-	if exitCode(err) == 130 {
+	// An --expect key on the empty list returns 1 but still prints its name.
+	if exitCode(err) == 1 {
+		err = nil
+	} else if exitCode(err) == 130 {
 		return "", Err
 	}
 	return strings.TrimRight(string(out), "\r\n"), err
 }
 
-func (a *app) ask(question, footer string) (string, error) {
-	return a.prompt([]string{"--header=" + wrap(question, a.terminalWidth()-4),
-		"--prompt=> ", "--footer=" + footer, "--bind=enter:accept-or-print-query"})
+func (a *app) ask(question, footer string, options ...string) (string, error) {
+	return a.prompt(append([]string{"--header=" + wrap(question, a.terminalWidth()-4),
+		"--prompt=> ", "--footer=" + footer, "--bind=enter:accept-or-print-query"}, options...))
 }
 
 // Reports whether the snapshot changed, so an unchanged list is never redrawn.

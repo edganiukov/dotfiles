@@ -90,6 +90,26 @@ func TestWorkspaceInUse(t *testing.T) {
 	}
 }
 
+func TestForceSummary(t *testing.T) {
+	for _, tc := range []struct {
+		stopsPi               bool
+		state                 agentState
+		panes, commits, files int
+		want                  string
+	}{
+		{false, "", 0, 0, 0, "ctrl-d to force"},
+		{true, busy, 2, 2, 5, "ctrl-d to force: stops Pi (busy), closes 2 panes, discards 2 unmerged commits and 5 changed files"},
+		{true, "", 0, 0, 0, "ctrl-d to force: stops Pi (idle)"},
+		{true, done, 0, 0, 1, "ctrl-d to force: stops Pi (done), discards 1 changed file"},
+		{false, "", 1, 1, 0, "ctrl-d to force: closes 1 pane, discards 1 unmerged commit"},
+		{false, wait, 0, 3, 0, "ctrl-d to force: discards 3 unmerged commits"},
+	} {
+		if got := forceSummary(tc.stopsPi, tc.state, tc.panes, tc.commits, tc.files); got != tc.want {
+			t.Errorf("forceSummary(%+v) = %q", tc, got)
+		}
+	}
+}
+
 func TestParsePane(t *testing.T) {
 	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", ""}, sep))
 	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" || p.Workspace != "/repo/.worktrees/task" {
