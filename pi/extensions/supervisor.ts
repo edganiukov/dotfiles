@@ -52,9 +52,11 @@ import {
 import {
 	Box,
 	type Component,
+	type Focusable,
 	fuzzyFilter,
 	Input,
 	Markdown,
+	matchesKey,
 	SelectList,
 	type SettingItem,
 	SettingsList,
@@ -142,19 +144,23 @@ interface StartDetails {
 
 // Details of a worker-report message, for its renderer.
 interface ReportDetails extends StartDetails {
+	// Resumed from the live view.
+	byUser?: boolean;
 	status: RunStatus;
 	turns: number;
 	cost: number;
 	report: string;
 }
 
-// One transcript item: a supervisor message (task, steer or resume), assistant text
-// (error = failed turn), a tool call or a tool result.
+// One transcript item: a message from the supervisor or the user (task, steer or resume),
+// assistant text (error = failed turn), a tool call or a tool result.
 interface Entry {
 	kind: "prompt" | "text" | "call" | "result";
 	text: string;
 	tool?: string;
 	error?: boolean;
+	// A prompt typed in the live view.
+	user?: boolean;
 }
 
 // What workers and monitors share, for the widget, the list and the live views.
@@ -179,6 +185,8 @@ interface WorkerRun extends Item {
 	status: RunStatus;
 	transcript: Entry[];
 	streaming: string;
+	// Messages typed in the live view that the worker has not seen yet.
+	pending: string[];
 	activity?: string;
 	// False when the worker can no longer take messages (it is finishing).
 	steer?: (message: string) => boolean;
@@ -352,10 +360,21 @@ function clean(text: string): string {
 		.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
 }
 
+// A tool call in one line, like pi's tool rows: `$ command`, `read path`, `grep /pattern/ in path`.
 function callPreview(name: string, args: any): string {
-	const main = args?.command ?? args?.path ?? args?.pattern;
-	const shown = typeof main === "string" ? main : JSON.stringify(args ?? {});
-	return clean(`${name} ${shown}`).replace(/\s+/g, " ").slice(0, 200);
+	const path = args?.path ?? ".";
+	const lines = typeof args?.content === "string" ? ` (${plural(args.content.replace(/\n$/, "").split("\n").length, "line")})` : "";
+	const shown: Record<string, string> = {
+		bash: `$ ${args?.command}`,
+		read: `read ${path}`,
+		edit: `edit ${path}`,
+		write: `write ${path}${lines}`,
+		grep: `grep /${args?.pattern}/ in ${path}`,
+		find: `find ${args?.pattern} in ${path}`,
+		ls: `ls ${path}`,
+	};
+	const text = Object.hasOwn(shown, name) ? shown[name] : `${name} ${JSON.stringify(args ?? {})}`;
+	return clean(text).replace(/\s+/g, " ").slice(0, 200);
 }
 
 function resultPreview(result: any): string {
@@ -377,11 +396,13 @@ function errorResult(result: { content: { type: string; text?: string }[] }, the
 	return new Text(theme.fg("error", result.content[0]?.type === "text" ? (result.content[0].text ?? "") : ""), 0, 0);
 }
 
-// Rows of a full-screen overlay; every line is padded so it fully covers the chat underneath.
-function overlay(theme: Theme, width: number, header: string, body: string[], page: number, hint: string) {
+// Rows of a full-screen overlay, with an input line above the hint if given; every line is
+// padded so it fully covers the chat underneath.
+function overlay(theme: Theme, width: number, header: string, body: string[], page: number, hint: string, input?: string) {
 	const rule = theme.fg("border", "─".repeat(Math.max(1, width - 2)));
 	const padding = Array<string>(Math.max(0, page - body.length)).fill("");
-	return [header, rule, ...body, ...padding, rule, theme.fg("dim", hint)].map((line) =>
+	const editor = input === undefined ? [] : [input, rule];
+	return [header, rule, ...body, ...padding, rule, ...editor, theme.fg("dim", hint)].map((line) =>
 		truncateToWidth(` ${line}`, width, "…", true),
 	);
 }
@@ -450,27 +471,33 @@ function monitorView(theme: Theme, mon: MonitorRun) {
 	};
 }
 
-// Live view content: a worker's transcript.
+// Live view content: a worker's transcript, styled like pi's chat.
 function workerView(theme: Theme, run: WorkerRun) {
 	let cache = new WeakMap<Entry, { width: number; lines: string[] }>();
 	const wrap = (text: string, columns: number) => (text ? wrapTextWithAnsi(text, Math.max(1, columns)) : []);
+	const markdown = (text: string, width: number) => new Markdown(text, 0, 0, getMarkdownTheme()).render(width);
 
 	const entryLines = (entry: Entry, width: number): string[] => {
 		const cached = cache.get(entry);
 		if (cached?.width === width) return cached.lines;
 		let lines: string[];
 		if (entry.kind === "prompt") {
-			lines = [theme.fg("muted", "Supervisor"), ...wrap(entry.text, width), ""];
+			const label = theme.fg("accent", theme.bold(entry.user ? "You" : "Supervisor"));
+			lines = ["", label, ...wrap(entry.text, width - 2), ""].map((line) =>
+				theme.bg("userMessageBg", truncateToWidth(` ${line}`, width, "", true)),
+			);
+			lines.push("");
 		} else if (entry.kind === "call") {
-			lines = wrap(`→ ${entry.text}`, width).map((line) => theme.fg("accent", line));
+			// The text starts with the tool name (bash: `$ command`, all in the title colour).
+			const title = entry.tool === "bash" ? entry.text : (entry.tool ?? "");
+			lines = wrap(theme.fg("toolTitle", theme.bold(title)) + theme.fg("accent", entry.text.slice(title.length)), width);
 		} else if (entry.kind === "result") {
-			lines = [
-				theme.fg(entry.error ? "error" : "muted", `  ${entry.error ? "✗" : "✓"} ${entry.tool}`),
-				...wrap(entry.text, width - 4).map((line) => theme.fg("dim", `    ${line}`)),
-				"",
-			];
+			const color = entry.error ? "error" : "toolOutput";
+			lines = [...wrap(entry.text, width - 2).map((line) => theme.fg(color, `  ${line}`)), ""];
+		} else if (entry.error) {
+			lines = [...wrap(entry.text, width).map((line) => theme.fg("error", line)), ""];
 		} else {
-			lines = [...wrap(entry.text, width).map((line) => (entry.error ? theme.fg("error", line) : line)), ""];
+			lines = [...markdown(entry.text, width), ""];
 		}
 		cache.set(entry, { width, lines });
 		return lines;
@@ -487,7 +514,8 @@ function workerView(theme: Theme, run: WorkerRun) {
 			].join(theme.fg("dim", " · ")),
 		body: (width: number) => [
 			...run.transcript.flatMap((entry) => entryLines(entry, width)),
-			...(run.streaming ? wrapTextWithAnsi(clean(run.streaming), width) : []),
+			...(run.streaming ? markdown(clean(run.streaming), width) : []),
+			...run.pending.flatMap((text) => wrap(theme.fg("muted", `You (queued): ${text}`), width)),
 		],
 		invalidate: () => {
 			cache = new WeakMap();
@@ -496,21 +524,34 @@ function workerView(theme: Theme, run: WorkerRun) {
 }
 
 // Full-screen scrollable view that follows the end of the body; leaving it leaves the
-// worker or monitor alone, x stops it.
+// worker or monitor alone, ctrl+x (or x for a monitor) stops it. A worker's view has an input
+// line: `send` steers or resumes the worker with the text and returns why it refused.
 function liveView(
 	tui: TUI,
 	theme: Theme,
 	keybindings: KeybindingsManager,
 	back: () => void,
 	item: WorkerRun | MonitorRun,
-): Component {
+	send: (text: string) => string | undefined,
+): Component & Focusable {
 	const view: { header(): string; body(width: number): string[]; invalidate?(): void } = isMonitor(item)
 		? monitorView(theme, item)
 		: workerView(theme, item);
+	const input = isMonitor(item) ? undefined : new Input();
+	let error: string | undefined;
 	let top = 0;
 	let follow = true;
 	let page = 1;
 	let maxTop = 0;
+
+	if (input) {
+		input.onSubmit = (value) => {
+			if (!value.trim()) return;
+			error = send(value.trim());
+			if (!error) input.setValue("");
+			follow = true;
+		};
+	}
 
 	const scroll = (delta: number) => {
 		top = Math.max(0, Math.min(maxTop, (follow ? maxTop : top) + delta));
@@ -520,22 +561,34 @@ function liveView(
 	return {
 		// PageUp/PageDown scroll this view instead of the fullscreen transcript.
 		capturesViewportInput: true,
+		// The input line shows the cursor.
+		get focused() {
+			return input?.focused ?? false;
+		},
+		set focused(value: boolean) {
+			if (input) input.focused = value;
+		},
 		render(width: number) {
 			const body = view.body(Math.max(1, width - 2));
-			page = pageSize(tui);
+			page = pageSize(tui) - (input ? 2 : 0);
 			maxTop = Math.max(0, body.length - page);
 			top = follow ? maxTop : Math.min(top, maxTop);
-			const what = isMonitor(item) ? "monitor" : "worker";
-			const hint = `↑↓ scroll · pgup/pgdn page · x stop ${what} · esc back · ${follow ? "following" : "scrolled"}`;
-			return overlay(theme, width, view.header(), body.slice(top, top + page), page, hint);
+			const keys = !input ? "x stop monitor" : isRunning(item) ? "enter steer · ctrl+x stop worker" : "enter resume";
+			const hint = error
+				? theme.fg("error", error)
+				: `↑↓ scroll · pgup/pgdn page · ${keys} · esc back · ${follow ? "following" : "scrolled"}`;
+			const line = input?.render(Math.max(1, width - 2))[0];
+			return overlay(theme, width, view.header(), body.slice(top, top + page), page, hint, line);
 		},
 		handleInput(data: string) {
+			error = undefined;
 			if (keybindings.matches(data, "tui.select.cancel")) return back();
-			if (data === "x") isRunning(item) && item.stop?.(true);
+			if (matchesKey(data, "ctrl+x") || (!input && data === "x")) isRunning(item) && item.stop?.(true);
 			else if (keybindings.matches(data, "tui.select.up")) scroll(-1);
 			else if (keybindings.matches(data, "tui.select.down")) scroll(1);
 			else if (keybindings.matches(data, "tui.select.pageUp")) scroll(-page);
 			else if (keybindings.matches(data, "tui.select.pageDown")) scroll(page);
+			else if (input) input.handleInput(data);
 			else return;
 			tui.requestRender();
 		},
@@ -658,15 +711,17 @@ export default function (pi: ExtensionAPI) {
 
 	// Full-screen list of this session's workers and monitors, newest first; Enter opens the selected one's live view.
 	function workerList(
+		ctx: ExtensionContext,
 		tui: TUI,
 		theme: Theme,
 		keybindings: KeybindingsManager,
 		done: () => void,
-	): Component & { dispose(): void } {
+	): Component & Focusable & { dispose(): void } {
 		// Reversed first so items started in the same millisecond still list newest first.
 		const shown = () => [...runs, ...monitors].reverse().sort((a, b) => b.start - a.start);
 		let selected = shown().find(isRunning) ?? shown()[0];
-		let view: Component | undefined;
+		let view: (Component & Focusable) | undefined;
+		let focused = false;
 		let top = 0;
 		// Keep elapsed times (and monitor log tails) moving while nothing else renders.
 		const timer = setInterval(() => [...runs, ...monitors].some(isRunning) && tui.requestRender(), 1000);
@@ -694,6 +749,13 @@ export default function (pi: ExtensionAPI) {
 
 		return {
 			capturesViewportInput: true,
+			get focused() {
+				return focused;
+			},
+			set focused(value: boolean) {
+				focused = value;
+				if (view) view.focused = value;
+			},
 			render(width: number) {
 				if (view) return view.render(width);
 				const list = shown();
@@ -712,10 +774,12 @@ export default function (pi: ExtensionAPI) {
 				if (keybindings.matches(data, "tui.select.up")) move(-1);
 				else if (keybindings.matches(data, "tui.select.down")) move(1);
 				else if (keybindings.matches(data, "tui.select.confirm") && selected) {
+					const item = selected;
 					view = liveView(tui, theme, keybindings, () => {
 						view = undefined;
 						tui.requestRender();
-					}, selected);
+					}, item, (text) => userMessage(ctx, item as WorkerRun, text));
+					view.focused = focused;
 				} else if (data === "x" && selected && isRunning(selected)) selected.stop?.(true);
 				else return;
 				tui.requestRender();
@@ -781,7 +845,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			await ctx.ui.custom<void>(
-				(tui, theme, keybindings, done) => workerList(tui, theme, keybindings, done),
+				(tui, theme, keybindings, done) => workerList(ctx, tui, theme, keybindings, done),
 				{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", row: 0, col: 0 } },
 			);
 		},
@@ -910,6 +974,7 @@ export default function (pi: ExtensionAPI) {
 			start: Date.now(),
 			transcript: [],
 			streaming: "",
+			pending: [],
 		};
 		runs.push(run);
 		prune(runs);
@@ -942,7 +1007,7 @@ export default function (pi: ExtensionAPI) {
 		let aborted = false;
 		let settled = false;
 
-		Object.assign(run, { task, status: "running", start: Date.now(), end: undefined, activity: undefined });
+		Object.assign(run, { task, status: "running", start: Date.now(), end: undefined, activity: undefined, pending: [] });
 		showWidget(ctx);
 		emitWorkers();
 
@@ -1005,13 +1070,16 @@ export default function (pi: ExtensionAPI) {
 				run.streaming += event.assistantMessageEvent.delta;
 			} else if (event.type === "tool_execution_start") {
 				run.activity = callPreview(event.toolName, event.args);
-				run.transcript.push({ kind: "call", text: run.activity });
+				run.transcript.push({ kind: "call", tool: event.toolName, text: run.activity });
 			} else if (event.type === "tool_execution_end") {
 				const text = resultPreview(event.result);
 				run.transcript.push({ kind: "result", tool: event.toolName, error: Boolean(event.isError), text });
 			} else if (event.type === "message_end" && event.message?.role === "user") {
 				const content = event.message.content;
-				run.transcript.push({ kind: "prompt", text: clean(typeof content === "string" ? content : assistantText(event.message)) });
+				const text = clean(typeof content === "string" ? content : assistantText(event.message));
+				const mine = run.pending.indexOf(text);
+				if (mine >= 0) run.pending.splice(mine, 1);
+				run.transcript.push({ kind: "prompt", text, user: mine >= 0 });
 			} else if (event.type === "message_end" && assistant) {
 				run.streaming = "";
 				const text = clean(assistantText(event.message));
@@ -1093,6 +1161,36 @@ export default function (pi: ExtensionAPI) {
 		});
 	}
 
+	// Wakes the supervisor with the run's report when it arrives; byUser: resumed from the live view.
+	// The header names what the user sent the worker directly during the run.
+	function reportWhenDone(run: WorkerRun, finished: Promise<string>, details: StartDetails, task: string, byUser = false) {
+		const from = run.transcript.length;
+		finished.then((report) => {
+			const first = (task.trim().split("\n")[0] ?? "").slice(0, 120);
+			const status = details.action === "resumed" ? `${run.status} (resumed${byUser ? " by user" : ""})` : run.status;
+			const typed = run.transcript.slice(from).filter((entry) => entry.kind === "prompt" && entry.user);
+			const steers = typed.slice(byUser ? 1 : 0).map((entry) => JSON.stringify(firstLine(entry.text).slice(0, 120)));
+			const note = steers.length ? `\nThe user also messaged the worker directly: ${steers.join(", ")}` : "";
+			const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${first}${note}`;
+			const reportDetails: ReportDetails = { ...details, byUser, status: run.status, turns: run.turns, cost: run.cost, report };
+			wakeSupervisor(REPORT, `${header}\n\n${report}`, reportDetails);
+		});
+	}
+
+	// A message typed in a worker's live view, handled like delegate with the worker's number:
+	// steers it while it runs, resumes it once finished. Returns why it was refused.
+	function userMessage(ctx: ExtensionContext, run: WorkerRun, text: string): string | undefined {
+		if (isRunning(run)) {
+			if (!run.steer?.(text)) return `Worker #${run.id} is finishing; send this again once it is done.`;
+		} else if (runs.filter(isRunning).length >= MAX_RUNNING) {
+			return `${MAX_RUNNING} workers are already running; wait for one to finish.`;
+		} else {
+			const details: StartDetails = { id: run.id, worker: run.worker, action: "resumed" };
+			reportWhenDone(run, runWorker(ctx, run, text), details, text, true);
+		}
+		run.pending.push(clean(text));
+	}
+
 	pi.registerMessageRenderer(REPORT, (message, options, theme) => {
 		const details = message.details as ReportDetails;
 		const box = new Box(options.outputPad, 1, (text) => theme.bg("customMessageBg", text));
@@ -1100,7 +1198,7 @@ export default function (pi: ExtensionAPI) {
 			`worker #${details.id}`,
 			details.worker,
 			theme.fg(STATUS_COLOR[details.status], details.status),
-			details.action === "resumed" && "resumed",
+			details.action === "resumed" && (details.byUser ? "resumed by user" : "resumed"),
 			...usage(details),
 		];
 		box.addChild(new Text(theme.fg("dim", stats.filter(Boolean).join(" · ")), 0, 0));
@@ -1189,13 +1287,7 @@ export default function (pi: ExtensionAPI) {
 				return { content: [{ type: "text", text: report }], details, isError: run.status !== "done" };
 			}
 
-			finished.then((report) => {
-				const task = (params.task.trim().split("\n")[0] ?? "").slice(0, 120);
-				const status = found ? `${run.status} (resumed)` : run.status;
-				const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${task}`;
-				const reportDetails: ReportDetails = { ...details, status: run.status, turns: run.turns, cost: run.cost, report };
-				wakeSupervisor(REPORT, `${header}\n\n${report}`, reportDetails);
-			});
+			reportWhenDone(run, finished, details, params.task);
 			const text = `Worker #${run.id} ${action} (${run.worker}). Its report will arrive as a message when it finishes.`;
 			return { content: [{ type: "text", text }], details };
 		},

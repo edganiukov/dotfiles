@@ -20,7 +20,9 @@
   "steeringMode": "all",
   "quietStartup": false,
   "enableSkillCommands": true,
-  "defaultTools": ["+codemode"],
+  "defaultTools": [
+    "+codemode"
+  ],
   "treeFilterMode": "default",
   "enableInstallTelemetry": false,
   "terminal": {
@@ -32,5 +34,9 @@
   "httpIdleTimeoutMs": 0,
   "deviceId": "aa4b773a-153c-4ebf-9a93-cc76081f2da3",
   "packages": [],
-  "radiusIntroShown": true
+  "radiusIntroShown": true,
+  "enabledModels": [
+    "anthropic/claude-fable-5-2",
+    "anthropic/claude-opus-5-5"
+  ]
 }
