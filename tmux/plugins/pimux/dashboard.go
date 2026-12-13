@@ -13,7 +13,7 @@ import (
 // The dashboard (pimux --native) is a persistent agents view in its own tmux
 // session. This file holds what does not depend on a terminal library: its
 // tmux lifecycle, its state and keys, and running its actions.
-// dashboard_tea.go draws it and feeds it keys and results.
+// dashboard_term.go draws it and feeds it keys and results.
 
 const dashboardSession = "pimux"
 

@@ -392,10 +392,11 @@ mid-task while you are elsewhere.
 
 Runs on Linux and macOS. Requires Git, tmux with popup support, **fzf 0.74+**
 (timer refresh and row-ID tracking), `tput` for prompt sizing, and Pi with
-`--name` and `--continue` support; the dashboard needs no fzf. **Go 1.26+** is
-needed to build, not to run. The dashboard's Bubble Tea v2 and Lip Gloss v2 are
-the only third-party Go modules, pinned in `go.sum`; the first build downloads
-them through Go's module proxy. There are no C dependencies.
+`--name` and `--continue` support; the dashboard needs no fzf. **Go 1.22+** is
+needed to build, not to run. The dashboard's `golang.org/x/term` (with
+`golang.org/x/sys`) and `go-runewidth` (with `uax29`) are the only third-party Go
+modules, pinned in `go.sum`; the first build downloads them through Go's module
+proxy. There are no C dependencies.
 
 Install from the dotfiles root:
 
@@ -457,11 +458,12 @@ Only fzf callbacks and tmux's popup/status command strings need shell quoting.
 The only persistent state is the session registry, written while listing and
 acting rather than by a daemon. fzf still owns the popup's and the sidebar's
 selection and prompts, and the TypeScript Pi extension publishes state and
-registers its worktree lifecycle. The dashboard draws its own with Bubble Tea
-and Lip Gloss, but asks the same questions and runs the same action code as the
+registers its worktree lifecycle. The dashboard draws its own with plain escape
+sequences, but asks the same questions and runs the same action code as the
 popup. `dashboard.go` holds its state, keys, tmux lifecycle and actions without
-any terminal library; `dashboard_tea.go` only runs the event loop, decodes keys,
-draws, and hands the terminal to actions.
+any terminal library; `dashboard_term.go` only takes the terminal (raw mode, the
+alternate screen, focus reports and bracketed paste), runs the event loop,
+decodes keys, redraws the lines that changed, and hands the terminal to actions.
 
 Action output streams directly while stderr is copied in memory for the error
 screen. Signal cancellation terminates foreground commands and releases popup
