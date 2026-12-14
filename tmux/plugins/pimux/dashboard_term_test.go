@@ -66,15 +66,14 @@ func TestDashboardViewLayout(t *testing.T) {
 	if styled[3] != "        \x1b[38;5;245m1 awaiting input · 1 completed\x1b[m" {
 		t.Errorf("header line 3: %q", styled[3])
 	}
-	// Every group below the header, in its place, with its rows nested under
-	// it: the name and, as the rows span projects, the project, then the main
-	// text, and the age against the right edge. A group without rows says
-	// what lands there.
+	// The groups below the header, with their rows nested under them: the
+	// name and, as the rows span projects, the project, then the main text,
+	// and the age against the right edge. Of the groups without rows, the
+	// first three stay in place, saying what lands there; Idle is left out.
 	text := strings.Join(plain, "\n")
 	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth · api  Allow npm test?", "4m", 80), "",
 		"  Working", "    Agents at work", "",
 		"  Completed", flush("    ✤ docs · site", "40m", 80), "",
-		"  Idle", "    Open sessions that have not started a turn", "",
 		"  Not running", flush("    ○ old · repo      unmerged", "3d", 80), "    ○ shell · repo    session", ""}
 	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "    \x1b[38;5;245mAgents at work\x1b[m" {
 		t.Errorf("sections do not follow the header:\n%s", text)
@@ -106,16 +105,16 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m.d.update(rowsResult{})
 	styled, plain, _ := viewLines(t, m)
 	// Without a version Pi stands alone, and without settings the directory;
-	// the narrowed project follows the counts. Every group says what lands there.
+	// the narrowed project follows the counts. The first three groups say
+	// what lands there; Idle and Not running are left out.
 	header := []string{"", "  ▀▀█   Pi", "  █▀ █  New sessions: ~/src/api", "        nothing running · api only", "", ""}
 	notes := []string{"  Needs input", "    Agents with a question or waiting on your decision land here", "",
-		"  Working", "    Agents at work", "", "  Completed", "    Finished turns wait here for you to review", "",
-		"  Idle", "    Open sessions that have not started a turn", ""}
-	want := slices.Concat(header, notes, []string{"  Not running", "    Stopped workspaces and shell-only sessions", "", ""})
+		"  Working", "    Agents at work", "", "  Completed", "    Finished turns wait here for you to review", ""}
+	want := slices.Concat(header, notes, []string{"", ""})
 	if got := plain[:len(want)]; !reflect.DeepEqual(got, want) || !strings.Contains(styled[7], "\x1b[38;5;245mAgents with a question") {
 		t.Fatalf("empty dashboard:\n%s", strings.Join(plain, "\n"))
 	}
-	// Stopped workspaces take their group's note's place; the others stay.
+	// Stopped workspaces follow, and the notes stay.
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{rows: dashboardRows()[2:]})
 	_, plain, _ = viewLines(t, m)
@@ -361,9 +360,9 @@ func TestDashboardViewRows(t *testing.T) {
 		return styled
 	}
 	view(160, []string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 160), ""})
-	working, idle := []string{"  Working", "    Agents at work", ""}, []string{"  Idle", "    Open sessions that have not started a turn", ""}
+	working := []string{"  Working", "    Agents at work", ""}
 	styled := view(100, slices.Concat([]string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 100), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs · site     "+reply, blocks[1], 100), ""}, idle,
+		[]string{"  Completed", flush("    ✤ docs · site     "+reply, blocks[1], 100), ""},
 		[]string{"  Not running", flush("    ○ old · repo      unmerged", blocks[2], 100), "    ○ shell · repo    session"}))
 	// The name is bright, its project dim; the main text is plain, but for a
 	// question in the waiting state's red. Additions are green, deletions
@@ -394,10 +393,10 @@ func TestDashboardViewRows(t *testing.T) {
 	view(62, slices.Concat([]string{flush("  ❯ ◆ fix-auth · api  Allow npm…", blocks[0], 62), ""}, working,
 		[]string{"  Completed", flush("    ✤ docs · site     Updated t…", blocks[1], 62)}))
 	view(61, slices.Concat([]string{flush("  ❯ ◆ fix-auth  Allow npm test?", blocks[0], 61), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      "+cut(reply, 15), blocks[1], 61), ""}, idle,
+		[]string{"  Completed", flush("    ✤ docs      "+cut(reply, 15), blocks[1], 61), ""},
 		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 61)}))
 	styled = view(55, slices.Concat([]string{"  ❯ ◆ fix-auth  Allow npm test?", flush("", blocks[0], 55), ""}, working,
-		[]string{"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""}, idle,
+		[]string{"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""},
 		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 55)}))
 	// Both of a selected row's lines have its background.
 	if !selected(styled[7], 55) || !selected(styled[8], 55) || strings.Contains(styled[15], bg) {

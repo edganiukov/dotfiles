@@ -287,13 +287,11 @@ type section struct {
 // Headings by row rank.
 var sectionTitles = [...]string{"Needs input", "Working", "Completed", "Idle", "Not running"}
 
-// What a heading says while it has no rows, as in claude agents.
+// What the first headings say while they have no rows, as in claude agents.
 var sectionNotes = [...]string{
 	"Agents with a question or waiting on your decision land here",
 	"Agents at work",
 	"Finished turns wait here for you to review",
-	"Open sessions that have not started a turn",
-	"Stopped workspaces and shell-only sessions",
 }
 
 var dashboardKeys = [][2]string{
@@ -438,9 +436,10 @@ func (d *dashboard) progress() (title, detail string, waiting int) {
 	return actionVerbs[j.action.kind][2] + " " + d.label(j.action), detail, waiting - 1
 }
 
-// Every heading in its place, with its rows or a line saying what lands
-// there, so rows coming and going do not move the rest. Before discovery
-// answers, after it fails, and during a search, only headings with rows.
+// The headings with rows, and the first three in their place even without,
+// saying what lands there, so rows coming and going do not move the rest.
+// Before discovery answers, after it fails, and during a search, only
+// headings with rows.
 func (d *dashboard) sections() []section {
 	rows := d.visible()
 	all := d.answered && d.err == nil && d.filter == ""
@@ -452,7 +451,7 @@ func (d *dashboard) sections() []section {
 				s.rows = append(s.rows, r)
 			}
 		}
-		if len(s.rows) == 0 && all {
+		if len(s.rows) == 0 && all && rank < len(sectionNotes) {
 			s.note = sectionNotes[rank]
 		}
 		if len(s.rows) > 0 || s.note != "" {

@@ -56,10 +56,9 @@ func sectionText(sections []section) string {
 
 func TestDashboardSections(t *testing.T) {
 	d := loadedDashboard()
-	// Every heading, in its place; Working and Idle have no rows, so they
-	// say what lands there.
-	want := "Needs input=%1|Working=Agents at work|Completed=%2|Idle=Open sessions that have not started a turn|" +
-		"Not running=/repo/.worktrees/old,$4"
+	// The first three headings stay in place: Working has no rows, so it
+	// says what lands there. Idle has no rows either, so it is left out.
+	want := "Needs input=%1|Working=Agents at work|Completed=%2|Not running=/repo/.worktrees/old,$4"
 	if got := sectionText(d.sections()); got != want {
 		t.Fatalf("sections = %q", got)
 	}
@@ -88,10 +87,11 @@ func TestDashboardEmptyState(t *testing.T) {
 	d.queue = nil
 	d.update(d.refresh(false))
 	d.update(rowsResult{})
-	// With no rows, every heading says what lands there.
+	// With no rows, the first three headings say what lands there; Idle and
+	// Not running are left out.
 	notes := "Needs input=Agents with a question or waiting on your decision land here|Working=Agents at work|" +
-		"Completed=Finished turns wait here for you to review|Idle=Open sessions that have not started a turn"
-	if got := sectionText(d.sections()); got != notes+"|Not running=Stopped workspaces and shell-only sessions" || d.empty() != "" {
+		"Completed=Finished turns wait here for you to review"
+	if got := sectionText(d.sections()); got != notes || d.empty() != "" {
 		t.Fatalf("no rows: %q, %q", got, d.empty())
 	}
 	d.update(d.refresh(false))
@@ -696,8 +696,7 @@ func TestDashboardQueue(t *testing.T) {
 	d.update(askResult{kind: removePrompt, target: w.Path, removal: removal{w: w}})
 	typeText(d, "old")
 	press(d, "enter")
-	sections := "Needs input=%1|Working=new:1,new:2|Completed=%2|Idle=Open sessions that have not started a turn|" +
-		"Not running=/repo/.worktrees/old,$4"
+	sections := "Needs input=%1|Working=new:1,new:2|Completed=%2|Not running=/repo/.worktrees/old,$4"
 	if got := sectionText(d.sections()); got != sections {
 		t.Fatalf("sections = %q", got)
 	}

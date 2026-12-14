@@ -1,0 +1,121 @@
+# Staging env
+[staging-backboard]
+type = "postgres"
+host = "staging-dbproxy"
+port = 5432
+user = "postgres"
+database = "postgres"
+password_cmd = "op read 'op://Shared/Backboard Cloud SQL Staging/password'"
+readonly = true
+group = "staging"
+
+[staging-network-cp]
+type = "postgres"
+host = "staging-dbproxy"
+port = 6432
+user = "network-cp"
+database = "network-cp"
+password_cmd = "op read 'op://Accounts/NetworkCP Staging Database/password'"
+readonly = true
+group = "staging"
+
+[staging-scylla]
+type = "cassandra"
+host = "staging-scylladb-europe-west4-0"
+port = 9042
+user = "scylla"
+password_cmd = "sops -d --extract '[\"app_password\"]' /Users/ed/work/mono/packages/scylladb/deploy/ansible/secrets/staging/scylladb.enc.yaml"
+group = "staging"
+
+[staging-clickhouse]
+type = "clickhouse"
+host = "localhost"
+port = 8123
+protocol = "http"
+user = "railway"
+password_cmd = "sops -d --extract '[\"CLICKHOUSE_PASSWORD\"]' /Users/ed/work/mono/packages/orchestrator/env/staging.enc.env"
+group = "staging"
+
+# Prod env
+[prod-backboard]
+type = "postgres"
+host = "production-dbproxy"
+port = 5432
+user = "postgres"
+database = "postgres"
+password_cmd = "op read 'op://Accounts/Backboard Cloud SQL production-dbproxy/password'"
+readonly = true
+group = "prod"
+
+[prod-network-cp]
+type = "postgres"
+host = "production-dbproxy"
+port = 6432
+user = "network-cp"
+database = "network-cp"
+password_cmd = "op read 'op://Accounts/NetworkCP Production Database/password'"
+readonly = false
+group = "prod"
+
+[prod-metal-cp]
+type = "postgres"
+host = "production-dbproxy"
+port = 10432
+user = "metal-cp"
+database = "metal-cp"
+password_cmd = "op read 'op://Accounts/production metal-cp/password'"
+readonly = false
+group = "prod"
+
+[prod-scylla]
+type = "cassandra"
+host = "production-scylladb-europe-west4-0"
+port = 9042
+user = "orch_v2"
+password_cmd = "op read op://incident-secrets/orch-scylla/password"
+# readonly = true
+group = "prod"
+
+[prod-clickhouse]
+type = "clickhouse"
+host = "localhost"
+port = 8123
+protocol = "http"
+user = "railway"
+password_cmd = "sops -d --extract '[\"CLICKHOUSE_PASSWORD\"]' /Users/ed/work/mono/packages/orchestrator/env/production.enc.env"
+readonly = true
+group = "prod"
+
+# Dev env
+[dev-backboard]
+type = "postgres"
+host = "backboard-postgres.raildev"
+port = 25432
+user = "postgres"
+password = "postgres"
+group = "dev"
+
+[dev-network-cp]
+type = "postgres"
+host = "postgres-network-cp.raildev"
+port = 25433
+user = "networkcp"
+password = "networkcp"
+group = "dev"
+
+[dev-scylla]
+type = "cassandra"
+host = "raildev-gw-ed"
+port = 39042
+user = "cassandra"
+password = "cassandra"
+group = "dev"
+
+[dev-clickhouse]
+type = "clickhouse"
+host = "clickhouse-logging.raildev"
+port = 28124
+protocol = "http"
+user = "default"
+password = "default"
+group = "dev"

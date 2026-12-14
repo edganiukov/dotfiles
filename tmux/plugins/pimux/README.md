@@ -123,10 +123,11 @@ narrows the list to a project.
 Rows sit under headings, two columns further in, with the selected row's `❯`
 in the heading's column: **Needs input** (waiting), **Working** (busy),
 **Completed** (done), **Idle** and **Not running** (stopped workspaces and
-shell-only sessions). All five always show, in that order, so a row moving
-between them does not shift the screen: a heading with no rows has a dim line
-saying what lands there instead, as in `claude agents`. A search shows only
-the headings it matches, or says `No matches`. Each row shows the state
+shell-only sessions). Needs input, Working and Completed always show, so a
+row moving between them does not shift the screen: with no rows, each has a
+dim line saying what lands there instead, as in `claude agents`. Idle and Not
+running show only while they have rows. A search shows only the headings it
+matches, or says `No matches`. Each row shows the state
 icon, the name and one main text, then its details and age against the right
 edge, as below. The input line sits at the bottom between two rules, with
 `? for shortcuts` (or a
@@ -146,9 +147,6 @@ A row uses the window's whole width:
 
   Completed
     ✤ docs · site        Updated the README with the new keys.          +5 −2   ↑1  #118 merged  40m
-
-  Idle
-    Open sessions that have not started a turn
 
   Not running
     ○ old · api          unmerged                                               ↑1  #101 closed   3d

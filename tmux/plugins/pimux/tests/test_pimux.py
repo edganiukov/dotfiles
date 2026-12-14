@@ -2363,19 +2363,20 @@ time.sleep(600)
         self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard, "#{session_name}"), "pimux")
         self.wait_until(lambda: "✤ task" in self.screen(dashboard), "rows did not load")
         screen = self.screen(dashboard)
-        # The header, indented like the headings, then every group in its
-        # place, a note in place of rows where it has none, then the input line
-        # and its hint. Without settings, new sessions get Pi's default effort.
+        # The header, indented like the headings, then the first three groups
+        # in their place, a note in place of rows where they have none, and
+        # only the other groups that have rows, then the input line and its
+        # hint. Without settings, new sessions get Pi's default effort.
         # screen() strips the blank line above the header and its first indent.
         self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"
                                           "  █▀ █  New sessions: medium effort · ~/repo with 'quotes'\n"
                                           "        1 completed\n\n\n"
                                           "  Needs input\n    Agents with a question or waiting on your decision land here\n\n"
-                                          "  Working\n    Agents at work\n\n  Completed\n  ❯ ✤ task\n\n"
-                                          "  Idle\n    Open sessions that have not started a turn\n\n"
-                                          "  Not running\n    Stopped workspaces and shell-only sessions\n"), screen)
+                                          "  Working\n    Agents at work\n\n  Completed\n  ❯ ✤ task\n\n"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
+        for text in ("Idle", "Not running"):
+            self.assertNotIn(text, screen)
         self.keys(dashboard, "Enter")
         self.wait_until(lambda: self.switched() is not None, "enter did not switch")
         self.assertEqual(self.switched(), ["switch-client", "-t", self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
@@ -2394,14 +2395,14 @@ time.sleep(600)
         settings.parent.mkdir(parents=True)
         settings.write_text('{"defaultModel": "test-model", "defaultThinkingLevel": "high"}')
         dashboard = self.open_dashboard()
-        # With no agent running, every group says what lands in it.
+        # With no agent running, the first three groups say what lands in them.
         self.wait_until(lambda: "Agents with a question or waiting on your decision land here" in self.screen(dashboard),
                         "empty list did not say so")
         screen = self.screen(dashboard)
         self.assertIn("\n  █▀ █  New sessions: test-model · high effort · ~/repo with 'quotes'\n        nothing running\n", screen)
-        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n\n"
-                      "  Idle\n    Open sessions that have not started a turn\n\n"
-                      "  Not running\n    Stopped workspaces and shell-only sessions\n", screen)
+        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n", screen)
+        for text in ("Idle", "Not running"):
+            self.assertNotIn(text, screen)
         # Pi's settings are read again with the list, here on Ctrl-R since no
         # client shows the dashboard to refresh it every second.
         settings.write_text('{"defaultThinkingLevel": "off"}')

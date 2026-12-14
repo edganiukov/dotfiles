@@ -12,6 +12,7 @@ window-decoration=none
 resize-overlay=never
 window-padding-x=0
 window-padding-y=0
+progress-style=false
 
 confirm-close-surface=false
 shell-integration=none
