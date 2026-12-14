@@ -2404,7 +2404,7 @@ time.sleep(600)
         self.wait_until(lambda: "❯ ▢ task\n" in self.screen(dashboard), "rows did not load")
         # Enter on a status group's heading folds the group, and again unfolds it.
         self.keys(dashboard, "Up", "Enter")
-        self.wait_until(lambda: "  Idle (1)\n" in self.screen(dashboard), "enter did not fold the group")
+        self.wait_until(lambda: "  ❯ Idle (1)\n" in self.screen(dashboard), "enter did not fold the group")
         self.assertNotIn("▢ task", self.screen(dashboard))
         self.keys(dashboard, "Enter", "Down")
         self.wait_until(lambda: "  Idle\n  ❯ ▢ task\n" in self.screen(dashboard), "enter did not unfold the group")
@@ -2414,7 +2414,7 @@ time.sleep(600)
                         "ctrl-s did not group by directory")
         # Enter on the heading folds the directory, and again unfolds it.
         self.keys(dashboard, "Up", "Enter")
-        self.wait_until(lambda: "  ~/repo with 'quotes' (1)\n\n" in self.screen(dashboard), "enter did not fold")
+        self.wait_until(lambda: "  ❯ ~/repo with 'quotes' (1)\n\n" in self.screen(dashboard), "enter did not fold")
         self.assertNotIn("▢ task", self.screen(dashboard))
         self.keys(dashboard, "Enter", "Down", "C-t")
         # Ctrl-T pins the session, at the top, and saves the pin.

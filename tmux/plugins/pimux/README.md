@@ -73,7 +73,8 @@ dashboard if needed and attaches to it. An unrelated session already named
 
 A header, a line down and indented like the headings, carries Pi's logo and,
 as in `claude agents`, Pi's version, what new sessions start with and the
-state counts, with two blank lines below it:
+state counts, with two blank lines below it. Pi is bold white, its version
+dimmed, and the rest the lighter grey of the rows' main texts:
 
 ```
   ▀▀█   Pi v1.10.0
@@ -125,22 +126,23 @@ A row uses the window's whole width:
     ○ old          ~/src/api   unmerged                                         ↑1  #101 closed   3d
 ```
 
-- The name, bright and bold, then a second column, dimmed. Grouped by
+- The name, then a second column, dimmed. Grouped by
   status, it is the row's directory, its repository's main checkout (outside
   Git, Pi's own directory) with `~` for home and a long one cut at its start,
   while the rows on screen span more than one; grouped by directory, the
   row's status (`needs input`, `working`, `completed`, `idle` or `not
   running`). Like the name, it is as wide as its widest, so the main texts
   line up.
-- The main text, by state: a waiting agent's question, in red; a working
-  agent's action; the first line of a finished agent's answer; an idle
-  agent's Pi session title if it differs from the name, else its action; a
-  stopped row's cleanup status (`merged`, `unmerged`, `changes`, `in use`,
-  `locked`, or `session`). A row an action waits on or runs on says so
-  instead, and a new session's row shows its task until it is named. The Pi
-  extension publishes the action, then once it settles the first line of
-  its answer, as `@agent_activity`, at most twice a second; the row shows
-  `bash: <command>` as `$ <command>`, and a tool's path as its file name.
+- The main text, in a lighter grey, by state: a waiting agent's question, in
+  red; a working agent's action; the first line of a finished agent's
+  answer; an idle agent's Pi session title if it differs from the name, else
+  its action; a stopped row's cleanup status (`merged`, `unmerged`,
+  `changes`, `in use`, `locked`, or `session`). A row an action waits on or
+  runs on says so instead, and a new session's row shows its task until it
+  is named. The Pi extension publishes the action, then once it settles the
+  first line of its answer, as `@agent_activity`, at most twice a second;
+  the row shows `bash: <command>` as `$ <command>`, and a tool's path as its
+  file name.
 - Against the right edge, in columns that line up from row to row and are
   left blank where a row has nothing: the lines added, in green, and removed,
   in red, in the working tree (untracked files aside) against the merge-base
@@ -153,7 +155,10 @@ A row uses the window's whole width:
   and `closed` dimmed. Without `gh`, logged out, or outside GitHub there is
   none, silently. A main checkout's own branch shows no pull request.
 
-The rest is dimmed. The selected row has a grey background.
+The rest is dimmed. The selected row has no background: its `❯` and name are
+light blue, as in `claude agents`. A selected heading has the same `❯`, in
+the same column, and its title, still bold, is light blue too. Headings are
+bold white, and their notes the same lighter grey as main texts.
 
 The main text takes the room between the second column and the right edge's
 columns, at least two columns clear of them, cut with `…`. When a row does

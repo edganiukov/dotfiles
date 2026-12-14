@@ -55,17 +55,18 @@ func TestDashboardViewLayout(t *testing.T) {
 	if !reflect.DeepEqual(plain[:6], header) {
 		t.Fatalf("header:\n%s", strings.Join(plain[:6], "\n"))
 	}
-	for _, want := range []string{"\x1b[38;2;228;138;122;48;2;79;142;179m▀", "\x1b[38;2;228;138;122m▀█", "\x1b[1mPi\x1b[m\x1b[38;5;245m v1.10.0"} {
+	// Pi in bold white, its version dim, the other lines a lighter grey.
+	for _, want := range []string{"\x1b[38;2;228;138;122;48;2;79;142;179m▀", "\x1b[38;2;228;138;122m▀█", "\x1b[1;97mPi\x1b[m\x1b[38;5;245m v1.10.0"} {
 		if !strings.Contains(styled[1], want) {
 			t.Errorf("header line 1 lacks %q: %q", want, styled[1])
 		}
 	}
-	for _, want := range []string{"\x1b[38;2;79;142;179m█▀", "\x1b[38;2;234;182;93m█", "\x1b[38;5;245mNew sessions: "} {
+	for _, want := range []string{"\x1b[38;2;79;142;179m█▀", "\x1b[38;2;234;182;93m█", "\x1b[38;5;249mNew sessions: "} {
 		if !strings.Contains(styled[2], want) {
 			t.Errorf("header line 2 lacks %q: %q", want, styled[2])
 		}
 	}
-	if styled[3] != "        \x1b[38;5;245m1 awaiting input · 1 completed\x1b[m" {
+	if styled[3] != "        \x1b[38;5;249m1 awaiting input · 1 completed\x1b[m" {
 		t.Errorf("header line 3: %q", styled[3])
 	}
 	// The groups below the header, with their rows nested under them: the
@@ -77,7 +78,7 @@ func TestDashboardViewLayout(t *testing.T) {
 		"  Working", "    Agents at work", "",
 		"  Completed", flush("    ✤ docs      /src/site", "40m", 80), "",
 		"  Not running", flush("    ○ old       /repo      unmerged", "3d", 80), "    ○ shell     /repo      session", ""}
-	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "    \x1b[38;5;245mAgents at work\x1b[m" {
+	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "    \x1b[38;5;249mAgents at work\x1b[m" {
 		t.Errorf("sections do not follow the header:\n%s", text)
 	}
 	// The input line between rules, and the hint below them.
@@ -113,7 +114,7 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	notes := []string{"  Needs input", "    Agents with a question or waiting on your decision land here", "",
 		"  Working", "    Agents at work", "", "  Completed", "    Finished turns wait here for you to review", ""}
 	want := slices.Concat(header, notes, []string{"", ""})
-	if got := plain[:len(want)]; !reflect.DeepEqual(got, want) || !strings.Contains(styled[7], "\x1b[38;5;245mAgents with a question") {
+	if got := plain[:len(want)]; !reflect.DeepEqual(got, want) || !strings.Contains(styled[7], "\x1b[38;5;249mAgents with a question") {
 		t.Fatalf("empty dashboard:\n%s", strings.Join(plain, "\n"))
 	}
 	// Stopped workspaces follow, and the notes stay.
@@ -224,12 +225,12 @@ func TestDashboardViewDirectories(t *testing.T) {
 	if !reflect.DeepEqual(plain, want) || !strings.Contains(styled[1], "\x1b[38;5;245mnot running\x1b[m") {
 		t.Fatalf("by directory:\n%s", strings.Join(styled, "\n"))
 	}
-	// A selected heading has the selected row's background; folded, it says
-	// how many rows it hides, dimmed.
+	// A selected heading is marked as the selected row is, in light blue,
+	// and stays bold; folded, it says how many rows it hides, dimmed.
 	press(&m.d, "up", "enter")
 	styled, plain = list(6)
-	if want := []string{"  /repo", flush("    ○ old    not running  unmerged", "3d", 80), "", "  ~/dev/api (1)", "", "  ~/dev/site"}; !reflect.DeepEqual(plain, want) ||
-		styled[3] != highlight("  \x1b[1;97m~/dev/api\x1b[m\x1b[38;5;245m (1)\x1b[m", 80) || strings.Contains(strings.Join(plain, "\n"), "❯") {
+	if want := []string{"  /repo", flush("    ○ old    not running  unmerged", "3d", 80), "", "  ❯ ~/dev/api (1)", "", "  ~/dev/site"}; !reflect.DeepEqual(plain, want) ||
+		styled[3] != "  \x1b[38;5;153m❯\x1b[m \x1b[1;38;5;153m~/dev/api\x1b[m\x1b[38;5;245m (1)\x1b[m" {
 		t.Fatalf("folded:\n%s", strings.Join(styled, "\n"))
 	}
 	// Pinned rows come first, their second column as their view's.
@@ -262,13 +263,13 @@ func TestDashboardViewDirectories(t *testing.T) {
 func TestDashboardViewFoldedGroups(t *testing.T) {
 	m := &dashboardModel{d: *loadedDashboard(), width: 80, height: 24}
 	// Working, empty, and Not running fold to their heading and its count,
-	// dimmed; the selected one has the selected row's background.
+	// dimmed; the selected one is marked, in light blue.
 	press(&m.d, "down", "enter", "down", "down", "down", "enter")
 	styled, plain, _ := viewLines(t, m)
 	want := []string{"  Needs input", flush("    ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
-		"  Working (0)", "", "  Completed", flush("    ✤ docs      /src/site", "40m", 80), "", "  Not running (2)", ""}
+		"  Working (0)", "", "  Completed", flush("    ✤ docs      /src/site", "40m", 80), "", "  ❯ Not running (2)", ""}
 	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) ||
-		styled[14] != highlight("  \x1b[1;97mNot running\x1b[m\x1b[38;5;245m (2)\x1b[m", 80) ||
+		styled[14] != "  \x1b[38;5;153m❯\x1b[m \x1b[1;38;5;153mNot running\x1b[m\x1b[38;5;245m (2)\x1b[m" ||
 		styled[9] != "  \x1b[1;97mWorking\x1b[m\x1b[38;5;245m (0)\x1b[m" {
 		t.Fatalf("folded groups:\n%s", strings.Join(styled[6:6+len(want)], "\n"))
 	}
@@ -457,23 +458,20 @@ func TestDashboardViewRows(t *testing.T) {
 	styled := view(100, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", blocks[0], 100), ""}, working,
 		[]string{"  Completed", flush("    ✤ docs      /src/site  "+reply, blocks[1], 100), ""},
 		[]string{"  Not running", flush("    ○ old       /repo      unmerged", blocks[2], 100), "    ○ shell     /repo      session"}))
-	// The name is bright, its directory dim; the main text is plain, but for a
-	// question in the waiting state's red. Additions are green, deletions
-	// red, a merged pull request purple, and the rest dim.
-	if !strings.Contains(styled[13], "\x1b[1;97mdocs\x1b[m      \x1b[38;5;245m/src/site\x1b[m  "+reply+" ") || !strings.HasSuffix(styled[13],
+	// The name is plain, its directory dim; the main text is a lighter grey,
+	// but for a question in the waiting state's red. Additions are green,
+	// deletions red, a merged pull request purple, and the rest dim.
+	if !strings.Contains(styled[13], "✤\x1b[0m docs      \x1b[38;5;245m/src/site\x1b[m  \x1b[38;5;249m"+reply+"\x1b[m ") || !strings.HasSuffix(styled[13],
 		" \x1b[38;5;142m+5\x1b[m \x1b[38;5;167m−2\x1b[m  \x1b[38;5;245m↑1\x1b[m  \x1b[38;5;175m#118 merged\x1b[m  \x1b[38;5;245m40m\x1b[m") {
 		t.Errorf("row colours: %q", styled[13])
 	}
-	// The selected row has a background across the width.
-	bg := "\x1b[48;5;236m"
-	selected := func(line string, width int) bool {
-		return strings.HasPrefix(line, bg) && strings.HasSuffix(line, "\x1b[m") && textWidth(line) == width &&
-			strings.Count(line, "\x1b[m") == strings.Count(line, "\x1b[m"+bg)+1
-	}
-	if !selected(styled[7], 100) || strings.Contains(styled[13], bg) {
+	// The selected row has no background: its marker and name are light
+	// blue, and the rest keeps its colours.
+	if !strings.HasPrefix(styled[7], "  \x1b[38;5;153m❯\x1b[m \x1b[1;38;5;167m◆\x1b[0m \x1b[38;5;153mfix-auth\x1b[m  ") ||
+		strings.Contains(styled[7]+styled[13], "48;5") || strings.Contains(styled[13], "153m") {
 		t.Errorf("selected row %q, other row %q", styled[7], styled[13])
 	}
-	for _, want := range []string{"\x1b[38;5;167mAllow npm test?\x1b[m", "\x1b[38;5;142m#123\x1b[m" + bg + "\x1b[38;5;142m ✓\x1b[m"} {
+	for _, want := range []string{"\x1b[38;5;245m/src/api\x1b[m", "\x1b[38;5;167mAllow npm test?\x1b[m", "\x1b[38;5;142m#123\x1b[m\x1b[38;5;142m ✓\x1b[m"} {
 		if !strings.Contains(styled[7], want) {
 			t.Errorf("selected row lacks %q: %q", want, styled[7])
 		}
@@ -491,8 +489,8 @@ func TestDashboardViewRows(t *testing.T) {
 	styled = view(55, slices.Concat([]string{"  ❯ ◆ fix-auth  Allow npm test?", flush("", blocks[0], 55), ""}, working,
 		[]string{"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""},
 		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 55)}))
-	// Both of a selected row's lines have its background.
-	if !selected(styled[7], 55) || !selected(styled[8], 55) || strings.Contains(styled[15], bg) {
+	// A wrapped selected row has no background on either line.
+	if !strings.HasPrefix(styled[7], "  \x1b[38;5;153m❯") || strings.Contains(styled[7]+styled[8], "48;5") {
 		t.Errorf("wrapped selected row:\n%q\n%q", styled[7], styled[8])
 	}
 	view(30, []string{"  ❯ ◆ fix-auth  Allow npm tes…", "    +12 −1  ↑2  #123 ✓", ""})

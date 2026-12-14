@@ -379,16 +379,17 @@ const (
 	plainStyle   style = ""
 	boldStyle    style = "1"
 	headingStyle style = "1;97"
+	lightStyle   style = "38;5;249" // notes and main texts, a lighter grey than dim
 	dimStyle     style = "38;5;245"
 	ruleStyle    style = "38;5;240"
+	// The selected row's marker and name, and a selected heading, light blue.
+	selectStyle style = "38;5;153"
 	// The state icons' colours: waiting's red, busy's yellow, done's green.
 	errorStyle   style = "38;5;167"
 	cautionStyle style = "38;5;214"
 	okStyle      style = "38;5;142"
 	mergedStyle  style = "38;5;175" // the palette's purple, for a merged pull request
 	cursorStyle  style = "7"        // reverse video, for the input's drawn cursor
-	// The selected row's background, a subtle grey.
-	selectedStyle style = "48;5;236"
 )
 
 // The frames of a busy row's and the progress line's spinner.
@@ -424,15 +425,15 @@ func (m *dashboardModel) view() []string {
 	// The header stands off the screen's edge, in line with the headings,
 	// with two blank lines below it. As in claude agents: Pi's version, what
 	// new sessions start with, and under them, past the logo, the counts.
-	title := boldStyle.render("Pi")
+	title := headingStyle.render("Pi")
 	if d.version != "" {
 		title += dimStyle.render(" v" + d.version)
 	}
 	top := []string{
 		"",
 		"  " + logo[0] + "  " + title,
-		"  " + logo[1] + "  " + dimStyle.render(d.newSessions()),
-		"        " + dimStyle.render(d.summary()),
+		"  " + logo[1] + "  " + lightStyle.render(d.newSessions()),
+		"        " + lightStyle.render(d.summary()),
 		"",
 		"",
 	}
@@ -543,19 +544,20 @@ func (m *dashboardModel) body() ([]string, int, int) {
 		lines = append(lines, "  "+dimStyle.render(text))
 	}
 	// Rows and descriptions sit two columns in from their heading. A heading
-	// can be selected, as a row is; folded, it says how many rows it hides.
+	// can be selected, as a row is, and is then marked as a row is, in light
+	// blue; folded, it says how many rows it hides.
 	for _, s := range sections {
 		heading := "  " + headingStyle.render(s.title)
+		if s.id == d.selected {
+			heading = "  " + selectStyle.render("❯") + " " + (boldStyle + ";" + selectStyle).render(s.title)
+			first, last = len(lines), len(lines)
+		}
 		if s.folded {
 			heading += dimStyle.render(fmt.Sprintf(" (%d)", len(s.hidden)))
 		}
-		if s.id == d.selected {
-			heading = highlight(heading, m.width)
-			first, last = len(lines), len(lines)
-		}
 		lines = append(lines, heading)
 		if s.note != "" {
-			lines = append(lines, "    "+dimStyle.render(s.note))
+			lines = append(lines, "    "+lightStyle.render(s.note))
 		}
 		for _, r := range s.rows {
 			// An action's row turns a spinner while it runs, a dot while it waits.
@@ -567,9 +569,6 @@ func (m *dashboardModel) body() ([]string, int, int) {
 			}
 			shown := c.render(r, r.ID == d.selected, mark, m.width, d.facts(r))
 			if r.ID == d.selected {
-				for i := range shown {
-					shown[i] = highlight(shown[i], m.width)
-				}
 				first, last = len(lines), len(lines)+len(shown)-1
 				// The first row brings the headings above it into view.
 				if r.ID == rows[0].ID {
@@ -683,24 +682,25 @@ func notesText(notes []note) string {
 	return text
 }
 
-// A row: its icon, its name in bright bold, its second column dimmed, its
-// main text, and its right block against the right edge. The main text fills the room between, cut
+// A row: its icon, its name, its second column dimmed, its main text in a
+// lighter grey, and its right block against the right edge. The main text fills the room between, cut
 // with …; when even its minimum does not fit, the right block takes a second
 // line, against the right edge too. A row an action waits on or runs on has
 // the action's mark for its icon, and is dimmed. Rows are nested under their
-// heading, the selected one marked in its column.
+// heading, the selected one marked in its column, its marker and name in
+// light blue.
 func (c columns) render(r row, selected bool, mark string, width int, f facts) []string {
 	_, icon, _ := stateDisplay(r.State)
-	marker, name, text := "    ", headingStyle, plainStyle
-	if selected {
-		marker = "  " + boldStyle.render("❯") + " "
-	}
+	marker, name, text := "    ", plainStyle, lightStyle
 	// A waiting agent's question keeps its state's colour.
 	if r.State == wait {
 		text = errorStyle
 	}
 	if mark != "" {
 		icon, name, text = mark, dimStyle, dimStyle
+	}
+	if selected {
+		marker, name = "  "+selectStyle.render("❯")+" ", selectStyle
 	}
 	label, second := c.label(r)
 	line := marker + icon + " " + pad(name.render(label), c.name) + "  "
@@ -723,13 +723,6 @@ func (c columns) render(r row, selected bool, mark string, width int, f facts) [
 	}
 	room := width - c.lead() - 2 - textWidth(block)
 	return []string{pad(line+fill(room), width-textWidth(block)) + block}
-}
-
-// The selected row's lines, on a background across the width.
-func highlight(line string, width int) string {
-	on := "\x1b[" + string(selectedStyle) + "m"
-	line = strings.NewReplacer("\x1b[m", "\x1b[m"+on, "\x1b[0m", "\x1b[0m"+on).Replace(line)
-	return on + pad(line, width) + "\x1b[m"
 }
 
 // Text cut to a width, ending in … when it does not fit.
