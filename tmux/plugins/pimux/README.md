@@ -161,21 +161,25 @@ not fit, its main text shrinks first, to 10 columns. Then the second column
 goes, from every row. Only when even that does not fit do the row's right-edge
 columns move to a second line, still against the right edge.
 
+The selection starts on the first row and stops on the headings too, where
+row keys do nothing. **Enter** on a heading folds its group under it: the
+heading then says how many rows it hides, e.g. `Not running (3)`, and an
+empty group's dim line goes too. Enter again unfolds it. A row whose group
+folds leaves the selection on its heading. A search shows the matches in
+folded groups too, and selects only rows, so Enter opens the match. Folds
+last as long as the dashboard.
+
 **Ctrl-S** groups the rows by directory instead, and Ctrl-S again by status.
 Each directory, a repository's main checkout (outside Git, Pi's own
 directory), heads its rows in their usual order; the directories are sorted
 by path, and a new session's row sits under the one new sessions come from.
-The selection stops on these headings too, where row keys do nothing and
-**Enter** folds the directory under its heading, which then says how many
-rows it hides, or unfolds it. A row whose directory folds leaves the
-selection on its heading, and Ctrl-S on a heading selects its first row. A
-search shows the matches in folded directories too, and selects only rows,
-so Enter opens the match. The grouping and the folds last as long as the
+Directories fold as the groups do, each grouping keeping its own folds, and
+Ctrl-S on a heading selects its first row. The grouping lasts as long as the
 dashboard.
 
 **Ctrl-T** pins the selected session, or unpins it. Pinned rows sit under
-**Pinned**, at the top in either grouping, with that grouping's second
-column:
+**Pinned**, at the top in either grouping, folded in both or in neither, with
+that grouping's second column:
 
 ```
   Pinned
@@ -227,8 +231,8 @@ The keys are the popup's, with these differences:
 - Ctrl-N types a name instead, `name` or `name@base`; Enter creates it without
   a task, and Esc goes back to the task. A `/` inside a name or a task is
   kept, so `fix@origin/main` works. With nothing typed, Enter opens the
-  selected row. ↑/↓ select at any time, and `?` on an empty input lists the
-  shortcuts.
+  selected row, or folds the selected heading. ↑/↓ select at any time, and
+  `?` on an empty input lists the shortcuts.
 - `/` on an empty input searches instead (fuzzy, like fzf): the input shows `/`
   and the list narrows as you type. Enter opens the selected match; Esc, or
   Backspace on an empty search, ends the search.

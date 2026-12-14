@@ -53,7 +53,7 @@ func sectionText(sections []section) string {
 		for _, r := range s.rows {
 			ids = append(ids, r.ID)
 		}
-		if len(s.hidden) > 0 {
+		if s.folded {
 			ids = append(ids, fmt.Sprintf("(%d)", len(s.hidden)))
 		}
 		got = append(got, s.title+"="+s.note+strings.Join(ids, ","))
@@ -108,7 +108,7 @@ func TestDashboardDirectories(t *testing.T) {
 		t.Fatalf("folded = %+v, %q", e, sectionText(d.sections()))
 	}
 	typeText(d, "another")
-	if press(d, "enter"); len(d.queue) != 2 || d.input != "" || !d.folded["/src/api"] {
+	if press(d, "enter"); len(d.queue) != 2 || d.input != "" || !d.folded["dir:/src/api"] {
 		t.Fatalf("enter with a task on a heading = %+v, folded %v", d.queue, d.folded)
 	}
 	press(d, "enter")
@@ -131,7 +131,7 @@ func TestDashboardDirectories(t *testing.T) {
 	if press(d, "up"); d.selected != "/repo/.worktrees/old" {
 		t.Fatalf("up in a search, selected %q", d.selected)
 	}
-	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" || !d.folded["/repo"] {
+	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" || !d.folded["dir:/repo"] {
 		t.Fatalf("enter in a search = %+v, folded %v", d.queue, d.folded)
 	}
 	d.queue = nil
@@ -147,6 +147,77 @@ func TestDashboardDirectories(t *testing.T) {
 	}
 	if press(d, "ctrl+s"); d.selected != "dir:/repo" {
 		t.Fatalf("back by directory, selected %q", d.selected)
+	}
+}
+
+func TestDashboardFoldsGroups(t *testing.T) {
+	d := loadedDashboard()
+	rows := dashboardRows()
+	rows[0].Path = "/src/api/.worktrees/fix-auth"
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: rows})
+	// By status too, the selection starts on the first row and stops on the
+	// headings, where row keys do nothing.
+	if press(d, "up"); d.selected != "group:Needs input" {
+		t.Fatalf("up from the first row, selected %q", d.selected)
+	}
+	for _, name := range []string{"ctrl+o", "ctrl+x", "ctrl+d", "ctrl+t"} {
+		if e := press(d, name); e.kind != "" || d.selected != "group:Needs input" || len(d.pins) != 0 {
+			t.Fatalf("%s on a heading = %+v, selected %q", name, e, d.selected)
+		}
+	}
+	// Enter on a heading folds its group to the heading and its count, an
+	// empty group's note too; the selection stays on it.
+	press(d, "down", "down", "down", "down", "down")
+	if e := press(d, "enter"); e.kind != "" || d.selected != "group:Not running" || sectionText(d.sections()) !=
+		"Needs input=%1|Working=Agents at work|Completed=%2|Not running=(2)" {
+		t.Fatalf("folded = %+v, %q, selected %q", e, sectionText(d.sections()), d.selected)
+	}
+	press(d, "up", "up", "up", "enter")
+	want := "Needs input=%1|Working=(0)|Completed=%2|Not running=(2)"
+	if got := sectionText(d.sections()); got != want || d.selected != "group:Working" {
+		t.Fatalf("folded empty group = %q, selected %q", got, d.selected)
+	}
+	// Folds are kept by heading, so the directories' are their own.
+	press(d, "down", "down", "ctrl+s")
+	if got := sectionText(d.sections()); got != "/repo=/repo/.worktrees/old,$4|/src/api=%1|/src/site=%2" || d.selected != "%2" {
+		t.Fatalf("by directory = %q, selected %q", got, d.selected)
+	}
+	press(d, "up", "enter", "ctrl+s")
+	if got := sectionText(d.sections()); got != want || d.selected != "%2" ||
+		!reflect.DeepEqual(d.folded, map[string]bool{"group:Working": true, "group:Not running": true, "dir:/src/site": true}) {
+		t.Fatalf("by status again = %q, selected %q, folded %v", got, d.selected, d.folded)
+	}
+	// A search shows a folded group's matches and selects only rows, so up
+	// and down stay on them and enter opens one. Once it ends, the selection
+	// goes to the folded heading.
+	typeText(d, "/repo")
+	if got := sectionText(d.sections()); got != "Not running=/repo/.worktrees/old,$4" ||
+		!reflect.DeepEqual(d.entries(), []string{"/repo/.worktrees/old", "$4"}) || d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("search = %q, entries %q, selected %q", got, d.entries(), d.selected)
+	}
+	if press(d, "up"); d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("up in a search, selected %q", d.selected)
+	}
+	if press(d, "down", "down"); d.selected != "$4" {
+		t.Fatalf("down in a search, selected %q", d.selected)
+	}
+	press(d, "up")
+	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" || !d.folded["group:Not running"] {
+		t.Fatalf("enter in a search = %+v, folded %v", d.queue, d.folded)
+	}
+	d.queue = nil
+	if press(d, "esc"); d.selected != "group:Not running" {
+		t.Fatalf("after the search, selected %q", d.selected)
+	}
+	// Enter again unfolds it.
+	if press(d, "enter"); sectionText(d.sections()) != "Needs input=%1|Working=(0)|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("unfolded = %q", sectionText(d.sections()))
+	}
+	// Pinned folds too, in either grouping.
+	press(d, "up", "up", "up", "up", "ctrl+t", "up", "enter")
+	if got := sectionText(d.sections()); !strings.HasPrefix(got, "Pinned=(1)|") || d.selected != "group:Pinned" {
+		t.Fatalf("folded pins = %q, selected %q", got, d.selected)
 	}
 }
 
@@ -189,7 +260,7 @@ func TestDashboardPins(t *testing.T) {
 	press(d, "ctrl+s")
 	typeText(d, "task")
 	press(d, "enter")
-	if press(d, "up", "up"); d.selected != "new:1" {
+	if press(d, "up", "up", "up", "up"); d.selected != "new:1" {
 		t.Fatalf("selected %q", d.selected)
 	}
 	if e := press(d, "ctrl+t"); e.kind != "" || len(d.pins) != 0 {
@@ -295,7 +366,8 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 	if d.selected != "%1" {
 		t.Fatalf("first row not selected: %q", d.selected)
 	}
-	press(d, "down", "ctrl+j")
+	// Headings are stops too.
+	press(d, "down", "down", "down", "down", "ctrl+j")
 	if d.selected != "/repo/.worktrees/old" {
 		t.Fatalf("selected = %q", d.selected)
 	}
@@ -303,7 +375,7 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 	reordered := []row{rows[2], rows[1], rows[0], rows[3]}
 	d.update(d.refresh(true))
 	d.update(rowsResult{rows: reordered})
-	if d.selected != "/repo/.worktrees/old" || d.index != 2 { // its place on screen
+	if d.selected != "/repo/.worktrees/old" || d.index != 6 { // its place on screen
 		t.Fatalf("selection lost on reorder: %q at %d", d.selected, d.index)
 	}
 	press(d, "down", "down")
@@ -319,10 +391,11 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 	if len(d.rows) != 3 || d.err == nil {
 		t.Fatalf("rows = %d, err = %v", len(d.rows), d.err)
 	}
-	// Up stops at the first row on screen, under its heading.
-	press(d, "up", "up", "up", "ctrl+k")
-	if d.selected != "%2" {
-		t.Fatalf("up stops at the first row: %q", d.selected)
+	// Up stops at the first heading: after a failed discovery, the first
+	// with rows.
+	press(d, "up", "up", "up", "up", "ctrl+k")
+	if d.selected != "group:Completed" {
+		t.Fatalf("up stops at the first heading: %q", d.selected)
 	}
 }
 
@@ -335,11 +408,11 @@ func TestDashboardKeys(t *testing.T) {
 		want  effect
 	}{
 		{nil, "enter", effect{kind: "jump", target: "%1"}},
-		{[]string{"down", "down"}, "enter", effect{kind: "resume", target: "/repo/.worktrees/old", name: "old"}},
-		{[]string{"down", "down", "down"}, "enter", effect{kind: "jump", target: "$4"}},
+		{[]string{"down", "down", "down", "down", "down"}, "enter", effect{kind: "resume", target: "/repo/.worktrees/old", name: "old"}},
+		{[]string{"down", "down", "down", "down", "down", "down"}, "enter", effect{kind: "jump", target: "$4"}},
 		{nil, "ctrl+o", effect{kind: "shell", target: "%1", name: "fix-auth"}},
 		{nil, "ctrl+x", effect{kind: "ask-stop", target: "%1"}},
-		{[]string{"down"}, "ctrl+d", effect{kind: "ask-remove", target: "%2"}},
+		{[]string{"down", "down", "down"}, "ctrl+d", effect{kind: "ask-remove", target: "%2"}},
 		{nil, "ctrl+p", effect{kind: "scope"}},
 		{nil, "ctrl+r", effect{kind: "rows"}},
 		{nil, "esc", effect{kind: "last"}},
@@ -423,7 +496,7 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 	// and up and down still select. A paste keeps its newlines.
 	typeText(d, "fix the login/")
 	d.update(key{text: "first\r\nsecond\rthird"})
-	press(d, "down")
+	press(d, "down", "down", "down")
 	if text, ghost := d.inputLine(); text != "fix the login/first\nsecond\nthird" || ghost != "" || d.mode != promptMode ||
 		len(d.visible()) != 4 || d.selected != "%2" {
 		t.Fatalf("task = %q, mode %d, %d rows, selected %q", text, d.mode, len(d.visible()), d.selected)
@@ -667,7 +740,7 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	}
 	// Ctrl-D, then Ctrl-D again in the prompt, forces at once.
 	d = loadedDashboard()
-	press(d, "down", "down")
+	press(d, "down", "down", "down", "down", "down")
 	if e := press(d, "ctrl+d"); !reflect.DeepEqual(e, effect{kind: "ask-remove", target: w.Path}) {
 		t.Fatalf("ctrl-d = %+v", e)
 	}

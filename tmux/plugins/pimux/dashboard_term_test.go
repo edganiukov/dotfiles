@@ -259,6 +259,21 @@ func TestDashboardViewDirectories(t *testing.T) {
 	}
 }
 
+func TestDashboardViewFoldedGroups(t *testing.T) {
+	m := &dashboardModel{d: *loadedDashboard(), width: 80, height: 24}
+	// Working, empty, and Not running fold to their heading and its count,
+	// dimmed; the selected one has the selected row's background.
+	press(&m.d, "down", "enter", "down", "down", "down", "enter")
+	styled, plain, _ := viewLines(t, m)
+	want := []string{"  Needs input", flush("    ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
+		"  Working (0)", "", "  Completed", flush("    ✤ docs      /src/site", "40m", 80), "", "  Not running (2)", ""}
+	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) ||
+		styled[14] != highlight("  \x1b[1;97mNot running\x1b[m\x1b[38;5;245m (2)\x1b[m", 80) ||
+		styled[9] != "  \x1b[1;97mWorking\x1b[m\x1b[38;5;245m (0)\x1b[m" {
+		t.Fatalf("folded groups:\n%s", strings.Join(styled[6:6+len(want)], "\n"))
+	}
+}
+
 func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 	// At 24 columns, an action's row has its age on a second line, which
 	// stays in view too.
@@ -293,7 +308,7 @@ func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 		}
 		// Back at the first row, the headings above it show again, below the
 		// header, empty Needs input's note too.
-		for range 30 {
+		for range 24 {
 			m.d.update(key{name: "up"})
 		}
 		if first := at(); first != 10 {

@@ -2402,6 +2402,12 @@ time.sleep(600)
         workspace = self.worktree("task")
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "❯ ▢ task\n" in self.screen(dashboard), "rows did not load")
+        # Enter on a status group's heading folds the group, and again unfolds it.
+        self.keys(dashboard, "Up", "Enter")
+        self.wait_until(lambda: "  Idle (1)\n" in self.screen(dashboard), "enter did not fold the group")
+        self.assertNotIn("▢ task", self.screen(dashboard))
+        self.keys(dashboard, "Enter", "Down")
+        self.wait_until(lambda: "  Idle\n  ❯ ▢ task\n" in self.screen(dashboard), "enter did not unfold the group")
         # Ctrl-S groups by directory, the row's status in its second column.
         self.keys(dashboard, "C-s")
         self.wait_until(lambda: "  ~/repo with 'quotes'\n  ❯ ▢ task  idle\n" in self.screen(dashboard),

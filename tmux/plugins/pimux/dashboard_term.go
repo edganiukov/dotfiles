@@ -542,15 +542,14 @@ func (m *dashboardModel) body() ([]string, int, int) {
 	if text := d.empty(); text != "" {
 		lines = append(lines, "  "+dimStyle.render(text))
 	}
-	// Rows and descriptions sit two columns in from their heading. A
-	// directory's heading can be selected, as a row is; folded, it says how
-	// many rows it hides.
+	// Rows and descriptions sit two columns in from their heading. A heading
+	// can be selected, as a row is; folded, it says how many rows it hides.
 	for _, s := range sections {
 		heading := "  " + headingStyle.render(s.title)
-		if len(s.hidden) > 0 {
+		if s.folded {
 			heading += dimStyle.render(fmt.Sprintf(" (%d)", len(s.hidden)))
 		}
-		if s.id != "" && s.id == d.selected {
+		if s.id == d.selected {
 			heading = highlight(heading, m.width)
 			first, last = len(lines), len(lines)
 		}

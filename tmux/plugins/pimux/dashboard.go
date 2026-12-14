@@ -270,7 +270,7 @@ type dashboard struct {
 	help     bool
 
 	byDirectory bool            // ctrl-s: the list grouped by directory, else by status
-	folded      map[string]bool // directories folded to their heading
+	folded      map[string]bool // groups and directories folded to their heading, by its ID
 	pins        map[string]bool // pinned sessions, by workspace path
 
 	prompt      promptKind
@@ -294,8 +294,14 @@ type section struct {
 	title  string
 	note   string // said in place of rows
 	rows   []row
-	id     string // a directory heading's, for the selection to land on
-	hidden []row  // a folded directory's rows, behind its heading
+	id     string // its heading's, for the selection to land on: group: or dir:
+	folded bool
+	hidden []row // a folded section's rows, behind its heading
+}
+
+// Whether a selection is a heading rather than a row.
+func isHeading(id string) bool {
+	return strings.HasPrefix(id, "group:") || strings.HasPrefix(id, "dir:")
 }
 
 // Headings by row rank.
@@ -319,7 +325,7 @@ var dashboardKeys = [][2]string{
 	{"ctrl-d", "remove the workspace; again to force"},
 	{"ctrl-l", "remove every merged workspace that is not running"},
 	{"ctrl-p", "this project only, or all projects"},
-	{"ctrl-s", "by status or by directory; enter folds a directory"},
+	{"ctrl-s", "by status or by directory; enter folds a group or directory"},
 	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
@@ -463,7 +469,8 @@ func (d *dashboard) progress() (title, detail string, waiting int) {
 // status or, after ctrl-s, by directory. By status: the headings with rows,
 // and the first three in their place even without, saying what lands there,
 // so rows coming and going do not move the rest. Before discovery answers,
-// after it fails, and during a search, only headings with rows.
+// after it fails, and during a search, only headings with rows. A folded
+// group or directory keeps only its heading, but not a search's matches.
 func (d *dashboard) sections() []section {
 	var pinned, rows []row
 	for _, r := range d.visible() {
@@ -475,14 +482,27 @@ func (d *dashboard) sections() []section {
 	}
 	var sections []section
 	if len(pinned) > 0 {
-		sections = append(sections, section{title: "Pinned", rows: pinned})
+		sections = append(sections, section{title: "Pinned", id: "group:Pinned", rows: pinned})
 	}
 	if d.byDirectory {
-		return append(sections, d.directories(rows)...)
+		sections = append(sections, d.directories(rows)...)
+	} else {
+		sections = append(sections, d.groups(rows)...)
 	}
+	for i, s := range sections {
+		if d.folded[s.id] && d.filter == "" {
+			sections[i] = section{title: s.title, id: s.id, folded: true, hidden: s.rows}
+		}
+	}
+	return sections
+}
+
+// By status, as sections describes.
+func (d *dashboard) groups(rows []row) []section {
+	var sections []section
 	all := d.answered && d.err == nil && d.filter == ""
 	for rank, title := range sectionTitles {
-		s := section{title: title}
+		s := section{title: title, id: "group:" + title}
 		for _, r := range rows {
 			if r.Rank == rank {
 				s.rows = append(s.rows, r)
@@ -498,9 +518,7 @@ func (d *dashboard) sections() []section {
 	return sections
 }
 
-// By directory: those with rows, sorted by path, each under a heading the
-// selection can land on. A folded directory hides its rows behind it, but
-// not a search's matches.
+// By directory: those with rows, sorted by path.
 func (d *dashboard) directories(rows []row) []section {
 	var sections []section
 	for _, r := range rows {
@@ -509,11 +527,7 @@ func (d *dashboard) directories(rows []row) []section {
 		if i < 0 {
 			i, sections = len(sections), append(sections, section{title: tilde(r.Root), id: id})
 		}
-		if d.folded[r.Root] && d.filter == "" {
-			sections[i].hidden = append(sections[i].hidden, r)
-		} else {
-			sections[i].rows = append(sections[i].rows, r)
-		}
+		sections[i].rows = append(sections[i].rows, r)
 	}
 	slices.SortFunc(sections, func(a, b section) int { return strings.Compare(a.title, b.title) })
 	return sections
@@ -541,13 +555,13 @@ func (d *dashboard) current() (row, bool) {
 	return row{}, false
 }
 
-// What the selection moves through, in screen order: the rows shown, and
-// the directories' headings. A search shows the matches in folded
-// directories too, so it skips the headings and enter opens a match.
+// What the selection moves through, in screen order: the headings and the
+// rows shown. A search shows the matches in folded groups and directories
+// too, so it skips the headings and enter opens a match.
 func (d *dashboard) entries() []string {
 	var ids []string
 	for _, s := range d.sections() {
-		if s.id != "" && d.filter == "" {
+		if d.filter == "" {
 			ids = append(ids, s.id)
 		}
 		for _, r := range s.rows {
@@ -557,8 +571,9 @@ func (d *dashboard) entries() []string {
 	return ids
 }
 
-// Keeps the selected row by ID; when it goes, the row now in its place, and
-// when its directory folds, the directory's heading.
+// Keeps the selected row or heading by ID; when its group or directory
+// folds, the heading. When it goes, the row now in its place, else the last
+// row before it, or nothing: a heading is only selected on purpose.
 func (d *dashboard) track() {
 	for _, s := range d.sections() {
 		if slices.ContainsFunc(s.hidden, func(r row) bool { return r.ID == d.selected }) {
@@ -570,18 +585,33 @@ func (d *dashboard) track() {
 		d.index = i
 		return
 	}
-	if len(ids) == 0 {
+	at := -1
+	for i, id := range ids {
+		if !isHeading(id) {
+			at = i
+			if i >= d.index {
+				break
+			}
+		}
+	}
+	if at < 0 {
 		d.selected = ""
 		return
 	}
-	d.index = min(max(d.index, 0), len(ids)-1)
-	d.selected = ids[d.index]
+	d.index, d.selected = at, ids[at]
 }
 
+// From the selection where it is now; with nothing selected, the entry in
+// the selection's last place.
 func (d *dashboard) move(by int) {
 	ids := d.entries()
 	if len(ids) == 0 {
 		return
+	}
+	if i := slices.Index(ids, d.selected); i >= 0 {
+		d.index = i
+	} else {
+		by = 0
 	}
 	d.index = min(max(d.index+by, 0), len(ids)-1)
 	d.selected = ids[d.index]
@@ -1043,9 +1073,9 @@ func (d *dashboard) listKey(k key) effect {
 			task := d.input
 			d.input = ""
 			return effect{kind: "new", prompt: task}
-		case strings.HasPrefix(d.selected, "dir:"):
-			// On a directory's heading, it folds or unfolds the directory.
-			d.folded = toggle(d.folded, strings.TrimPrefix(d.selected, "dir:"))
+		case isHeading(d.selected):
+			// On a heading, it folds or unfolds its group or directory.
+			d.folded = toggle(d.folded, d.selected)
 			d.track()
 			return effect{}
 		}
@@ -1075,10 +1105,11 @@ func (d *dashboard) listKey(k key) effect {
 			return effect{kind: "edit"}
 		}
 	case "ctrl+s":
-		// From a directory's heading, the selection goes to its first row.
+		// From a heading, the selection goes to its first row, which the
+		// other grouping shows.
 		for _, s := range d.sections() {
-			if s.id != "" && s.id == d.selected {
-				d.selected = slices.Concat(s.rows, s.hidden)[0].ID
+			if rows := slices.Concat(s.rows, s.hidden); s.id == d.selected && len(rows) > 0 {
+				d.selected = rows[0].ID
 			}
 		}
 		d.byDirectory = !d.byDirectory
@@ -1121,7 +1152,8 @@ func (d *dashboard) listKey(k key) effect {
 		case d.mode == searchMode && d.filter == "" && k.name == "backspace":
 			d.setMode(promptMode)
 		case d.mode == searchMode:
-			d.filter = edit(d.filter, k)
+			// A selection the search hides gives way to the first match.
+			d.filter, d.index = edit(d.filter, k), 0
 			d.track()
 		default:
 			d.input = edit(d.input, k)
