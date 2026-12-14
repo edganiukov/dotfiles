@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"os/signal"
 	"slices"
 	"strings"
@@ -26,7 +29,7 @@ import (
 
 func (a *app) runDashboard() error {
 	a.dashboard = true
-	m := &dashboardModel{d: dashboard{a: *a}, results: make(chan any)}
+	m := &dashboardModel{d: dashboard{a: *a, pins: loadPins()}, results: make(chan any)}
 	ctx, cancel := context.WithCancel(a.ctx)
 	m.d.a.ctx = ctx
 	if err := m.take(); err != nil {
@@ -99,7 +102,8 @@ type dashboardModel struct {
 }
 
 // Actions and queries run in the background on a copy of the app, and
-// hand back their results. It reports whether to quit.
+// hand back their results; the editor runs in the foreground. It reports
+// whether to quit.
 func (m *dashboardModel) do(e effect) bool {
 	a := m.d.a
 	switch {
@@ -112,22 +116,66 @@ func (m *dashboardModel) do(e effect) bool {
 			m.working.Done()
 			m.results <- result
 		}()
+	case e.kind == "edit":
+		// The editor has the terminal; what runs in the background meanwhile
+		// waits to hand back its results. A terminal that cannot be taken
+		// back closes its input, which ends the dashboard.
+		m.release()
+		result := runEditor(m.d.input)
+		_ = m.take()
+		m.d.update(result)
+	case e.kind == "pins":
+		// Saved at once, so that saves land in the order made.
+		_ = savePins(m.d.pins)
 	case e.kind != "":
 		go func() { m.results <- a.query(e) }()
 	}
 	return false
 }
 
-// Takes the terminal: raw mode, the alternate screen with bracketed paste
-// and focus reports, its cursor hidden for the one drawn on the input line,
-// and a reader for its input.
+// Runs the editor on a task in a temporary file, attached to the terminal:
+// $VISUAL, else $EDITOR, else vim, any arguments split on spaces. The task
+// is what it saved, but stays as it was when the editor fails, as Vim's :cq
+// does.
+func runEditor(task string) editResult {
+	file, err := os.CreateTemp("", "pimux-task-*.md")
+	if err != nil {
+		return editResult{task, err}
+	}
+	defer os.Remove(file.Name())
+	_, err = file.WriteString(task)
+	file.Close()
+	if err != nil {
+		return editResult{task, err}
+	}
+	args := strings.Fields(cmp.Or(os.Getenv("VISUAL"), os.Getenv("EDITOR"), "vim"))
+	cmd := exec.Command(args[0], append(args[1:], file.Name())...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	var failed *exec.ExitError
+	if err := cmd.Run(); errors.As(err, &failed) {
+		return editResult{task, nil}
+	} else if err != nil {
+		return editResult{task, err}
+	}
+	text, err := os.ReadFile(file.Name())
+	if err != nil {
+		return editResult{task, err}
+	}
+	return editResult{strings.TrimRight(string(text), "\n"), nil}
+}
+
+// Takes the terminal: raw mode, the alternate screen with bracketed paste,
+// focus reports and extended keys, its cursor hidden for the one drawn on
+// the input line, and a reader for its input. With extended keys (xterm's
+// modifyOtherKeys mode 1), tmux with extended-keys on sends shift-enter
+// apart from enter.
 func (m *dashboardModel) take() error {
 	raw, err := term.MakeRaw(0)
 	if err != nil {
 		return err
 	}
 	m.raw = raw
-	os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?25l")
+	os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[>4;1m\x1b[?25l")
 	m.resize()
 	m.input, m.stop = make(chan any), make(chan struct{})
 	go readInput(m.input, m.stop)
@@ -142,7 +190,7 @@ func (m *dashboardModel) release() {
 	close(m.stop)
 	for range m.input {
 	}
-	os.Stdout.WriteString("\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+	os.Stdout.WriteString("\x1b[>4m\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l")
 	_ = term.Restore(0, m.raw)
 	m.raw = nil
 }
@@ -261,7 +309,7 @@ func parseEvent(b []byte, timedOut bool) (any, int) {
 			}
 			return key{text: string(text)}, end + 1 + len(text) + 6
 		}
-		return nil, end + 1
+		return extendedKey(string(b[1 : end+1])), end + 1
 	case c == '\x1b':
 		if len(b) == 1 {
 			if timedOut {
@@ -294,6 +342,27 @@ func parseEvent(b []byte, timedOut bool) (any, int) {
 	}
 	r, n := utf8.DecodeRune(b)
 	return key{string(r), string(r)}, n
+}
+
+// With extended keys (see take), tmux sends keys it cannot otherwise tell
+// apart as CSI code;mod u, or as CSI 27;mod;code ~ with extended-keys-format
+// xterm. Shift-enter is new; other keys arrive as they did before, without
+// their modifiers but Alt. Other sequences have no use.
+func extendedKey(seq string) any {
+	var code, mod int
+	if _, err := fmt.Sscanf(seq, "[%d;%du", &code, &mod); err != nil {
+		if _, err := fmt.Sscanf(seq, "[27;%d;%d~", &mod, &code); err != nil {
+			return nil
+		}
+	}
+	if code == '\r' && mod == 2 {
+		return key{name: "shift+enter"}
+	}
+	event, _ := parseEvent([]byte(string(rune(code))), true)
+	if k, ok := event.(key); ok && (mod-1)&2 != 0 {
+		return key{name: "alt+" + k.name}
+	}
+	return event
 }
 
 // SGR styles. Colour 15 is bright white, as Lip Gloss wrote it.
@@ -341,6 +410,9 @@ var logo = func() [2]string {
 	}
 }()
 
+// The most lines a task takes on screen, so that the list keeps its room.
+const taskLines = 8
+
 // The screen's lines. The terminal's cursor stays hidden, for a steady one
 // drawn in reverse video on the input line: on the ghost text's first
 // character while nothing is typed, and none while a failure shows.
@@ -383,17 +455,32 @@ func (m *dashboardModel) view() []string {
 		}
 	}
 	input, ghost := d.inputLine()
-	input = lastPart(input, m.width-3)
-	line := boldStyle.render("❯") + " " + input
+	// A task wraps onto lines under its first, of which the last taskLines
+	// show, where the cursor is; anything else is one line, cut at its start.
+	field := []string{lastPart(input, m.width-3)}
+	if d.mode == promptMode && (d.prompt == noPrompt || d.prompt == failure) {
+		field = strings.Split(wrap(input, m.width-3), "\n")
+		field = field[max(len(field)-taskLines, 0):]
+	}
+	for i := range field {
+		indent := "  "
+		if i == 0 {
+			indent = boldStyle.render("❯") + " "
+		}
+		field[i] = indent + field[i]
+	}
+	end := len(field) - 1
 	switch {
 	case ghost != "":
 		first, size := utf8.DecodeRuneInString(ghost)
-		line += (dimStyle + ";" + cursorStyle).render(string(first)) + dimStyle.render(ghost[size:])
+		field[end] += (dimStyle + ";" + cursorStyle).render(string(first)) + dimStyle.render(ghost[size:])
 	case d.prompt != failure:
-		line += cursorStyle.render(" ")
+		field[end] += cursorStyle.render(" ")
 	}
 	rule := ruleStyle.render(strings.Repeat("─", m.width))
-	bottom = append(bottom, rule, line, rule)
+	bottom = append(bottom, rule)
+	bottom = append(bottom, field...)
+	bottom = append(bottom, rule)
 	// The shortcuts take the hint's place below the input, as in claude agents.
 	switch {
 	case d.help && d.prompt == noPrompt:
@@ -442,13 +529,32 @@ func (m *dashboardModel) body() ([]string, int, int) {
 	for _, s := range sections {
 		rows = append(rows, s.rows...)
 	}
-	c := layout(rows, m.width, d.facts)
+	// The second column: by status each row's directory, while the rows span
+	// more than one; by directory each row's status.
+	var second func(row) string
+	switch {
+	case d.byDirectory:
+		second = func(r row) string { return strings.ToLower(sectionTitles[r.Rank]) }
+	case slices.ContainsFunc(rows, func(r row) bool { return r.Root != rows[0].Root }):
+		second = func(r row) string { return lastPart(tilde(r.Root), dirMax) }
+	}
+	c := layout(rows, m.width, d.facts, second)
 	if text := d.empty(); text != "" {
 		lines = append(lines, "  "+dimStyle.render(text))
 	}
-	// Rows and descriptions sit two columns in from their heading.
+	// Rows and descriptions sit two columns in from their heading. A
+	// directory's heading can be selected, as a row is; folded, it says how
+	// many rows it hides.
 	for _, s := range sections {
-		lines = append(lines, "  "+headingStyle.render(s.title))
+		heading := "  " + headingStyle.render(s.title)
+		if len(s.hidden) > 0 {
+			heading += dimStyle.render(fmt.Sprintf(" (%d)", len(s.hidden)))
+		}
+		if s.id != "" && s.id == d.selected {
+			heading = highlight(heading, m.width)
+			first, last = len(lines), len(lines)
+		}
+		lines = append(lines, heading)
 		if s.note != "" {
 			lines = append(lines, "    "+dimStyle.render(s.note))
 		}
@@ -478,61 +584,62 @@ func (m *dashboardModel) body() ([]string, int, int) {
 	return lines, first, last
 }
 
-// Columns every row on screen shares, so that they line up: the name, with
-// its project after it while the rows span projects, then against the right
-// edge the changes, commits ahead, pull request and age, each as wide as its
+// Columns every row on screen shares, so that they line up: the name, a
+// second column while there is one (see body), then against the right edge
+// the changes, commits ahead, pull request and age, each as wide as its
 // widest and blank on a row without it.
 type columns struct {
-	name                         int
-	projects                     bool
+	name, second                 int
+	text                         func(row) string // the second column's, or nil
 	adds, dels, ahead, pull, age int
 }
 
-// The widest a name and a project get, and the narrowest a row's main text
+// The widest a name and a directory get, and the narrowest a row's main text
 // gets before its right block takes a line of its own.
-const nameMax, projectMax, textMin = 32, 20, 10
+const nameMax, dirMax, textMin = 32, 24, 10
 
 // Settles the columns for the rows on screen. While any row's main text
-// would get less than its minimum, the projects go, from every row; a row
-// that still does not fit wraps (see render).
-func layout(rows []row, width int, facts func(row) facts) columns {
-	var c columns
-	projects := map[string]bool{}
+// would get less than its minimum, the second column goes, from every row;
+// a row that still does not fit wraps (see render).
+func layout(rows []row, width int, facts func(row) facts, second func(row) string) columns {
+	c := columns{text: second}
 	for _, r := range rows {
-		if r.Project != "" {
-			projects[r.Project] = true
-		}
 		f := facts(r)
 		c.adds, c.dels, c.ahead = max(c.adds, textWidth(f.adds)), max(c.dels, textWidth(f.dels)), max(c.ahead, textWidth(f.ahead))
 		c.pull, c.age = max(c.pull, textWidth(notesText(f.pull))), max(c.age, textWidth(r.Age))
 	}
-	c.projects = len(projects) > 1
 	c.fitNames(rows)
-	if c.projects && slices.ContainsFunc(rows, func(r row) bool { return !c.fits(r, width, facts(r)) }) {
-		c.projects = false
+	if c.second > 0 && slices.ContainsFunc(rows, func(r row) bool { return !c.fits(r, width, facts(r)) }) {
+		c.text = nil
 		c.fitNames(rows)
 	}
 	return c
 }
 
 func (c *columns) fitNames(rows []row) {
-	c.name = 0
+	c.name, c.second = 0, 0
 	for _, r := range rows {
-		name, project := c.label(r)
-		c.name = max(c.name, textWidth(name+project))
+		name, second := c.label(r)
+		c.name, c.second = max(c.name, textWidth(name)), max(c.second, textWidth(second))
 	}
 }
 
-// A row's name, and its project while rows span projects.
-func (c columns) label(r row) (name, project string) {
-	if c.projects && r.Project != "" {
-		project = " · " + cut(r.Project, projectMax)
+// A row's name, and its second column while there is one.
+func (c columns) label(r row) (name, second string) {
+	if c.text != nil {
+		second = c.text(r)
 	}
-	return cut(r.Name, nameMax), project
+	return cut(r.Name, nameMax), second
 }
 
-// Where the main text starts: after the marker, the icon and the names.
-func (c columns) lead() int { return 6 + c.name + 2 }
+// Where the main text starts: after the marker, the icon, the name and the
+// second column.
+func (c columns) lead() int {
+	if c.second > 0 {
+		return 6 + c.name + 2 + c.second + 2
+	}
+	return 6 + c.name + 2
+}
 
 // A row's right block: its columns coloured, each padded to its width, two
 // apart, or "" for a row with nothing to show there.
@@ -577,8 +684,8 @@ func notesText(notes []note) string {
 	return text
 }
 
-// A row: its icon, its name in bright bold, its main text, and its right
-// block against the right edge. The main text fills the room between, cut
+// A row: its icon, its name in bright bold, its second column dimmed, its
+// main text, and its right block against the right edge. The main text fills the room between, cut
 // with …; when even its minimum does not fit, the right block takes a second
 // line, against the right edge too. A row an action waits on or runs on has
 // the action's mark for its icon, and is dimmed. Rows are nested under their
@@ -596,12 +703,11 @@ func (c columns) render(r row, selected bool, mark string, width int, f facts) [
 	if mark != "" {
 		icon, name, text = mark, dimStyle, dimStyle
 	}
-	label, project := c.label(r)
-	label = name.render(label)
-	if project != "" {
-		label += dimStyle.render(project)
+	label, second := c.label(r)
+	line := marker + icon + " " + pad(name.render(label), c.name) + "  "
+	if c.second > 0 {
+		line += pad(dimStyle.render(second), c.second) + "  "
 	}
-	line := marker + icon + " " + pad(label, c.name) + "  "
 	main := mainText(r)
 	fill := func(room int) string {
 		if main == "" || room <= 0 {

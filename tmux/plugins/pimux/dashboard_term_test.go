@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -71,10 +73,10 @@ func TestDashboardViewLayout(t *testing.T) {
 	// and the age against the right edge. Of the groups without rows, the
 	// first three stay in place, saying what lands there; Idle is left out.
 	text := strings.Join(plain, "\n")
-	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth · api  Allow npm test?", "4m", 80), "",
+	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
 		"  Working", "    Agents at work", "",
-		"  Completed", flush("    ✤ docs · site", "40m", 80), "",
-		"  Not running", flush("    ○ old · repo      unmerged", "3d", 80), "    ○ shell · repo    session", ""}
+		"  Completed", flush("    ✤ docs      /src/site", "40m", 80), "",
+		"  Not running", flush("    ○ old       /repo      unmerged", "3d", 80), "    ○ shell     /repo      session", ""}
 	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "    \x1b[38;5;245mAgents at work\x1b[m" {
 		t.Errorf("sections do not follow the header:\n%s", text)
 	}
@@ -187,6 +189,71 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 	}
 }
 
+func TestDashboardViewDirectories(t *testing.T) {
+	t.Setenv("HOME", "/home/me")
+	d := loadedDashboard()
+	rows := dashboardRows()
+	for i, root := range []string{"/home/me/dev/api", "/home/me/dev/site", "/repo", "/home/me/work/clients/acme/backend-service"} {
+		rows[i].Root = root
+	}
+	rows[1].Path = "/home/me/dev/site/.worktrees/docs"
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: rows})
+	m := &dashboardModel{d: *d, width: 80, height: 30}
+	list := func(n int) (styled, plain []string) {
+		t.Helper()
+		styled, plain, _ = viewLines(t, m)
+		return styled[6 : 6+n], plain[6 : 6+n]
+	}
+	// By status, the second column is each row's directory, with ~ for home
+	// and a long one cut at its start.
+	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth  ~/dev/api                 Allow npm test?", "4m", 80), "",
+		"  Working", "    Agents at work", "", "  Completed", flush("    ✤ docs      ~/dev/site", "40m", 80), "",
+		"  Not running", flush("    ○ old       /repo                     unmerged", "3d", 80), "    ○ shell     …ts/acme/backend-service  session"}
+	if _, plain := list(len(want)); !reflect.DeepEqual(plain, want) {
+		t.Fatalf("by status:\n%s", strings.Join(plain, "\n"))
+	}
+	// By directory, the headings are the directories, sorted, and the second
+	// column is each row's status, dimmed.
+	press(&m.d, "ctrl+s")
+	want = []string{"  /repo", flush("    ○ old       not running  unmerged", "3d", 80), "",
+		"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80), "",
+		"  ~/dev/site", flush("    ✤ docs      completed", "40m", 80), "",
+		"  ~/work/clients/acme/backend-service", "    ○ shell     not running  session"}
+	styled, plain := list(len(want))
+	if !reflect.DeepEqual(plain, want) || !strings.Contains(styled[1], "\x1b[38;5;245mnot running\x1b[m") {
+		t.Fatalf("by directory:\n%s", strings.Join(styled, "\n"))
+	}
+	// A selected heading has the selected row's background; folded, it says
+	// how many rows it hides, dimmed.
+	press(&m.d, "up", "enter")
+	styled, plain = list(6)
+	if want := []string{"  /repo", flush("    ○ old    not running  unmerged", "3d", 80), "", "  ~/dev/api (1)", "", "  ~/dev/site"}; !reflect.DeepEqual(plain, want) ||
+		styled[3] != highlight("  \x1b[1;97m~/dev/api\x1b[m\x1b[38;5;245m (1)\x1b[m", 80) || strings.Contains(strings.Join(plain, "\n"), "❯") {
+		t.Fatalf("folded:\n%s", strings.Join(styled, "\n"))
+	}
+	// Pinned rows come first, their second column as their view's.
+	press(&m.d, "down", "down", "ctrl+t")
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  Pinned", flush("  ❯ ✤ docs   completed", "40m", 80)}) {
+		t.Fatalf("pinned by directory:\n%s", strings.Join(plain, "\n"))
+	}
+	press(&m.d, "ctrl+s")
+	if _, plain = list(4); !reflect.DeepEqual(plain, []string{"  Pinned", flush("  ❯ ✤ docs      ~/dev/site", "40m", 80), "", "  Needs input"}) {
+		t.Fatalf("pinned by status:\n%s", strings.Join(plain, "\n"))
+	}
+	// By directory, the second column shows for one directory too, and goes
+	// when the window is too narrow.
+	press(&m.d, "ctrl+s", "up", "enter")
+	typeText(&m.d, "/fix")
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80)}) {
+		t.Fatalf("one directory:\n%s", strings.Join(plain, "\n"))
+	}
+	m.width = 43
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  Allow npm test?", "4m", 43)}) {
+		t.Fatalf("narrow:\n%s", strings.Join(plain, "\n"))
+	}
+}
+
 func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 	// At 24 columns, an action's row has its age on a second line, which
 	// stays in view too.
@@ -280,6 +347,12 @@ func TestDashboardInput(t *testing.T) {
 		{"\x1b[", false, nil, "\x1b["},
 		{"\x1b[1;5", true, nil, ""},
 		{"\x1bx\x1b\x0e", false, []any{key{name: "alt+x"}, key{name: "alt+ctrl+n"}}, ""},
+		// With extended keys, tmux sends shift-enter apart from enter, as CSI u
+		// or as xterm does; keys that only now arrive so are as before, but Alt.
+		{"\x1b[13;2u\x1b[27;2;13~", false, []any{key{name: "shift+enter"}, key{name: "shift+enter"}}, ""},
+		{"\x1b[32;2u\x1b[27;2;32~\x1b[127;2u\x1b[13;5u\x1b[27;2;27~\x1b[13;7u\x1b[9;5u", false, []any{key{"space", " "},
+			key{"space", " "}, key{name: "backspace"}, key{name: "enter"}, key{name: "esc"}, key{name: "alt+enter"}, key{name: "ctrl+i"}}, ""},
+		{"\x1b[13;2", false, nil, "\x1b[13;2"},
 		// Characters and pastes split across reads wait for the rest.
 		{"\xe6\x97", false, nil, "\xe6\x97"},
 		{"\x1b[200~abc", true, nil, "\x1b[200~abc"},
@@ -359,15 +432,15 @@ func TestDashboardViewRows(t *testing.T) {
 		}
 		return styled
 	}
-	view(160, []string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 160), ""})
+	view(160, []string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", blocks[0], 160), ""})
 	working := []string{"  Working", "    Agents at work", ""}
-	styled := view(100, slices.Concat([]string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 100), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs · site     "+reply, blocks[1], 100), ""},
-		[]string{"  Not running", flush("    ○ old · repo      unmerged", blocks[2], 100), "    ○ shell · repo    session"}))
-	// The name is bright, its project dim; the main text is plain, but for a
+	styled := view(100, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", blocks[0], 100), ""}, working,
+		[]string{"  Completed", flush("    ✤ docs      /src/site  "+reply, blocks[1], 100), ""},
+		[]string{"  Not running", flush("    ○ old       /repo      unmerged", blocks[2], 100), "    ○ shell     /repo      session"}))
+	// The name is bright, its directory dim; the main text is plain, but for a
 	// question in the waiting state's red. Additions are green, deletions
 	// red, a merged pull request purple, and the rest dim.
-	if !strings.Contains(styled[13], "\x1b[1;97mdocs\x1b[m\x1b[38;5;245m · site\x1b[m     "+reply+" ") || !strings.HasSuffix(styled[13],
+	if !strings.Contains(styled[13], "\x1b[1;97mdocs\x1b[m      \x1b[38;5;245m/src/site\x1b[m  "+reply+" ") || !strings.HasSuffix(styled[13],
 		" \x1b[38;5;142m+5\x1b[m \x1b[38;5;167m−2\x1b[m  \x1b[38;5;245m↑1\x1b[m  \x1b[38;5;175m#118 merged\x1b[m  \x1b[38;5;245m40m\x1b[m") {
 		t.Errorf("row colours: %q", styled[13])
 	}
@@ -385,16 +458,16 @@ func TestDashboardViewRows(t *testing.T) {
 			t.Errorf("selected row lacks %q: %q", want, styled[7])
 		}
 	}
-	// Narrower, the main text is cut, down to 10 columns; then the projects
-	// go from every row; then a row whose main text still does not fit has
-	// its right block on a second line, against the right edge.
-	view(70, slices.Concat([]string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 70), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs · site     "+cut(reply, 18), blocks[1], 70)}))
-	view(62, slices.Concat([]string{flush("  ❯ ◆ fix-auth · api  Allow npm…", blocks[0], 62), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs · site     Updated t…", blocks[1], 62)}))
-	view(61, slices.Concat([]string{flush("  ❯ ◆ fix-auth  Allow npm test?", blocks[0], 61), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      "+cut(reply, 15), blocks[1], 61), ""},
-		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 61)}))
+	// Narrower, the main text is cut, down to 10 columns; then the second
+	// column goes from every row; then a row whose main text still does not
+	// fit has its right block on a second line, against the right edge.
+	view(70, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm te…", blocks[0], 70), ""}, working,
+		[]string{"  Completed", flush("    ✤ docs      /src/site  "+cut(reply, 13), blocks[1], 70)}))
+	view(67, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm…", blocks[0], 67), ""}, working,
+		[]string{"  Completed", flush("    ✤ docs      /src/site  Updated t…", blocks[1], 67)}))
+	view(66, slices.Concat([]string{flush("  ❯ ◆ fix-auth  Allow npm test?", blocks[0], 66), ""}, working,
+		[]string{"  Completed", flush("    ✤ docs      "+cut(reply, 20), blocks[1], 66), ""},
+		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 66)}))
 	styled = view(55, slices.Concat([]string{"  ❯ ◆ fix-auth  Allow npm test?", flush("", blocks[0], 55), ""}, working,
 		[]string{"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""},
 		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 55)}))
@@ -403,14 +476,15 @@ func TestDashboardViewRows(t *testing.T) {
 		t.Errorf("wrapped selected row:\n%q\n%q", styled[7], styled[8])
 	}
 	view(30, []string{"  ❯ ◆ fix-auth  Allow npm tes…", "    +12 −1  ↑2  #123 ✓", ""})
-	// Rows of one project have no project, and only the columns they use.
+	// Rows in one directory have no second column, and only the columns
+	// they use.
 	typeText(&m.d, "/repo")
 	view(100, []string{flush("  ❯ ○ old    unmerged", "↑1  #101 closed  3d", 100), "    ○ shell  session"})
 	press(&m.d, "esc")
 	// A long name is cut.
 	rows[3].Name = strings.Repeat("n", 40)
 	m.d.update(rowsResult{rows: rows})
-	if _, plain, _ := viewLines(t, m); !slices.Contains(plain, "    ○ "+strings.Repeat("n", 31)+"… · repo  session") {
+	if _, plain, _ := viewLines(t, m); !slices.Contains(plain, "    ○ "+strings.Repeat("n", 31)+"…  /repo      session") {
 		t.Errorf("long name:\n%s", strings.Join(plain, "\n"))
 	}
 	m.width = 90
@@ -423,19 +497,111 @@ func TestDashboardViewRows(t *testing.T) {
 	if plain[n-6] != "  ✓ PR #118 merged" || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;142m✓") || plain[n-5] != "  ⚠ force: discards 1 unmerged commit" {
 		t.Fatalf("merged pull request:\n%s", strings.Join(plain, "\n"))
 	}
-	// A task wider than the input line shows its end, where the cursor is.
+	// A task wider than the input line wraps, the cursor at its end; a name
+	// shows its end, where the cursor is.
 	press(&m.d, "esc")
 	m.width = 30
 	typeText(&m.d, "a task that does not fit on the input line")
 	_, plain, x := viewLines(t, m)
-	if got := plain[len(plain)-3]; got != "❯ … not fit on the input line" || x != 29 {
+	if got := plain[len(plain)-4 : len(plain)-2]; !reflect.DeepEqual(got, []string{"❯ a task that does not fit", "  on the input line"}) || x != 19 {
 		t.Fatalf("long task %q, cursor at %d", got, x)
 	}
+	press(&m.d, "ctrl+n")
+	typeText(&m.d, "a name that does not fit on the input line")
+	_, plain, x = viewLines(t, m)
+	if got := plain[len(plain)-3]; got != "❯ … not fit on the input line" || x != 29 {
+		t.Fatalf("long name %q, cursor at %d", got, x)
+	}
+}
+
+func TestDashboardViewTaskLines(t *testing.T) {
+	m := &dashboardModel{d: *loadedDashboard(), width: 30, height: 24}
+	rule := strings.Repeat("─", 30)
+	// A task's lines sit under its first, a long one wrapped, with the cursor
+	// at its end.
+	typeText(&m.d, "fix the login")
+	press(&m.d, "shift+enter")
+	m.d.update(key{text: "a task that does not fit on the input line\nthen"})
+	_, plain, x := viewLines(t, m)
+	want := []string{rule, "❯ fix the login", "  a task that does not fit", "  on the input line", "  then", rule, "  ? for shortcuts"}
+	if got := plain[len(plain)-len(want):]; !reflect.DeepEqual(got, want) || x != 6 {
+		t.Fatalf("task lines, cursor at %d:\n%s", x, strings.Join(plain, "\n"))
+	}
+	// Past taskLines lines, the last show, and the list keeps its room.
+	for i := range 10 {
+		press(&m.d, "shift+enter")
+		typeText(&m.d, fmt.Sprint(i))
+	}
+	_, plain, x = viewLines(t, m)
+	want = []string{rule, "❯ 2", "  3", "  4", "  5", "  6", "  7", "  8", "  9", rule, "  ? for shortcuts"}
+	if got := plain[len(plain)-len(want):]; !reflect.DeepEqual(got, want) || x != 3 || plain[6] != "  Needs input" {
+		t.Fatalf("long task, cursor at %d:\n%s", x, strings.Join(plain, "\n"))
+	}
+	// Behind a failure the task keeps its lines, without a cursor.
+	m.d.update(doneResult{action: effect{kind: "new", target: "x"}, err: errors.New("x")})
+	if _, plain, x = viewLines(t, m); plain[len(plain)-3] != "  9" || x != -1 {
+		t.Fatalf("behind a failure, cursor at %d:\n%s", x, strings.Join(plain, "\n"))
+	}
+	// On a very small terminal, the task's end and its cursor stay in view.
+	press(&m.d, "enter")
+	m.width, m.height = 12, 6
+	if _, plain, x = viewLines(t, m); plain[len(plain)-3] != "  9" || x != 3 {
+		t.Fatalf("small terminal, cursor at %d:\n%s", x, strings.Join(plain, "\n"))
+	}
+}
+
+func TestDashboardEditor(t *testing.T) {
+	dir, tmp := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	// The editor notes its arguments and the task it is given, saves $SAVE,
+	// and exits with $EXIT, 1 as Vim's :cq does.
+	editor := filepath.Join(dir, "editor")
+	script := "#!/bin/sh\nfor file; do :; done\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncp \"$file\" \"$0.task\"\n" +
+		"printf '%s' \"$SAVE\" > \"$file\"\nexit \"${EXIT:-0}\"\n"
+	if err := os.WriteFile(editor, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SAVE", "fix the login\nand the logout\n\n")
+	t.Setenv("EXIT", "0")
+	run := func(task string, want editResult, args ...string) {
+		t.Helper()
+		got := runEditor(task)
+		if got.text != want.text || (got.err == nil) != (want.err == nil) {
+			t.Fatalf("runEditor(%q) = %+v, want %+v", task, got, want)
+		}
+		if left, _ := os.ReadDir(tmp); len(left) > 0 {
+			t.Fatalf("temporary file left: %v", left)
+		}
+		if want.err != nil {
+			return
+		}
+		noted, _ := os.ReadFile(editor + ".args")
+		given, _ := os.ReadFile(editor + ".task")
+		lines := strings.Split(strings.TrimSuffix(string(noted), "\n"), "\n")
+		if !slices.Equal(lines[:len(lines)-1], args) || !strings.HasPrefix(lines[len(lines)-1], tmp) || string(given) != task {
+			t.Fatalf("editor ran with %q on %q", lines, given)
+		}
+	}
+	// $EDITOR, with its arguments, on the task; what it saved, without
+	// trailing newlines, comes back. From an empty task too.
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", editor+" -f")
+	run("fix the login", editResult{text: "fix the login\nand the logout"}, "-f")
+	run("", editResult{text: "fix the login\nand the logout"}, "-f")
+	// $VISUAL comes first.
+	t.Setenv("VISUAL", editor)
+	run("x", editResult{text: "fix the login\nand the logout"})
+	// A failed editor keeps the task; one that does not start says why.
+	t.Setenv("EXIT", "1")
+	run("keep", editResult{text: "keep"})
+	t.Setenv("VISUAL", filepath.Join(dir, "missing"))
+	run("keep", editResult{text: "keep", err: errors.New("not found")})
 }
 
 func TestDashboardViewQueue(t *testing.T) {
 	m := &dashboardModel{d: *loadedDashboard(), width: 80, height: 28}
 	d := &m.d
+	d.a.dir = "/repo" // where new sessions come from
 	w := workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"}
 	typeText(d, "fix the login redirect loop")
 	press(d, "enter")
@@ -451,8 +617,8 @@ func TestDashboardViewQueue(t *testing.T) {
 	styled, plain, _ := viewLines(t, m)
 	text := strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠋ naming…         fix the login redirect loop\n    · docs-fix        queued\n",
-		"  Not running\n" + flush("    · old · repo      queued", "3d", 80) + "\n    ○ shell",
+		"  Working\n    ⠋ naming…   /repo      fix the login redirect loop\n    · docs-fix  /repo      queued\n",
+		"  Not running\n" + flush("    · old       /repo      queued", "3d", 80) + "\n    ○ shell",
 		"  ⠋ naming · fix the login redirect loop · +2 queued\n" + strings.Repeat("─", 80),
 	} {
 		if !strings.Contains(text, want) {
@@ -460,7 +626,7 @@ func TestDashboardViewQueue(t *testing.T) {
 		}
 	}
 	all := strings.Join(styled, "\n")
-	for _, want := range []string{"    \x1b[38;5;214m⠋\x1b[m \x1b[38;5;245mnaming…", "    \x1b[38;5;245m·\x1b[m \x1b[38;5;245mold\x1b[m\x1b[38;5;245m · repo\x1b[m      \x1b[38;5;245mqueued",
+	for _, want := range []string{"    \x1b[38;5;214m⠋\x1b[m \x1b[38;5;245mnaming…", "    \x1b[38;5;245m·\x1b[m \x1b[38;5;245mold\x1b[m       \x1b[38;5;245m/repo\x1b[m      \x1b[38;5;245mqueued",
 		"\x1b[38;5;214m⠋\x1b[m naming\x1b[38;5;245m · fix the login redirect loop\x1b[m\x1b[38;5;245m · +2 queued\x1b[m"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in\n%s", want, all)
@@ -474,7 +640,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, _ = viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠸ fix-login       creating…\n",
+		"  Working\n    ⠸ fix-login  /repo      creating…\n",
 		"  ⠸ creating fix-login · Preparing worktree (new branch 'fix-login') · +2 queued\n",
 	} {
 		if !strings.Contains(text, want) {
@@ -497,7 +663,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, x := viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Not running\n" + flush("    ⠸ old · repo      removing…", "3d", 80) + "\n",
+		"  Not running\n" + flush("    ⠸ old       /repo      removing…", "3d", 80) + "\n",
 		"  ⠸ removing old\n  ✗ Could not create docs-fix\n  branch already exists: docs-fix\n" + strings.Repeat("─", 80) + "\n❯\n",
 	} {
 		if !strings.Contains(text, want) || x != -1 {

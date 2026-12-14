@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -327,6 +328,33 @@ func TestRegistryRoundTrip(t *testing.T) {
 	}
 	if err := updateRegistry([]workspace{task}, nil); err == nil {
 		t.Fatal("overwrote an unreadable registry")
+	}
+}
+
+func TestPinsRoundTrip(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	path := filepath.Join(state, "pimux", "pins.json")
+	if pins := loadPins(); len(pins) != 0 {
+		t.Fatalf("missing pins = %v", pins)
+	}
+	// Pins whose workspace is gone are dropped as they are saved.
+	live, gone := t.TempDir(), filepath.Join(state, "gone")
+	if err := savePins(map[string]bool{live: true, gone: true}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "[\n  \""+live+"\"\n]\n" {
+		t.Fatalf("pins.json = %q", data)
+	}
+	if pins := loadPins(); !reflect.DeepEqual(pins, map[string]bool{live: true}) {
+		t.Fatalf("pins = %v", pins)
+	}
+	// An unreadable file is no pins.
+	if err := os.WriteFile(path, []byte("[broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if pins := loadPins(); len(pins) != 0 {
+		t.Fatalf("broken pins = %v", pins)
 	}
 }
 

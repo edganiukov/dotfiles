@@ -2450,14 +2450,40 @@ time.sleep(600)
     def test_dashboard_names_a_pasted_task_from_its_words_when_naming_fails(self):
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "describe a task" in self.screen(dashboard), "dashboard did not show its input")
-        # A paste keeps its newlines, shown as ↵, and a task starting with @ is not a file for Pi.
+        # A paste keeps its newlines, and a task starting with @ is not a file for Pi.
         self.tmux("set-buffer", "@notes.md first line\nsecond line")
         self.tmux("paste-buffer", "-p", "-t", dashboard)
-        self.wait_until(lambda: "❯ @notes.md first line↵second line" in self.screen(dashboard), "paste did not show")
+        self.wait_until(lambda: "❯ @notes.md first line\n  second line" in self.screen(dashboard), "paste did not show")
         self.keys(dashboard, "Enter")
         self.wait_until(lambda: (self.root / "pi.json").exists(), "creation did not start Pi", tries=300)
         self.assertEqual(self.wait_for_pi()["args"], ["--name", "notes-md-first-line-second", "--",
                                                       " @notes.md first line\nsecond line"])
+
+    def test_dashboard_task_takes_new_lines_and_the_editor(self):
+        # As in tmux.conf: tmux sends Shift-Enter apart from Enter only to a
+        # pane that asks for it, as the dashboard does.
+        self.tmux("set-option", "-g", "extended-keys", "on")
+        self.tmux("set-option", "-g", "extended-keys-format", "csi-u")
+        # The editor notes its arguments and adds a line to the task.
+        self.executable("editor", '#!/bin/sh\nprintf "%s\\n" "$@" > "$TEST_DIR/editor.args"\n'
+                                  'printf "\\nfrom the editor\\n" >> "$2"\n')
+        self.tmux("set-environment", "-g", "VISUAL", f"{self.bin / 'editor'} -f")
+        (self.root / "naming-reply").write_text("Fix Login\n")
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "fix the login", "S-Enter", "and the logout")
+        self.wait_until(lambda: "❯ fix the login\n  and the logout" in self.screen(dashboard), "Shift-Enter did not start a line")
+        # Ctrl-G hands the terminal to the editor, and the dashboard comes back
+        # with what it saved, for Enter.
+        self.keys(dashboard, "C-g")
+        self.wait_until(lambda: "  from the editor" in self.screen(dashboard), "the editor's text did not come back")
+        screen = self.screen(dashboard)
+        self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"), screen)
+        self.assertRegex(screen, "❯ fix the login\n  and the logout\n  from the editor *\n" + "─" * 80 + "\n  \\? for shortcuts\n*$")
+        args = (self.root / "editor.args").read_text().splitlines()
+        self.assertEqual(args[0], "-f")
+        self.assertFalse(Path(args[1]).exists())
+        self.keys(dashboard, "Enter")
+        self.assertEqual(self.wait_for_pi()["args"], ["--name", "fix-login", "--", "fix the login\nand the logout\nfrom the editor"])
 
     def test_dashboard_rows_show_activity_changes_and_pull_request(self):
         (self.repo / "base.txt").write_text("x\ny\n")

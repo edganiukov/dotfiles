@@ -14,10 +14,11 @@ type row struct {
 	ID, Display string
 	Sidebar     string
 	// The same columns as fields, for the dashboard to lay out itself, with
-	// the workspace and Pi's latest action for its detail line.
+	// the workspace and Pi's latest action for its detail line, and the main
+	// checkout of its repository (outside Git its own directory) to group by.
 	State                                       agentState
 	Name, Location, Project, Status, Age, Title string
-	Path, Activity                              string
+	Path, Activity, Root                        string
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.

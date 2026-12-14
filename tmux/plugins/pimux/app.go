@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1455,6 +1456,16 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			width = a.terminalWidth()
 		}
 	}
+	// Each directory's main worktree, asked of Git once: "" outside Git.
+	mainsByDir := make(map[string]string)
+	mainOf := func(dir string) string {
+		main, ok := mainsByDir[dir]
+		if !ok {
+			main, _ = a.mainWorktree(dir)
+			mainsByDir[dir] = main
+		}
+		return main
+	}
 	piSessions := make(map[string]bool)
 	for _, p := range panes {
 		dirs[p.Path] = true
@@ -1477,7 +1488,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		if scope != "" {
 			// Another repository can be checked out inside the project's
 			// directory, so compare main worktrees rather than paths.
-			if main, err := a.mainWorktree(path); err != nil || main != scope {
+			if mainOf(path) != scope {
 				continue
 			}
 		}
@@ -1490,7 +1501,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			}
 		}
 		r := makeRow(p.ID, p.Session, p.Location, a.project(path), p.State, "", stateAge(p.Since, now), title, width)
-		r.Path, r.Activity = path, p.Activity
+		r.Path, r.Activity, r.Root = path, p.Activity, cmp.Or(mainOf(path), path)
 		if since, err := strconv.ParseInt(p.Since, 10, 64); err == nil && since > 0 {
 			r.Since = since
 		}
@@ -1504,8 +1515,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		mains[scope] = true
 	} else {
 		for dir := range dirs {
-			main, err := a.mainWorktree(dir)
-			if err == nil {
+			if main := mainOf(dir); main != "" {
 				mains[main] = true
 			}
 		}
@@ -1583,7 +1593,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			committed, _ := a.git(main, "log", "-1", "--format=%ct", "refs/heads/"+tree.Branch)
 			r := makeRow(tree.Path, tree.Branch, "-", filepath.Base(main), "stopped",
 				a.removability(w, panes), stateAge(committed, now), "", width)
-			r.Path = tree.Path
+			r.Path, r.Root = tree.Path, main
 			if since, err := strconv.ParseInt(committed, 10, 64); err == nil && since > 0 {
 				r.Since = since
 			}
@@ -1602,13 +1612,11 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			continue
 		}
 		seen[p.SessionID] = true
-		if scope != "" {
-			if main, err := a.mainWorktree(p.Workspace); err != nil || main != scope {
-				continue
-			}
+		if scope != "" && mainOf(p.Workspace) != scope {
+			continue
 		}
 		r := makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "", width)
-		r.Path = p.Workspace
+		r.Path, r.Root = p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
 		rows = append(rows, r)
 	}
 	sort.Slice(rows, func(i, j int) bool {

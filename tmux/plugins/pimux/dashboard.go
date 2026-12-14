@@ -137,7 +137,8 @@ const (
 // workspaces (resume, shell, new, stop, remove) queue and run one at a time
 // in the background; the rest run at once in the background: jump, and the
 // queries rows, scope, ask-stop, ask-remove, last (previous session),
-// autoname, details and version.
+// autoname, details and version. Edit runs the editor on the task, in the
+// foreground, and pins saves the pins.
 type effect struct {
 	kind, target, scope string
 	check               bool   // rows: only if the dashboard is visible
@@ -240,6 +241,10 @@ type (
 	}
 	nameResult    struct{ prompt, name string }
 	versionResult string // pi --version
+	editResult    struct {
+		text string // the task the editor saved, or as it was
+		err  error  // the editor did not start
+	}
 )
 
 type dashboard struct {
@@ -258,9 +263,13 @@ type dashboard struct {
 	input    string // a task, a name, or a prompt's answer
 	mode     inputMode
 	filter   string
-	selected string // a row ID, kept across refreshes
+	selected string // a row ID, or a directory heading's, kept across refreshes
 	index    int    // its position, for when that row goes
 	help     bool
+
+	byDirectory bool            // ctrl-s: the list grouped by directory, else by status
+	folded      map[string]bool // directories folded to their heading
+	pins        map[string]bool // pinned sessions, by workspace path
 
 	prompt      promptKind
 	asked       string // the row a stop or removal prompt is about
@@ -279,9 +288,11 @@ type dashboard struct {
 }
 
 type section struct {
-	title string
-	note  string // said in place of rows
-	rows  []row
+	title  string
+	note   string // said in place of rows
+	rows   []row
+	id     string // a directory heading's, for the selection to land on
+	hidden []row  // a folded directory's rows, behind its heading
 }
 
 // Headings by row rank.
@@ -296,12 +307,16 @@ var sectionNotes = [...]string{
 
 var dashboardKeys = [][2]string{
 	{"enter", "start a session on the typed task, else open the row"},
+	{"⇧ enter", "start a new line in the task"},
+	{"ctrl-g", "edit the task in $EDITOR"},
 	{"ctrl-n", "type a session name instead: name or name@base"},
 	{"/", "search the list, from an empty input"},
 	{"ctrl-o", "shell in the agent's worktree"},
 	{"ctrl-x", "stop Pi"},
 	{"ctrl-d", "remove the workspace; again to force"},
 	{"ctrl-p", "this project only, or all projects"},
+	{"ctrl-s", "by status or by directory; enter folds a directory"},
+	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
 	{"esc", "clear the input, leave a prompt, or go to the last session"},
@@ -376,7 +391,7 @@ func (d *dashboard) visible() []row {
 			continue
 		}
 		name, _, _ := strings.Cut(j.action.target, "@")
-		r := row{ID: j.row(), Rank: 1, State: busy, Name: name, Status: j.label(), Title: j.action.prompt}
+		r := row{ID: j.row(), Rank: 1, State: busy, Name: name, Status: j.label(), Title: j.action.prompt, Root: d.a.dir}
 		if name == "" {
 			r.Name, r.Status = r.Status, ""
 		} else if j.started {
@@ -436,14 +451,28 @@ func (d *dashboard) progress() (title, detail string, waiting int) {
 	return actionVerbs[j.action.kind][2] + " " + d.label(j.action), detail, waiting - 1
 }
 
-// The headings with rows, and the first three in their place even without,
-// saying what lands there, so rows coming and going do not move the rest.
-// Before discovery answers, after it fails, and during a search, only
-// headings with rows.
+// Pinned rows first, under their own heading while there are any; then by
+// status or, after ctrl-s, by directory. By status: the headings with rows,
+// and the first three in their place even without, saying what lands there,
+// so rows coming and going do not move the rest. Before discovery answers,
+// after it fails, and during a search, only headings with rows.
 func (d *dashboard) sections() []section {
-	rows := d.visible()
-	all := d.answered && d.err == nil && d.filter == ""
+	var pinned, rows []row
+	for _, r := range d.visible() {
+		if d.pinned(r) {
+			pinned = append(pinned, r)
+		} else {
+			rows = append(rows, r)
+		}
+	}
 	var sections []section
+	if len(pinned) > 0 {
+		sections = append(sections, section{title: "Pinned", rows: pinned})
+	}
+	if d.byDirectory {
+		return append(sections, d.directories(rows)...)
+	}
+	all := d.answered && d.err == nil && d.filter == ""
 	for rank, title := range sectionTitles {
 		s := section{title: title}
 		for _, r := range rows {
@@ -460,6 +489,31 @@ func (d *dashboard) sections() []section {
 	}
 	return sections
 }
+
+// By directory: those with rows, sorted by path, each under a heading the
+// selection can land on. A folded directory hides its rows behind it, but
+// not a search's matches.
+func (d *dashboard) directories(rows []row) []section {
+	var sections []section
+	for _, r := range rows {
+		id := "dir:" + r.Root
+		i := slices.IndexFunc(sections, func(s section) bool { return s.id == id })
+		if i < 0 {
+			i, sections = len(sections), append(sections, section{title: tilde(r.Root), id: id})
+		}
+		if d.folded[r.Root] && d.filter == "" {
+			sections[i].hidden = append(sections[i].hidden, r)
+		} else {
+			sections[i].rows = append(sections[i].rows, r)
+		}
+	}
+	slices.SortFunc(sections, func(a, b section) int { return strings.Compare(a.title, b.title) })
+	return sections
+}
+
+// A pin belongs to a session's workspace, which keeps its path whether Pi
+// runs there, a shell does, or nothing; outside one, to Pi's directory.
+func (d *dashboard) pinned(r row) bool { return r.Path != "" && d.pins[r.Path] }
 
 // What the list says when the search matches nothing. Nothing until
 // discovery has answered, or when it failed: the error says it instead.
@@ -479,30 +533,49 @@ func (d *dashboard) current() (row, bool) {
 	return row{}, false
 }
 
-// Keeps the selected row by ID; when it goes, the row now in its place.
-func (d *dashboard) track() {
-	rows := d.visible()
-	for i, r := range rows {
-		if r.ID == d.selected {
-			d.index = i
-			return
+// What the selection moves through, in screen order: the rows shown, and
+// the directories' headings.
+func (d *dashboard) entries() []string {
+	var ids []string
+	for _, s := range d.sections() {
+		if s.id != "" {
+			ids = append(ids, s.id)
+		}
+		for _, r := range s.rows {
+			ids = append(ids, r.ID)
 		}
 	}
-	if len(rows) == 0 {
+	return ids
+}
+
+// Keeps the selected row by ID; when it goes, the row now in its place, and
+// when its directory folds, the directory's heading.
+func (d *dashboard) track() {
+	for _, s := range d.sections() {
+		if slices.ContainsFunc(s.hidden, func(r row) bool { return r.ID == d.selected }) {
+			d.selected = s.id
+		}
+	}
+	ids := d.entries()
+	if i := slices.Index(ids, d.selected); i >= 0 {
+		d.index = i
+		return
+	}
+	if len(ids) == 0 {
 		d.selected = ""
 		return
 	}
-	d.index = min(max(d.index, 0), len(rows)-1)
-	d.selected = rows[d.index].ID
+	d.index = min(max(d.index, 0), len(ids)-1)
+	d.selected = ids[d.index]
 }
 
 func (d *dashboard) move(by int) {
-	rows := d.visible()
-	if len(rows) == 0 {
+	ids := d.entries()
+	if len(ids) == 0 {
 		return
 	}
-	d.index = min(max(d.index+by, 0), len(rows)-1)
-	d.selected = rows[d.index].ID
+	d.index = min(max(d.index+by, 0), len(ids)-1)
+	d.selected = ids[d.index]
 }
 
 // The header's state counts, over every row in scope, and the project the
@@ -537,8 +610,8 @@ func (d *dashboard) newSessions() string {
 	return line + tilde(d.a.dir)
 }
 
-// The input line's text, and its ghost text while nothing is typed. A
-// pasted task keeps its newlines, shown as ↵.
+// The input line's text, and its ghost text while nothing is typed. A task
+// keeps its newlines; a name shows a pasted one as ↵.
 func (d *dashboard) inputLine() (text, ghost string) {
 	switch {
 	case d.prompt != noPrompt:
@@ -551,6 +624,8 @@ func (d *dashboard) inputLine() (text, ghost string) {
 		return "", "new session name (name@base)"
 	case d.input == "":
 		return "", "describe a task for a new session · ctrl-n name · / search"
+	case d.mode == promptMode:
+		return d.input, ""
 	}
 	return strings.ReplaceAll(d.input, "\n", "↵"), ""
 }
@@ -680,6 +755,11 @@ func (d *dashboard) update(msg any) effect {
 		return d.dispatch(d.key(msg))
 	case versionResult:
 		d.version = string(msg)
+	case editResult:
+		d.input = msg.text
+		if msg.err != nil {
+			d.notice = "editor: " + msg.err.Error()
+		}
 	case nameResult:
 		if len(d.queue) > 0 {
 			d.queue[0].action.target, d.queue[0].running = msg.name, false
@@ -866,7 +946,9 @@ func (d *dashboard) key(k key) effect {
 }
 
 // The input is a task for a new session, or after ctrl-n its name; from an
-// empty input, / searches instead.
+// empty input, / searches instead. Shift-enter starts a new line in a task,
+// and ctrl-g edits it in the editor. Ctrl-s groups the list by status or by
+// directory, and ctrl-t pins the selected session first in both.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
@@ -895,6 +977,11 @@ func (d *dashboard) listKey(k key) effect {
 			task := d.input
 			d.input = ""
 			return effect{kind: "new", prompt: task}
+		case strings.HasPrefix(d.selected, "dir:"):
+			// On a directory's heading, it folds or unfolds the directory.
+			d.folded = toggle(d.folded, strings.TrimPrefix(d.selected, "dir:"))
+			d.track()
+			return effect{}
 		}
 		fallthrough
 	case "ctrl+o", "ctrl+x", "ctrl+d":
@@ -913,6 +1000,30 @@ func (d *dashboard) listKey(k key) effect {
 			}
 		}
 		return effect{kind: kind, target: r.ID}
+	case "shift+enter":
+		if d.mode == promptMode {
+			d.input += "\n"
+		}
+	case "ctrl+g":
+		if d.mode == promptMode {
+			return effect{kind: "edit"}
+		}
+	case "ctrl+s":
+		// From a directory's heading, the selection goes to its first row.
+		for _, s := range d.sections() {
+			if s.id != "" && s.id == d.selected {
+				d.selected = slices.Concat(s.rows, s.hidden)[0].ID
+			}
+		}
+		d.byDirectory = !d.byDirectory
+		d.track()
+	case "ctrl+t":
+		if !selected || r.Path == "" {
+			return effect{}
+		}
+		d.pins = toggle(d.pins, r.Path)
+		d.track()
+		return effect{kind: "pins"}
 	case "ctrl+n":
 		d.setMode(nameMode)
 	case "ctrl+p":
@@ -945,6 +1056,19 @@ func (d *dashboard) listKey(k key) effect {
 		}
 	}
 	return effect{}
+}
+
+// Adds a key to a set, or takes it out.
+func toggle(set map[string]bool, key string) map[string]bool {
+	if set == nil {
+		set = make(map[string]bool)
+	}
+	if set[key] {
+		delete(set, key)
+	} else {
+		set[key] = true
+	}
+	return set
 }
 
 // Switches what the input is for, clearing it and any search.

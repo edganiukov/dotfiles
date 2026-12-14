@@ -12,12 +12,16 @@ import (
 )
 
 func dashboardRows() []row {
-	return []row{
+	rows := []row{
 		makeRow("%1", "fix-auth", "1.0", "api", wait, "", "4m", "Allow npm test?", 0),
 		makeRow("%2", "docs", "2.0", "site", done, "", "40m", "", 0),
 		makeRow("/repo/.worktrees/old", "old", "-", "repo", "stopped", "unmerged", "3d", "", 0),
 		makeRow("$4", "shell", "-", "repo", "stopped", "session", "", "", 0),
 	}
+	for i, root := range []string{"/src/api", "/src/site", "/repo", "/repo"} {
+		rows[i].Root = root
+	}
+	return rows
 }
 
 func loadedDashboard() *dashboard {
@@ -41,13 +45,16 @@ func typeText(d *dashboard, text string) {
 	}
 }
 
-// Sections as title=row IDs, or title=note.
+// Sections as title=row IDs, or title=note, and (n) for n rows folded away.
 func sectionText(sections []section) string {
 	var got []string
 	for _, s := range sections {
 		var ids []string
 		for _, r := range s.rows {
 			ids = append(ids, r.ID)
+		}
+		if len(s.hidden) > 0 {
+			ids = append(ids, fmt.Sprintf("(%d)", len(s.hidden)))
 		}
 		got = append(got, s.title+"="+s.note+strings.Join(ids, ","))
 	}
@@ -71,6 +78,115 @@ func TestDashboardSections(t *testing.T) {
 	press(d, "ctrl+u")
 	if got := sectionText(d.sections()); got != want || d.mode != searchMode {
 		t.Fatalf("empty search = %q", got)
+	}
+}
+
+func TestDashboardDirectories(t *testing.T) {
+	d := loadedDashboard()
+	d.a.dir = "/repo"
+	summary := d.summary()
+	// Ctrl-S groups the rows by their repository's main checkout, sorted by
+	// path, keeping their order within; the selected row stays selected. A
+	// new session's row goes under the directory new sessions come from.
+	typeText(d, "task")
+	press(d, "enter", "ctrl+s")
+	want := "/repo=new:1,/repo/.worktrees/old,$4|/src/api=%1|/src/site=%2"
+	if got := sectionText(d.sections()); got != want || d.selected != "%1" || d.summary() != summary {
+		t.Fatalf("by directory = %q, selected %q, summary %q", got, d.selected, d.summary())
+	}
+	// The selection lands on headings too, where row keys do nothing.
+	press(d, "up")
+	for _, name := range []string{"ctrl+o", "ctrl+x", "ctrl+d", "ctrl+t"} {
+		if e := press(d, name); e.kind != "" || d.selected != "dir:/src/api" || len(d.queue) != 1 || len(d.pins) != 0 {
+			t.Fatalf("%s on a heading = %+v, selected %q", name, e, d.selected)
+		}
+	}
+	// Enter on a heading folds its directory, then unfolds it; a typed task
+	// still goes first.
+	if e := press(d, "enter"); e.kind != "" || d.selected != "dir:/src/api" ||
+		sectionText(d.sections()) != "/repo=new:1,/repo/.worktrees/old,$4|/src/api=(1)|/src/site=%2" {
+		t.Fatalf("folded = %+v, %q", e, sectionText(d.sections()))
+	}
+	typeText(d, "another")
+	if press(d, "enter"); len(d.queue) != 2 || d.input != "" || !d.folded["/src/api"] {
+		t.Fatalf("enter with a task on a heading = %+v, folded %v", d.queue, d.folded)
+	}
+	press(d, "enter")
+	if press(d, "down"); sectionText(d.sections()) != "/repo=new:1,new:2,/repo/.worktrees/old,$4|/src/api=%1|/src/site=%2" || d.selected != "%1" {
+		t.Fatalf("unfolded = %q, selected %q", sectionText(d.sections()), d.selected)
+	}
+	d.queue = nil
+	d.track()
+	// A search shows its matches in a folded directory, and only directories
+	// with matches; once it ends, the selection goes to the folded heading.
+	press(d, "up", "up", "up", "up")
+	if press(d, "enter"); d.selected != "dir:/repo" || sectionText(d.sections()) != "/repo=(2)|/src/api=%1|/src/site=%2" {
+		t.Fatalf("folded /repo = %q, selected %q", sectionText(d.sections()), d.selected)
+	}
+	typeText(d, "/old")
+	press(d, "down")
+	if got := sectionText(d.sections()); got != "/repo=/repo/.worktrees/old" || d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("search = %q, selected %q", got, d.selected)
+	}
+	if press(d, "esc"); d.selected != "dir:/repo" {
+		t.Fatalf("after the search, selected %q", d.selected)
+	}
+	// From a heading, ctrl-s selects its directory's first row; back in the
+	// directory view, a row its directory folds away leaves the selection on
+	// the heading.
+	if press(d, "ctrl+s"); d.byDirectory || d.selected != "/repo/.worktrees/old" || sectionText(d.sections()) !=
+		"Needs input=%1|Working=Agents at work|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("by status = %q, selected %q", sectionText(d.sections()), d.selected)
+	}
+	if press(d, "ctrl+s"); d.selected != "dir:/repo" {
+		t.Fatalf("back by directory, selected %q", d.selected)
+	}
+}
+
+func TestDashboardPins(t *testing.T) {
+	d := loadedDashboard()
+	rows := dashboardRows()
+	rows[0].Path = "/src/api/.worktrees/fix-auth"
+	rows[2].Path = "/repo/.worktrees/old"
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: rows})
+	// Ctrl-T pins the selected session: it moves to Pinned, first by status
+	// and by directory; the file is saved at once.
+	if e := press(d, "ctrl+t"); !reflect.DeepEqual(e, effect{kind: "pins"}) || !reflect.DeepEqual(d.pins, map[string]bool{rows[0].Path: true}) {
+		t.Fatalf("ctrl-t = %+v, pins %v", e, d.pins)
+	}
+	want := "Pinned=%1|Needs input=Agents with a question or waiting on your decision land here|Working=Agents at work|" +
+		"Completed=%2|Not running=/repo/.worktrees/old,$4"
+	if got := sectionText(d.sections()); got != want || d.selected != "%1" {
+		t.Fatalf("pinned = %q, selected %q", got, d.selected)
+	}
+	press(d, "ctrl+s")
+	if got := sectionText(d.sections()); got != "Pinned=%1|/repo=/repo/.worktrees/old,$4|/src/site=%2" {
+		t.Fatalf("pinned by directory = %q", got)
+	}
+	// The pin belongs to the workspace, so it stays when its row's ID changes
+	// as Pi stops.
+	path := rows[0].Path
+	rows[0] = makeRow(path, "fix-auth", "-", "api", "stopped", "unmerged", "1m", "", 0)
+	rows[0].Path, rows[0].Root = path, "/src/api"
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: rows})
+	if got := sectionText(d.sections()); got != "Pinned=/src/api/.worktrees/fix-auth|/repo=/repo/.worktrees/old,$4|/src/site=%2" {
+		t.Fatalf("after stopping = %q", got)
+	}
+	// Unpinned, Pinned goes. A row without a workspace path, as a new
+	// session's before it exists, cannot be pinned.
+	if e := press(d, "ctrl+t"); e.kind != "pins" || len(d.pins) != 0 || strings.Contains(sectionText(d.sections()), "Pinned") {
+		t.Fatalf("unpinned = %+v, %v, %q", e, d.pins, sectionText(d.sections()))
+	}
+	press(d, "ctrl+s")
+	typeText(d, "task")
+	press(d, "enter")
+	if press(d, "up", "up"); d.selected != "new:1" {
+		t.Fatalf("selected %q", d.selected)
+	}
+	if e := press(d, "ctrl+t"); e.kind != "" || len(d.pins) != 0 {
+		t.Fatalf("ctrl-t on a new session = %+v, %v", e, d.pins)
 	}
 }
 
@@ -166,7 +282,7 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 	reordered := []row{rows[2], rows[1], rows[0], rows[3]}
 	d.update(d.refresh(true))
 	d.update(rowsResult{rows: reordered})
-	if d.selected != "/repo/.worktrees/old" || d.index != 0 {
+	if d.selected != "/repo/.worktrees/old" || d.index != 2 { // its place on screen
 		t.Fatalf("selection lost on reorder: %q at %d", d.selected, d.index)
 	}
 	press(d, "down", "down")
@@ -182,8 +298,9 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 	if len(d.rows) != 3 || d.err == nil {
 		t.Fatalf("rows = %d, err = %v", len(d.rows), d.err)
 	}
+	// Up stops at the first row on screen, under its heading.
 	press(d, "up", "up", "up", "ctrl+k")
-	if d.selected != "/repo/.worktrees/old" {
+	if d.selected != "%2" {
 		t.Fatalf("up stops at the first row: %q", d.selected)
 	}
 }
@@ -282,11 +399,11 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 		t.Fatalf("input = %q, ghost %q", text, ghost)
 	}
 	// Typing describes a task: / inside it is typed, the list stays whole,
-	// and up and down still select. A paste keeps its newlines, shown as ↵.
+	// and up and down still select. A paste keeps its newlines.
 	typeText(d, "fix the login/")
 	d.update(key{text: "first\r\nsecond\rthird"})
 	press(d, "down")
-	if text, ghost := d.inputLine(); text != "fix the login/first↵second↵third" || ghost != "" || d.mode != promptMode ||
+	if text, ghost := d.inputLine(); text != "fix the login/first\nsecond\nthird" || ghost != "" || d.mode != promptMode ||
 		len(d.visible()) != 4 || d.selected != "%2" {
 		t.Fatalf("task = %q, mode %d, %d rows, selected %q", text, d.mode, len(d.visible()), d.selected)
 	}
@@ -367,6 +484,60 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 	}
 	if e := press(d, "esc"); e.kind != "last" {
 		t.Fatalf("esc with no task = %+v", e)
+	}
+}
+
+func TestDashboardTaskLinesAndEditor(t *testing.T) {
+	d := loadedDashboard()
+	// Shift-enter starts a new line in a task; enter queues it as it is.
+	typeText(d, "fix the login")
+	press(d, "shift+enter")
+	typeText(d, "and the logout")
+	if text, _ := d.inputLine(); text != "fix the login\nand the logout" {
+		t.Fatalf("task = %q", text)
+	}
+	// Ctrl-G edits it in the editor, which hands back what it saved, for
+	// enter to queue.
+	if e := press(d, "ctrl+g"); !reflect.DeepEqual(e, effect{kind: "edit"}) {
+		t.Fatalf("ctrl-g = %+v", e)
+	}
+	d.update(editResult{text: "fix the login\n\nand the logout"})
+	if press(d, "enter"); d.input != "" || len(d.queue) != 1 ||
+		!reflect.DeepEqual(d.queue[0].action, effect{kind: "new", prompt: "fix the login\n\nand the logout"}) {
+		t.Fatalf("enter with lines = %+v", d.queue)
+	}
+	// From an empty input too. An editor that does not start says so below
+	// the input, which stays as it was.
+	if e := press(d, "ctrl+g"); !reflect.DeepEqual(e, effect{kind: "edit"}) {
+		t.Fatalf("ctrl-g with no task = %+v", e)
+	}
+	d.update(editResult{err: errors.New(`exec: "nvim": executable file not found in $PATH`)})
+	if d.input != "" || d.hint() != `editor: exec: "nvim": executable file not found in $PATH` {
+		t.Fatalf("editor did not start: %q, hint %q", d.input, d.hint())
+	}
+	// Neither key does anything in a name, where a pasted newline shows as
+	// ↵, in a search, or in a prompt.
+	press(d, "ctrl+n")
+	d.update(key{text: "name\nx"})
+	if e := press(d, "shift+enter", "ctrl+g"); e.kind != "" || d.input != "name\nx" {
+		t.Fatalf("in a name: %+v, %q", e, d.input)
+	}
+	if text, _ := d.inputLine(); text != "name↵x" {
+		t.Fatalf("name = %q", text)
+	}
+	press(d, "esc")
+	typeText(d, "/do")
+	if e := press(d, "shift+enter", "ctrl+g"); e.kind != "" || d.filter != "do" {
+		t.Fatalf("in a search: %+v, %q", e, d.filter)
+	}
+	press(d, "esc")
+	for _, kind := range []promptKind{stopPrompt, removePrompt, quitPrompt} {
+		d.update(askResult{kind: kind, target: "%1"})
+		typeText(d, "y")
+		if e := press(d, "shift+enter", "ctrl+g"); e.kind != "" || d.prompt != kind || d.input != "y" {
+			t.Fatalf("in prompt %d: %+v, %q", kind, e, d.input)
+		}
+		press(d, "esc")
 	}
 }
 

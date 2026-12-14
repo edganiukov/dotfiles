@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"syscall"
 )
 
@@ -123,4 +124,51 @@ func staleEntries(registry map[string]workspace, scanned, managed map[string]boo
 		}
 	}
 	return stale
+}
+
+// The dashboard's pinned sessions, by workspace path, beside the registry.
+// The dashboard alone reads and writes them.
+func pinsPath() (string, error) {
+	path, err := registryPath()
+	return filepath.Join(filepath.Dir(path), "pins.json"), err
+}
+
+// A missing or unreadable file is no pins.
+func loadPins() map[string]bool {
+	pins := make(map[string]bool)
+	path, err := pinsPath()
+	if err != nil {
+		return pins
+	}
+	var paths []string
+	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &paths) == nil {
+		for _, p := range paths {
+			pins[p] = true
+		}
+	}
+	return pins
+}
+
+// Saves the pins whose workspace is still there, so that the file does not
+// grow forever.
+func savePins(pins map[string]bool) error {
+	path, err := pinsPath()
+	if err != nil {
+		return err
+	}
+	paths := []string{}
+	for p := range pins {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	data, err := json.MarshalIndent(paths, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0600)
 }

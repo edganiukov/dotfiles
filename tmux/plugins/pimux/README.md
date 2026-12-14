@@ -131,7 +131,9 @@ matches, or says `No matches`. Each row shows the state
 icon, the name and one main text, then its details and age against the right
 edge, as below. The input line sits at the bottom between two rules, with
 `? for shortcuts` (or a
-prompt's keys) below it. Its cursor is drawn as a steady reverse-video cell,
+prompt's keys) below it. A task of several lines, or one too long for a
+line, grows it upwards, up to 8 lines; past them it shows the task's end.
+Its cursor is drawn as a steady reverse-video cell, at the end of the text,
 on the placeholder's first letter while nothing is typed; the terminal's own
 cursor stays hidden, so it does not blink and needs no cursor-style support.
 
@@ -189,7 +191,21 @@ The keys are the popup's, with these differences:
   queues it: it is named (`naming…`), then created like Ctrl-N and a name in
   the popup, from `HEAD`, and `pi --name <name> -- <task>` starts so the task
   is Pi's first message. A task starting with `@` is still text,
-  not a file. A pasted task keeps its newlines, shown as `↵`.
+  not a file. Shift-Enter starts a new line in the task, and a pasted task
+  keeps its newlines. tmux tells Shift-Enter from Enter when the terminal
+  does (e.g. sends `\e[13;2u` for it) and `extended-keys` is on, as in this
+  repository's `tmux.conf`, and passes it on to a pane that asks for it; the
+  dashboard does (xterm's modifyOtherKeys, mode 1), and reads it as `CSI
+  13;2u` or, with `extended-keys-format xterm`, `CSI 27;2;13~`. Otherwise
+  Shift-Enter is Enter.
+- Ctrl-G opens the task, even an empty one, in an editor: `$VISUAL`, else
+  `$EDITOR`, else `vim`, with any arguments, such as `nvim -f`. The
+  dashboard gives it the terminal and takes it back once it exits. What it
+  saved, without trailing newlines, becomes the task, for Enter; an editor
+  that fails, as Vim does after `:cq`, leaves the task as it was, and one
+  that cannot start says why below the input. Running actions go on
+  meanwhile, and their results and the next queued action wait for the
+  dashboard.
 - The name comes from Pi's default model, asked once with `pi --print
   --no-session --no-tools --no-extensions --no-skills --no-prompt-templates
   --no-context-files --no-approve --thinking off`, within 10 seconds. It is
@@ -597,9 +613,10 @@ sequences, but asks the same questions and runs the same action code as the
 popup. `dashboard.go` holds its state, keys, action queue, tmux lifecycle,
 actions and task naming without any terminal library, and `details.go` the
 rows' details and their background Git and `gh` work; `dashboard_term.go` only
-takes the terminal (raw mode, the alternate screen, focus reports and
-bracketed paste), runs the event loop and actions in the background, decodes
-keys, and redraws the lines that changed, with its spinners and drawn cursor.
+takes the terminal (raw mode, the alternate screen, focus reports,
+bracketed paste and extended keys) and hands it to the editor for Ctrl-G,
+runs the event loop and actions in the background, decodes keys, and
+redraws the lines that changed, with its spinners and drawn cursor.
 
 In the popup, action output streams directly while stderr is copied in memory
 for the error screen; the dashboard keeps an action's output in memory.
