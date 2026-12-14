@@ -74,11 +74,11 @@ func TestDashboardViewLayout(t *testing.T) {
 	// and the age against the right edge. Of the groups without rows, the
 	// first three stay in place, saying what lands there; Idle is left out.
 	text := strings.Join(plain, "\n")
-	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
-		"  Working", "    Agents at work", "",
-		"  Completed", flush("    ✤ docs      /src/site", "40m", 80), "",
-		"  Not running", flush("    ○ old       /repo      unmerged", "3d", 80), "    ○ shell     /repo      session", ""}
-	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "    \x1b[38;5;249mAgents at work\x1b[m" {
+	want := []string{"    Needs input", flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
+		"    Working", "      Agents at work", "",
+		"    Completed", flush("    ✤ docs      /src/site", "40m", 80), "",
+		"    Not running", flush("    ○ old       /repo      unmerged", "3d", 80), "    ○ shell     /repo      session", ""}
+	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) || styled[10] != "      \x1b[38;5;249mAgents at work\x1b[m" {
 		t.Errorf("sections do not follow the header:\n%s", text)
 	}
 	// The input line between rules, and the hint below them.
@@ -111,8 +111,8 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	// the narrowed project follows the counts. The first three groups say
 	// what lands there; Idle and Not running are left out.
 	header := []string{"", "  ▀▀█   Pi", "  █▀ █  New sessions: ~/src/api", "        nothing running · api only", "", ""}
-	notes := []string{"  Needs input", "    Agents with a question or waiting on your decision land here", "",
-		"  Working", "    Agents at work", "", "  Completed", "    Finished turns wait here for you to review", ""}
+	notes := []string{"    Needs input", "      Agents with a question or waiting on your decision land here", "",
+		"    Working", "      Agents at work", "", "    Completed", "      Finished turns wait here for you to review", ""}
 	want := slices.Concat(header, notes, []string{"", ""})
 	if got := plain[:len(want)]; !reflect.DeepEqual(got, want) || !strings.Contains(styled[7], "\x1b[38;5;249mAgents with a question") {
 		t.Fatalf("empty dashboard:\n%s", strings.Join(plain, "\n"))
@@ -121,21 +121,21 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{rows: dashboardRows()[2:]})
 	_, plain, _ = viewLines(t, m)
-	want = slices.Concat(header, notes, []string{"  Not running", flush("  ❯ ○ old    unmerged", "3d", 70), "    ○ shell  session", ""})
+	want = slices.Concat(header, notes, []string{"    Not running", flush("  ❯ ○ old    unmerged", "3d", 70), "    ○ shell  session", ""})
 	if got := plain[:len(want)]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("only stopped rows:\n%s", strings.Join(plain, "\n"))
 	}
 	m.d.update(rowsResult{rows: dashboardRows()})
 	typeText(&m.d, "/zz")
 	_, plain, _ = viewLines(t, m)
-	if plain[6] != "  No matches" || plain[len(plain)-3] != "❯ /zz" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
+	if plain[6] != "    No matches" || plain[len(plain)-3] != "❯ /zz" || strings.Contains(strings.Join(plain, "\n"), "Needs input") {
 		t.Fatalf("no matches:\n%s", strings.Join(plain, "\n"))
 	}
 	// A search shows only the groups it matches, without notes.
 	press(&m.d, "ctrl+u")
 	typeText(&m.d, "old")
 	_, plain, _ = viewLines(t, m)
-	if got := plain[6:10]; !reflect.DeepEqual(got, []string{"  Not running", flush("  ❯ ○ old  unmerged", "3d", 70), "", ""}) {
+	if got := plain[6:10]; !reflect.DeepEqual(got, []string{"    Not running", flush("  ❯ ○ old  unmerged", "3d", 70), "", ""}) {
 		t.Fatalf("searched:\n%s", strings.Join(plain, "\n"))
 	}
 	// The shortcuts replace the hint below the input line.
@@ -208,19 +208,19 @@ func TestDashboardViewDirectories(t *testing.T) {
 	}
 	// By status, the second column is each row's directory, with ~ for home
 	// and a long one cut at its start.
-	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth  ~/dev/api                 Allow npm test?", "4m", 80), "",
-		"  Working", "    Agents at work", "", "  Completed", flush("    ✤ docs      ~/dev/site", "40m", 80), "",
-		"  Not running", flush("    ○ old       /repo                     unmerged", "3d", 80), "    ○ shell     …ts/acme/backend-service  session"}
+	want := []string{"    Needs input", flush("  ❯ ◆ fix-auth  ~/dev/api                 Allow npm test?", "4m", 80), "",
+		"    Working", "      Agents at work", "", "    Completed", flush("    ✤ docs      ~/dev/site", "40m", 80), "",
+		"    Not running", flush("    ○ old       /repo                     unmerged", "3d", 80), "    ○ shell     …ts/acme/backend-service  session"}
 	if _, plain := list(len(want)); !reflect.DeepEqual(plain, want) {
 		t.Fatalf("by status:\n%s", strings.Join(plain, "\n"))
 	}
 	// By directory, the headings are the directories, sorted, and the second
 	// column is each row's status, dimmed.
 	press(&m.d, "ctrl+s")
-	want = []string{"  /repo", flush("    ○ old       not running  unmerged", "3d", 80), "",
-		"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80), "",
-		"  ~/dev/site", flush("    ✤ docs      completed", "40m", 80), "",
-		"  ~/work/clients/acme/backend-service", "    ○ shell     not running  session"}
+	want = []string{"    /repo", flush("    ○ old       not running  unmerged", "3d", 80), "",
+		"    ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80), "",
+		"    ~/dev/site", flush("    ✤ docs      completed", "40m", 80), "",
+		"    ~/work/clients/acme/backend-service", "    ○ shell     not running  session"}
 	styled, plain := list(len(want))
 	if !reflect.DeepEqual(plain, want) || !strings.Contains(styled[1], "\x1b[38;5;245mnot running\x1b[m") {
 		t.Fatalf("by directory:\n%s", strings.Join(styled, "\n"))
@@ -229,17 +229,17 @@ func TestDashboardViewDirectories(t *testing.T) {
 	// and stays bold; folded, it says how many rows it hides, dimmed.
 	press(&m.d, "up", "enter")
 	styled, plain = list(6)
-	if want := []string{"  /repo", flush("    ○ old    not running  unmerged", "3d", 80), "", "  ❯ ~/dev/api (1)", "", "  ~/dev/site"}; !reflect.DeepEqual(plain, want) ||
+	if want := []string{"    /repo", flush("    ○ old    not running  unmerged", "3d", 80), "", "  ❯ ~/dev/api (1)", "", "    ~/dev/site"}; !reflect.DeepEqual(plain, want) ||
 		styled[3] != "  \x1b[38;5;153m❯\x1b[m \x1b[1;38;5;153m~/dev/api\x1b[m\x1b[38;5;245m (1)\x1b[m" {
 		t.Fatalf("folded:\n%s", strings.Join(styled, "\n"))
 	}
 	// Pinned rows come first, their second column as their view's.
 	press(&m.d, "down", "down", "ctrl+t")
-	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  Pinned", flush("  ❯ ✤ docs   completed", "40m", 80)}) {
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"    Pinned", flush("  ❯ ✤ docs   completed", "40m", 80)}) {
 		t.Fatalf("pinned by directory:\n%s", strings.Join(plain, "\n"))
 	}
 	press(&m.d, "ctrl+s")
-	if _, plain = list(4); !reflect.DeepEqual(plain, []string{"  Pinned", flush("  ❯ ✤ docs      ~/dev/site", "40m", 80), "", "  Needs input"}) {
+	if _, plain = list(4); !reflect.DeepEqual(plain, []string{"    Pinned", flush("  ❯ ✤ docs      ~/dev/site", "40m", 80), "", "    Needs input"}) {
 		t.Fatalf("pinned by status:\n%s", strings.Join(plain, "\n"))
 	}
 	// By directory, the second column shows for one directory too, and goes
@@ -247,15 +247,15 @@ func TestDashboardViewDirectories(t *testing.T) {
 	// heading of its folded directory.
 	press(&m.d, "ctrl+s")
 	typeText(&m.d, "/fix")
-	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80)}) {
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"    ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80)}) {
 		t.Fatalf("one directory:\n%s", strings.Join(plain, "\n"))
 	}
 	m.width = 43
-	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm…", "4m", 43)}) {
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"    ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm…", "4m", 43)}) {
 		t.Fatalf("main text at its minimum:\n%s", strings.Join(plain, "\n"))
 	}
 	m.width = 42
-	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  Allow npm test?", "4m", 42)}) {
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"    ~/dev/api", flush("  ❯ ◆ fix-auth  Allow npm test?", "4m", 42)}) {
 		t.Fatalf("narrow:\n%s", strings.Join(plain, "\n"))
 	}
 }
@@ -266,11 +266,11 @@ func TestDashboardViewFoldedGroups(t *testing.T) {
 	// dimmed; the selected one is marked, in light blue.
 	press(&m.d, "down", "enter", "down", "down", "down", "enter")
 	styled, plain, _ := viewLines(t, m)
-	want := []string{"  Needs input", flush("    ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
-		"  Working (0)", "", "  Completed", flush("    ✤ docs      /src/site", "40m", 80), "", "  ❯ Not running (2)", ""}
+	want := []string{"    Needs input", flush("    ◆ fix-auth  /src/api   Allow npm test?", "4m", 80), "",
+		"    Working (0)", "", "    Completed", flush("    ✤ docs      /src/site", "40m", 80), "", "  ❯ Not running (2)", ""}
 	if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) ||
 		styled[14] != "  \x1b[38;5;153m❯\x1b[m \x1b[1;38;5;153mNot running\x1b[m\x1b[38;5;245m (2)\x1b[m" ||
-		styled[9] != "  \x1b[1;97mWorking\x1b[m\x1b[38;5;245m (0)\x1b[m" {
+		styled[9] != "    \x1b[1;97mWorking\x1b[m\x1b[38;5;245m (0)\x1b[m" {
 		t.Fatalf("folded groups:\n%s", strings.Join(styled[6:6+len(want)], "\n"))
 	}
 }
@@ -316,7 +316,7 @@ func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 			_, plain, _ := viewLines(t, m)
 			t.Fatalf("first row at line %d:\n%s", first, strings.Join(plain, "\n"))
 		}
-		if _, plain, _ := viewLines(t, m); plain[5] != "" || plain[6] != "  Needs input" || plain[9] != "  Working" {
+		if _, plain, _ := viewLines(t, m); plain[5] != "" || plain[6] != "    Needs input" || plain[9] != "    Working" {
 			t.Fatalf("heading scrolled away:\n%s", strings.Join(plain, "\n"))
 		}
 	}
@@ -454,10 +454,10 @@ func TestDashboardViewRows(t *testing.T) {
 		return styled
 	}
 	view(160, []string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", blocks[0], 160), ""})
-	working := []string{"  Working", "    Agents at work", ""}
+	working := []string{"    Working", "      Agents at work", ""}
 	styled := view(100, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", blocks[0], 100), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      /src/site  "+reply, blocks[1], 100), ""},
-		[]string{"  Not running", flush("    ○ old       /repo      unmerged", blocks[2], 100), "    ○ shell     /repo      session"}))
+		[]string{"    Completed", flush("    ✤ docs      /src/site  "+reply, blocks[1], 100), ""},
+		[]string{"    Not running", flush("    ○ old       /repo      unmerged", blocks[2], 100), "    ○ shell     /repo      session"}))
 	// The name is plain, its directory dim; the main text is a lighter grey,
 	// but for a question in the waiting state's red. Additions are green,
 	// deletions red, a merged pull request purple, and the rest dim.
@@ -480,15 +480,15 @@ func TestDashboardViewRows(t *testing.T) {
 	// column goes from every row; then a row whose main text still does not
 	// fit has its right block on a second line, against the right edge.
 	view(70, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm te…", blocks[0], 70), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      /src/site  "+cut(reply, 13), blocks[1], 70)}))
+		[]string{"    Completed", flush("    ✤ docs      /src/site  "+cut(reply, 13), blocks[1], 70)}))
 	view(67, slices.Concat([]string{flush("  ❯ ◆ fix-auth  /src/api   Allow npm…", blocks[0], 67), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      /src/site  Updated t…", blocks[1], 67)}))
+		[]string{"    Completed", flush("    ✤ docs      /src/site  Updated t…", blocks[1], 67)}))
 	view(66, slices.Concat([]string{flush("  ❯ ◆ fix-auth  Allow npm test?", blocks[0], 66), ""}, working,
-		[]string{"  Completed", flush("    ✤ docs      "+cut(reply, 20), blocks[1], 66), ""},
-		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 66)}))
+		[]string{"    Completed", flush("    ✤ docs      "+cut(reply, 20), blocks[1], 66), ""},
+		[]string{"    Not running", flush("    ○ old       unmerged", blocks[2], 66)}))
 	styled = view(55, slices.Concat([]string{"  ❯ ◆ fix-auth  Allow npm test?", flush("", blocks[0], 55), ""}, working,
-		[]string{"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""},
-		[]string{"  Not running", flush("    ○ old       unmerged", blocks[2], 55)}))
+		[]string{"    Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), ""},
+		[]string{"    Not running", flush("    ○ old       unmerged", blocks[2], 55)}))
 	// A wrapped selected row has no background on either line.
 	if !strings.HasPrefix(styled[7], "  \x1b[38;5;153m❯") || strings.Contains(styled[7]+styled[8], "48;5") {
 		t.Errorf("wrapped selected row:\n%q\n%q", styled[7], styled[8])
@@ -552,7 +552,7 @@ func TestDashboardViewTaskLines(t *testing.T) {
 	}
 	_, plain, x = viewLines(t, m)
 	want = []string{rule, "❯ 2", "  3", "  4", "  5", "  6", "  7", "  8", "  9", rule, "  ? for shortcuts"}
-	if got := plain[len(plain)-len(want):]; !reflect.DeepEqual(got, want) || x != 3 || plain[6] != "  Needs input" {
+	if got := plain[len(plain)-len(want):]; !reflect.DeepEqual(got, want) || x != 3 || plain[6] != "    Needs input" {
 		t.Fatalf("long task, cursor at %d:\n%s", x, strings.Join(plain, "\n"))
 	}
 	// Behind a failure the task keeps its lines, without a cursor.
@@ -635,8 +635,8 @@ func TestDashboardViewQueue(t *testing.T) {
 	styled, plain, _ := viewLines(t, m)
 	text := strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠋ naming…   /repo      fix the login redirect loop\n    · docs-fix  /repo      queued\n",
-		"  Not running\n" + flush("    · old       /repo      queued", "3d", 80) + "\n    ○ shell",
+		"    Working\n    ⠋ naming…   /repo      fix the login redirect loop\n    · docs-fix  /repo      queued\n",
+		"    Not running\n" + flush("    · old       /repo      queued", "3d", 80) + "\n    ○ shell",
 		"  ⠋ naming · fix the login redirect loop · +2 queued\n" + strings.Repeat("─", 80),
 	} {
 		if !strings.Contains(text, want) {
@@ -658,7 +658,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, _ = viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠸ fix-login  /repo      creating…\n",
+		"    Working\n    ⠸ fix-login  /repo      creating…\n",
 		"  ⠸ creating fix-login · Preparing worktree (new branch 'fix-login') · +2 queued\n",
 	} {
 		if !strings.Contains(text, want) {
@@ -681,7 +681,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, x := viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Not running\n" + flush("    ⠸ old       /repo      removing…", "3d", 80) + "\n",
+		"    Not running\n" + flush("    ⠸ old       /repo      removing…", "3d", 80) + "\n",
 		"  ⠸ removing old\n  ✗ Could not create docs-fix\n  branch already exists: docs-fix\n" + strings.Repeat("─", 80) + "\n❯\n",
 	} {
 		if !strings.Contains(text, want) || x != -1 {

@@ -2135,8 +2135,8 @@ time.sleep(600)
         self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"
                                           "  █▀ █  New sessions: medium effort · ~/repo with 'quotes'\n"
                                           "        1 completed\n\n\n"
-                                          "  Needs input\n    Agents with a question or waiting on your decision land here\n\n"
-                                          "  Working\n    Agents at work\n\n  Completed\n  ❯ ✤ task\n\n"), screen)
+                                          "    Needs input\n      Agents with a question or waiting on your decision land here\n\n"
+                                          "    Working\n      Agents at work\n\n    Completed\n  ❯ ✤ task\n\n"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Idle", "Not running"):
@@ -2164,7 +2164,7 @@ time.sleep(600)
                         "empty list did not say so")
         screen = self.screen(dashboard)
         self.assertIn("\n  █▀ █  New sessions: test-model · high effort · ~/repo with 'quotes'\n        nothing running\n", screen)
-        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n", screen)
+        self.assertIn("    Working\n      Agents at work\n\n    Completed\n      Finished turns wait here for you to review\n", screen)
         for text in ("Idle", "Not running"):
             self.assertNotIn(text, screen)
         # Pi's settings are read again with the list, here on Ctrl-R since no
@@ -2200,7 +2200,7 @@ time.sleep(600)
         dashboard = self.open_dashboard()
         self.keys(dashboard, "the login page loops", "Enter")
         self.wait_until(lambda: "naming · the login page loops" in self.screen(dashboard), "naming did not show")
-        self.assertRegex(self.screen(dashboard), r"  Working\n  [❯ ] . naming… +the login page loops\n")
+        self.assertRegex(self.screen(dashboard), r"    Working\n  [❯ ] . naming… +the login page loops\n")
         self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fix-login-redirect-2", "--", "the login page loops"],
                                               "cwd": str(self.worktree("fix-login-redirect-2"))})
         # Pi's default model, in one shot without tools, extensions or context.
@@ -2321,7 +2321,7 @@ time.sleep(600)
         self.wait_until(lambda: "creating slow · installing deps" in self.screen(dashboard), "no progress line")
         screen = self.screen(dashboard)
         self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"), screen)
-        self.assertRegex(screen, r"  Working\n  [❯ ] [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow +creating…\n")
+        self.assertRegex(screen, r"    Working\n  [❯ ] [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow +creating…\n")
         # The dashboard still takes keys: the shortcuts open and close.
         self.keys(dashboard, "?")
         self.wait_until(lambda: "ctrl-c  quit the dashboard" in self.screen(dashboard), "shortcuts did not open")
@@ -2342,7 +2342,7 @@ time.sleep(600)
         dashboard = self.open_dashboard()
         self.keys(dashboard, "first task", "Enter", "second task", "Enter")
         # The first is named while the second waits.
-        self.wait_until(lambda: re.search(r"  Working\n  [❯ ] . naming… +first task\n  [❯ ] · queued +second task\n", self.screen(dashboard)),
+        self.wait_until(lambda: re.search(r"    Working\n  [❯ ] . naming… +first task\n  [❯ ] · queued +second task\n", self.screen(dashboard)),
                         "the second task did not queue")
         self.assertIn("naming · first task · +1 queued", self.screen(dashboard))
         # One at a time, so the second is named after the first exists.
@@ -2407,10 +2407,10 @@ time.sleep(600)
         self.wait_until(lambda: "  ❯ Idle (1)\n" in self.screen(dashboard), "enter did not fold the group")
         self.assertNotIn("▢ task", self.screen(dashboard))
         self.keys(dashboard, "Enter", "Down")
-        self.wait_until(lambda: "  Idle\n  ❯ ▢ task\n" in self.screen(dashboard), "enter did not unfold the group")
+        self.wait_until(lambda: "    Idle\n  ❯ ▢ task\n" in self.screen(dashboard), "enter did not unfold the group")
         # Ctrl-S groups by directory, the row's status in its second column.
         self.keys(dashboard, "C-s")
-        self.wait_until(lambda: "  ~/repo with 'quotes'\n  ❯ ▢ task  idle\n" in self.screen(dashboard),
+        self.wait_until(lambda: "    ~/repo with 'quotes'\n  ❯ ▢ task  idle\n" in self.screen(dashboard),
                         "ctrl-s did not group by directory")
         # Enter on the heading folds the directory, and again unfolds it.
         self.keys(dashboard, "Up", "Enter")
@@ -2418,7 +2418,7 @@ time.sleep(600)
         self.assertNotIn("▢ task", self.screen(dashboard))
         self.keys(dashboard, "Enter", "Down", "C-t")
         # Ctrl-T pins the session, at the top, and saves the pin.
-        self.wait_until(lambda: "  Pinned\n  ❯ ▢ task  idle\n" in self.screen(dashboard), "ctrl-t did not pin")
+        self.wait_until(lambda: "    Pinned\n  ❯ ▢ task  idle\n" in self.screen(dashboard), "ctrl-t did not pin")
         pins = self.root / "state" / "pimux" / "pins.json"
         saved = json.dumps([str(workspace)], indent=2) + "\n"  # whole, not half written
         self.wait_until(lambda: pins.exists() and pins.read_text() == saved, "the pin was not saved")
@@ -2427,7 +2427,7 @@ time.sleep(600)
         self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],
                                                capture_output=True).returncode != 0, "ctrl-c did not end the dashboard")
         dashboard = self.open_dashboard()
-        self.wait_until(lambda: "  Pinned\n  ❯ ▢ task\n\n  Needs input\n" in self.screen(dashboard), "the pin was lost")
+        self.wait_until(lambda: "    Pinned\n  ❯ ▢ task\n\n    Needs input\n" in self.screen(dashboard), "the pin was lost")
 
     def test_dashboard_ctrl_l_removes_every_finished_workspace(self):
         now = int(time.time())

@@ -541,13 +541,14 @@ func (m *dashboardModel) body() ([]string, int, int) {
 	}
 	c := layout(rows, m.width, d.facts, second)
 	if text := d.empty(); text != "" {
-		lines = append(lines, "  "+dimStyle.render(text))
+		lines = append(lines, "    "+dimStyle.render(text))
 	}
-	// Rows and descriptions sit two columns in from their heading. A heading
-	// can be selected, as a row is, and is then marked as a row is, in light
-	// blue; folded, it says how many rows it hides.
+	// A heading starts in the rows' icon column, and its description in
+	// their names'. It can be selected, as a row is, and is then marked in
+	// the same column, in light blue, so that nothing moves; folded, it says
+	// how many rows it hides.
 	for _, s := range sections {
-		heading := "  " + headingStyle.render(s.title)
+		heading := "    " + headingStyle.render(s.title)
 		if s.id == d.selected {
 			heading = "  " + selectStyle.render("❯") + " " + (boldStyle + ";" + selectStyle).render(s.title)
 			first, last = len(lines), len(lines)
@@ -557,7 +558,7 @@ func (m *dashboardModel) body() ([]string, int, int) {
 		}
 		lines = append(lines, heading)
 		if s.note != "" {
-			lines = append(lines, "    "+lightStyle.render(s.note))
+			lines = append(lines, "      "+lightStyle.render(s.note))
 		}
 		for _, r := range s.rows {
 			// An action's row turns a spinner while it runs, a dot while it waits.

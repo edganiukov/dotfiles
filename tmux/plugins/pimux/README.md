@@ -92,37 +92,37 @@ be read. Then the directory new sessions are created from. The counts say
 `nothing running` when there are none, followed by `· api only` while Ctrl-P
 narrows the list to a project.
 
-Rows sit under headings, two columns further in, with the selected row's `❯`
-in the heading's column: **Needs input** (waiting), **Working** (busy),
-**Completed** (done), **Idle** and **Not running** (stopped workspaces and
-shell-only sessions). Needs input, Working and Completed always show, so a
-row moving between them does not shift the screen: with no rows, each has a
-dim line saying what lands there instead, as in `claude agents`. Idle and Not
-running show only while they have rows. A search shows only the headings it
-matches, or says `No matches`. Each row shows the state
-icon, the name, a second column and one main text, then its details and age
-against the right edge, as below. The input line sits at the bottom between
-two rules, with `? for shortcuts` (or a
-prompt's keys) below it. A task of several lines, or one too long for a
-line, grows it upwards, up to 8 lines; past them it shows the task's end.
-Its cursor is drawn as a steady reverse-video cell, at the end of the text,
-on the placeholder's first letter while nothing is typed; the terminal's own
-cursor stays hidden, so it does not blink and needs no cursor-style support.
+Rows sit under headings, which start in the rows' icon column, so the selected
+row's `❯`, two columns before it, never moves them: **Needs input** (waiting),
+**Working** (busy), **Completed** (done), **Idle** and **Not running**
+(stopped workspaces and shell-only sessions). Needs input, Working and
+Completed always show, so a row moving between them does not shift the screen:
+with no rows, each has a dim line saying what lands there instead, as in
+`claude agents`, in line with the rows' names. Idle and Not running show only
+while they have rows. A search shows only the headings it matches, or says `No
+matches`. Each row shows the state icon, the name, a second column and one
+main text, then its details and age against the right edge, as below. The
+input line sits at the bottom between two rules, with `? for shortcuts` (or a
+prompt's keys) below it. A task of several lines, or one too long for a line,
+grows it upwards, up to 8 lines; past them it shows the task's end. Its cursor
+is drawn as a steady reverse-video cell, at the end of the text, on the
+placeholder's first letter while nothing is typed; the terminal's own cursor
+stays hidden, so it does not blink and needs no cursor-style support.
 
 A row uses the window's whole width:
 
 ```
-  Needs input
+    Needs input
   ❯ ◆ fix-auth     ~/src/api   Allow npm test in packages/auth?        +12 −1   ↑2  #123 ✓        2m
 
-  Working
+    Working
     ◌ refactor-db  ~/src/api   edit 0042_sessions.sql                  +30 −13  ↑1  #130 …       27s
     ◌ search-ui    ~/src/site  $ npm run build                         +88 −20  ↑3  #131 ✗        5m
 
-  Completed
+    Completed
     ✤ docs         ~/src/site  Updated the README with the new keys.    +5 −2   ↑1  #118 merged  40m
 
-  Not running
+    Not running
     ○ old          ~/src/api   unmerged                                         ↑1  #101 closed   3d
 ```
 
@@ -157,7 +157,8 @@ A row uses the window's whole width:
 
 The rest is dimmed. The selected row has no background: its `❯` and name are
 light blue, as in `claude agents`. A selected heading has the same `❯`, in
-the same column, and its title, still bold, is light blue too. Headings are
+the same column, before its title, which stays where it is, still bold and
+light blue too. Headings are
 bold white, and their notes the same lighter grey as main texts.
 
 The main text takes the room between the second column and the right edge's
@@ -187,15 +188,15 @@ dashboard.
 that grouping's second column:
 
 ```
-  Pinned
+    Pinned
   ❯ ✤ docs         completed    Updated the README with the new keys.   +5 −2   ↑1  #118 merged  40m
 
-  ~/src/api
+    ~/src/api
     ◆ fix-auth     needs input  Allow npm test in packages/auth?       +12 −1   ↑2  #123 ✓        2m
     ◌ refactor-db  working      edit 0042_sessions.sql                 +30 −13  ↑1  #130 …       27s
     ○ old          not running  unmerged                                        ↑1  #101 closed   3d
 
-  ~/src/site (1)
+    ~/src/site (1)
 ```
 
 A pin belongs to the session's workspace (outside one, to Pi's directory), so
@@ -288,7 +289,7 @@ the running action and its latest output line, e.g. `⠹ creating fix-auth ·
 Preparing worktree (new branch 'fix-auth') · +1 queued`.
 
 ```
-  Working
+    Working
   ❯ ⠴ fix-auth  creating…
     · docs-fix  queued
 
