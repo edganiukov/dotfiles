@@ -13,10 +13,10 @@ import (
 
 func dashboardRows() []row {
 	rows := []row{
-		makeRow("%1", "fix-auth", "1.0", "api", wait, "", "4m", "Allow npm test?", 0),
-		makeRow("%2", "docs", "2.0", "site", done, "", "40m", "", 0),
-		makeRow("/repo/.worktrees/old", "old", "-", "repo", "stopped", "unmerged", "3d", "", 0),
-		makeRow("$4", "shell", "-", "repo", "stopped", "session", "", "", 0),
+		makeRow("%1", "fix-auth", "1.0", "api", wait, "", "4m", "Allow npm test?"),
+		makeRow("%2", "docs", "2.0", "site", done, "", "40m", ""),
+		makeRow("/repo/.worktrees/old", "old", "-", "repo", "stopped", "unmerged", "3d", ""),
+		makeRow("$4", "shell", "-", "repo", "stopped", "session", "", ""),
 	}
 	for i, root := range []string{"/src/api", "/src/site", "/repo", "/repo"} {
 		rows[i].Root = root
@@ -174,7 +174,7 @@ func TestDashboardPins(t *testing.T) {
 	// The pin belongs to the workspace, so it stays when its row's ID changes
 	// as Pi stops.
 	path := rows[0].Path
-	rows[0] = makeRow(path, "fix-auth", "-", "api", "stopped", "unmerged", "1m", "", 0)
+	rows[0] = makeRow(path, "fix-auth", "-", "api", "stopped", "unmerged", "1m", "")
 	rows[0].Path, rows[0].Root = path, "/src/api"
 	d.update(d.refresh(false))
 	d.update(rowsResult{rows: rows})
@@ -686,13 +686,13 @@ func TestDashboardRemovePrompt(t *testing.T) {
 
 func TestDashboardCleanUp(t *testing.T) {
 	stopped := func(name, status string) row {
-		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "", 0)
+		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "")
 		r.Path, r.Root = r.ID, "/repo"
 		return r
 	}
-	live := makeRow("%1", "live", "1.0", "repo", done, "", "1m", "", 0)
+	live := makeRow("%1", "live", "1.0", "repo", done, "", "1m", "")
 	live.Path, live.Root = "/repo/.worktrees/live", "/repo"
-	shell := makeRow("$2", "shell", "-", "repo", "stopped", "session", "", "", 0)
+	shell := makeRow("$2", "shell", "-", "repo", "stopped", "session", "", "")
 	shell.Path, shell.Root = "/repo/.worktrees/shell", "/repo"
 	rows := []row{live, stopped("done", "merged"), stopped("squashed", "unmerged"), stopped("moved", "unmerged"),
 		stopped("open", "unmerged"), stopped("plain", "unmerged"), stopped("dirty", "changes"), stopped("used", "in use"),
@@ -854,8 +854,8 @@ func TestDashboardSummary(t *testing.T) {
 	if got := d.summary(); got != "nothing running" {
 		t.Fatalf("summary = %q", got)
 	}
-	d.rows = append(dashboardRows(), makeRow("%5", "b", "0.0", "api", busy, "", "1s", "", 0),
-		makeRow("%6", "c", "0.0", "api", busy, "", "1s", "", 0), makeRow("%7", "d", "0.0", "api", "", "", "1s", "", 0))
+	d.rows = append(dashboardRows(), makeRow("%5", "b", "0.0", "api", busy, "", "1s", ""),
+		makeRow("%6", "c", "0.0", "api", busy, "", "1s", ""), makeRow("%7", "d", "0.0", "api", "", "", "1s", ""))
 	if got := d.summary(); got != "1 awaiting input · 2 working · 1 completed · 1 idle" {
 		t.Fatalf("summary = %q", got)
 	}
@@ -990,7 +990,7 @@ func TestDashboardQueue(t *testing.T) {
 	}
 	// Its workspace appears before its session: the new session's row stands for it.
 	d.update(d.refresh(true))
-	d.update(rowsResult{rows: append(dashboardRows(), makeRow("/repo/.worktrees/fix-login", "fix-login", "-", "repo", "stopped", "changes", "1s", "", 0))})
+	d.update(rowsResult{rows: append(dashboardRows(), makeRow("/repo/.worktrees/fix-login", "fix-login", "-", "repo", "stopped", "changes", "1s", ""))})
 	if got := sectionText(d.sections()); got != sections {
 		t.Fatalf("sections while creating = %q", got)
 	}

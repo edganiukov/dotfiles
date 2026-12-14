@@ -71,8 +71,9 @@ func saveRegistry(registry map[string]workspace) error {
 	return os.Rename(next.Name(), path)
 }
 
-// The popup and sidebar refresh every second and may run at once, so changes
-// are read, applied and written under an exclusive lock on a sibling file.
+// The popup and the dashboard refresh every second and may run at once, so
+// changes are read, applied and written under an exclusive lock on a sibling
+// file.
 // Nothing is written unless an entry actually changes.
 func updateRegistry(add []workspace, drop []string) error {
 	path, err := registryPath()

@@ -57,7 +57,7 @@ func workspaceInUse(path string, panes []pane, except string) bool {
 }
 
 func usesWorkspace(p pane, path string) bool {
-	return !p.Sidebar && !p.Native && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path))
+	return !p.Native && (within(p.Path, path) || p.Workspace == path || (p.Pi && p.AgentWorkspace == path))
 }
 
 // What ctrl-d in the removal prompt destroys beyond the workspace and branch,

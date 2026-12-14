@@ -61,35 +61,6 @@ cleared screen so it is not lost under the list. Confirmation questions are
 folded to the popup's width rather than cut off, with your answer on its own
 input line beneath them.
 
-## Optional sidebar
-
-**`prefix + A`** toggles a left sidebar in the current window. It is closed
-by default; new windows do not automatically get one. **`prefix + a`** still
-opens the existing popup. From a tmux shell, `pimux sidebar` also toggles it.
-
-The sidebar uses the same discovery, state/freshness ordering, project scope
-and safety checks. Its header shows counts for waiting, busy, done, idle and not running
-(`○`, stopped workspaces and shell-only sessions); each agent occupies one
-compact row with its state icon, name, project and age. Stopped rows also show
-their cleanup status; questions and separate Pi titles stay in the popup.
-Type to filter and use the same shortcuts
-as the popup, without a persistent shortcut block at the bottom. **Esc**
-closes it; Esc in a confirmation returns to the sidebar.
-
-Navigation keeps the sidebar open in its original window and focuses the
-target pane/session. Actions preserve the filter, selection and project scope.
-Creation and Ctrl-P use the working directory of the pane that opened it,
-not the sidebar's own cwd or the selected agent's project. If that source
-worktree is removed, creation and scope fall back to the main checkout.
-There are no Activity/Git panels or additional agent integrations.
-
-Opening or closing the sidebar never stops an agent. Closing restores the
-previous layout and zoom when the pane geometry is unchanged; panes added,
-removed or resized while it was open are not undone. The UI pane is excluded
-from agent discovery and workspace-use checks, so it cannot block cleanup.
-If the last real pane in its window closes, the sidebar closes on the next
-refresh. Confirmed done-agent removal still finishes Git cleanup first.
-
 ## Dashboard
 
 **`prefix + ←`** (or plain `pimux`) switches to a full-screen agents
@@ -328,8 +299,8 @@ place of the hint, until a key or for a few seconds. The dashboard refreshes eve
 while a client shows it, and not at all otherwise. It refreshes at once when
 shown again: tmux reports the focus change with `focus-events on`, and
 otherwise it notices within a second. New sessions and Ctrl-P use the main
-checkout of the pane that first opened it. Like the sidebar, its pane is never
-an agent or a workspace user, so it cannot block cleanup.
+checkout of the pane that first opened it. Its pane is never an agent or a
+workspace user, so it cannot block cleanup.
 
 There are three ways back to it: `prefix + ←`; `pimux back`, which switches to
 a running dashboard (or, from inside it, to the previous session), does nothing
@@ -458,7 +429,7 @@ only its live row. An entry is dropped when Ctrl-D removes the workspace,
 when its worktree no longer exists, or when Git lists its repository without
 it as a managed workspace (removed manually, or its branch renamed). A
 repository Git cannot read is skipped and its entries kept. Writes are atomic
-and locked, so the popup and sidebar can refresh at the same time.
+and locked, so the popup and the dashboard can refresh at the same time.
 
 Managed workspaces must have the path `<main-repo>/.worktrees/<name>`, or be a
 clove clone at `<clone_root>/<name>/<repo>`, and have a matching branch
@@ -515,7 +486,7 @@ checks above:
 - Pi is stopped in any state.
 - Associated pimux sessions are closed, including extra shell windows, and so
   is any other pane inside the workspace, even in unrelated sessions. The
-  sidebar is never closed by it.
+  dashboard is never closed by it.
 - Uncommitted, untracked and ignored files are discarded (a clone's ignored
   dependencies go to clove's trash with it), and unmerged commits are dropped.
 
@@ -534,8 +505,8 @@ the files. It releases pimux's own lock and removes the workspace:
   `git branch -D <name>`. The clone goes to clove's trash; `clove restore`
   brings it back.
 
-Only then are the panes closed, so the popup or sidebar finishes even when its
-own session is one of them. If removal fails, the shells stay in the main repo,
+Only then are the panes closed, so the popup finishes even when its own
+session is one of them. If removal fails, the shells stay in the main repo,
 the lock is restored and the error is shown.
 
 Pimux locks worktrees with `git worktree lock` while they are in use. This
@@ -556,8 +527,8 @@ bypass them.
 
 Icons use plain Unicode:
 `▢` idle, `◌` busy, `✤` done, `◆` waiting, and `○` not running (a stopped
-workspace or a shell-only pimux session) in the popup, sidebar and dashboard. No Nerd
-Font is needed. Colours are yellow for busy, green for done/idle, grey for
+workspace or a shell-only pimux session) in the popup and the dashboard. No
+Nerd Font is needed. Colours are yellow for busy, green for done/idle, grey for
 not running, and red for waiting (including the global blocked notice).
 Tab indicators appear before the window label, separated by a single space.
 They stay visible on the selected tab, including for its active Pi pane.
@@ -624,8 +595,8 @@ including discovery when Pi runs as `node` and worktree protection when
 it. Other agents are ignored unless their tmux session was created by pimux.
 
 Existing options: `@pimux-key` (default `a`), `@pimux-width` (`50%`),
-`@pimux-height` (`30%`), `@pimux-sidebar-key` (`A`), `@pimux-worktree` (`git`),
-`@pimux-sidebar-width` (`36` columns), `@pimux-native-key` (`Left`), and
+`@pimux-height` (`30%`), `@pimux-worktree` (`git`), `@pimux-native-key`
+(`Left`), and
 `@pimux-{idle,busy,done,wait}-{icon,style}`. The dashboard key deliberately
 replaces tmux's default `prefix + Left` (`select-pane -L`); set
 `@pimux-native-key` to keep it.
@@ -647,8 +618,8 @@ as executable `pimux` into a directory on that machine's tmux `PATH`.
 ## Implementation
 
 `pimux.tmux` is a thin launcher for the Go executable. The binary handles tmux
-setup (`init`), the popup (`list`, or `--fzf` from a shell), optional sidebar
-(`sidebar`), the dashboard (no arguments, and `back`), creation
+setup (`init`), the popup (`list`, or `--fzf` from a shell), the dashboard (no
+arguments, and `back`), creation
 (`new`), actions (`action`), and the global blocked count (`status`). Internal `list --rows` and `list --refresh`
 commands supply fzf snapshots; unchanged snapshots cause no redraw. Internal
 `protect <pane>` and `release <pane>` register Pi's worktree lifecycle, and
@@ -659,8 +630,8 @@ records that pane, which is marked `@pimux_native`.
 Git and tmux are invoked with argument arrays, not shell-interpolated commands.
 Only fzf callbacks and tmux's popup/status command strings need shell quoting.
 The only persistent state is the session registry, written while listing and
-acting rather than by a daemon. fzf still owns the popup's and the sidebar's
-selection and prompts, and the TypeScript Pi extension publishes state and
+acting rather than by a daemon, and the dashboard's pins. fzf still owns the
+popup's selection and prompts, and the TypeScript Pi extension publishes state and
 registers its worktree lifecycle. The dashboard draws its own with plain escape
 sequences, but asks the same questions and runs the same action code as the
 popup. `dashboard.go` holds its state, keys, action queue, tmux lifecycle,

@@ -265,7 +265,7 @@ func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 	for extra, activity := range []string{"", "bash: make test"} {
 		d := dashboard{answered: true}
 		for i := range 30 {
-			r := makeRow("%"+strings.Repeat("1", i+1), "task", "0.0", "repo", busy, "", "1s", "", 0)
+			r := makeRow("%"+strings.Repeat("1", i+1), "task", "0.0", "repo", busy, "", "1s", "")
 			r.Activity = activity
 			d.rows = append(d.rows, r)
 		}

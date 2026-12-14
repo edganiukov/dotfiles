@@ -25,7 +25,6 @@ type app struct {
 	out    io.Writer
 	errOut io.Writer
 
-	sidebar    bool
 	dashboard  bool
 	navigation string
 }
@@ -45,10 +44,6 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return closePopup, a.runDashboard()
 		}
 	case "list":
-		if len(args) == 3 && args[2] == "--sidebar" {
-			a.sidebarContext()
-			args = args[:2]
-		}
 		if len(args) == 1 {
 			return closePopup, a.list()
 		}
@@ -64,32 +59,6 @@ func (a *app) dispatch(args []string) (outcome, error) {
 		}
 		if len(args) == 2 && args[1] == "--scope" {
 			return closePopup, a.toggleScope()
-		}
-		if a.sidebar && len(args) == 2 && args[1] == "--summary" {
-			rows, err := os.ReadFile(os.Getenv("PIMUX_ROWS_FILE"))
-			if err != nil {
-				return closePopup, err
-			}
-			_, err = fmt.Fprintln(a.out, a.sidebarSummary(string(rows)))
-			return closePopup, err
-		}
-	case "sidebar":
-		if len(args) == 1 {
-			return closePopup, a.toggleSidebar(os.Getenv("TMUX_PANE"))
-		}
-		if len(args) == 3 && args[1] == "toggle" {
-			return closePopup, a.toggleSidebar(args[2])
-		}
-		if len(args) == 3 && args[1] == "--run" {
-			return closePopup, a.runSidebar(args[2])
-		}
-		if (len(args) == 3 || len(args) == 4) && args[1] == "--action" {
-			a.sidebarContext()
-			target := ""
-			if len(args) == 4 {
-				target = args[3]
-			}
-			return closePopup, a.sidebarAction(args[2], target)
 		}
 	case "back":
 		if len(args) == 1 {
@@ -120,20 +89,15 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return closePopup, a.initTmux()
 		}
 	}
-	return closePopup, fmt.Errorf("usage: pimux [--fzf | list [--rows|--refresh|--scope] | back | sidebar | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
+	return closePopup, fmt.Errorf("usage: pimux [--fzf | list [--rows|--refresh|--scope] | back | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
 }
 
 func (a *app) command(name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(a.ctx, name, args...)
 	cmd.Dir = a.dir
-	if a.sidebar {
-		// The sidebar's physical cwd is outside deletable worktrees. Its
-		// logical source still controls creation and project scope via git -C.
-		cmd.Dir = ""
-	}
 	// Snapshot context belongs to fzf callbacks, not new agent sessions/hooks.
 	for _, entry := range cmd.Environ() {
-		if strings.HasPrefix(entry, "PIMUX_ROWS_FILE=") || strings.HasPrefix(entry, "PIMUX_SCOPE_FILE=") || strings.HasPrefix(entry, "PIMUX_SOURCE_DIR=") {
+		if strings.HasPrefix(entry, "PIMUX_ROWS_FILE=") || strings.HasPrefix(entry, "PIMUX_SCOPE_FILE=") {
 			continue
 		}
 		cmd.Env = append(cmd.Env, entry)
@@ -205,7 +169,7 @@ func (a *app) panes() ([]pane, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !p.Sidebar && !p.Native {
+		if !p.Native {
 			panes = append(panes, p)
 		}
 	}
@@ -290,210 +254,14 @@ func (a *app) initTmux() error {
 	if _, err := exec.LookPath("fzf"); err != nil {
 		return a.run("tmux", "display-message", "pimux: fzf not found on PATH, agent list unbound")
 	}
-	if err := a.run("tmux", "bind-key", a.option("@pimux-key", "a"), "display-popup", "-E",
+	return a.run("tmux", "bind-key", a.option("@pimux-key", "a"), "display-popup", "-E",
 		"-w", a.option("@pimux-width", "50%"), "-h", a.option("@pimux-height", "30%"),
-		"-d", "#{pane_current_path}", shellQuote(a.exe)+" list"); err != nil {
-		return err
-	}
-	return a.run("tmux", "bind-key", a.option("@pimux-sidebar-key", "A"), "run-shell", "-b",
-		shellQuote(a.exe)+" sidebar toggle '#{pane_id}'")
-}
-
-func (a *app) sidebarContext() {
-	a.sidebar = true
-	if source := os.Getenv("PIMUX_SOURCE_DIR"); source != "" {
-		// A removed source worktree must not strand a surviving sidebar.
-		// Its physical cwd is the main checkout, so use that after deletion.
-		if _, err := os.Stat(source); !os.IsNotExist(err) {
-			a.dir = source
-		}
-	}
-}
-
-func (a *app) toggleSidebar(target string) (err error) {
-	if target == "" {
-		return fmt.Errorf("open the sidebar from a tmux pane")
-	}
-	text, err := a.output("tmux", "list-panes", "-t", target, "-F", paneFormat)
-	if err != nil {
-		return err
-	}
-	for _, line := range strings.Split(text, "\n") {
-		p, err := parsePane(line)
-		if err != nil {
-			return err
-		}
-		if p.Sidebar {
-			return a.closeSidebar(p.ID)
-		}
-	}
-	if _, err := exec.LookPath("fzf"); err != nil {
-		return fmt.Errorf("fzf not found on PATH")
-	}
-	source, err := a.output("tmux", "display-message", "-p", "-t", target, "#{pane_current_path}")
-	if err != nil {
-		return err
-	}
-	cwd := source
-	if main, err := a.mainWorktree(source); err == nil {
-		cwd = main
-	}
-	before, err := a.output("tmux", "display-message", "-p", "-t", target, "#{window_layout}"+sep+"#{window_zoomed_flag}")
-	if err != nil {
-		return err
-	}
-	layout, zoom, _ := strings.Cut(before, sep)
-	// Start empty so the UI is marked before its process can discover panes.
-	id, err := a.output("tmux", "split-window", "-h", "-b", "-f", "-l", a.option("@pimux-sidebar-width", "36"),
-		"-P", "-F", "#{pane_id}", "-t", target, "-c", cwd, "")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			recovery := *a
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(a.ctx), 2*time.Second)
-			defer cancel()
-			recovery.ctx = ctx
-			_ = recovery.run("tmux", "kill-pane", "-t", id)
-		}
-	}()
-	geometry, err := a.sidebarGeometry(id)
-	if err != nil {
-		return err
-	}
-	return a.run("tmux", "set-option", "-p", "-t", id, "@pimux_sidebar", "1", ";",
-		"set-option", "-p", "-t", id, "remain-on-exit", "off", ";",
-		"set-option", "-p", "-t", id, "@pimux_sidebar_layout", layout, ";",
-		"set-option", "-p", "-t", id, "@pimux_sidebar_geometry", geometry, ";",
-		"set-option", "-p", "-t", id, "@pimux_sidebar_origin", target, ";",
-		"set-option", "-p", "-t", id, "@pimux_sidebar_zoom", zoom, ";",
-		"respawn-pane", "-k", "-t", id, "-c", cwd, "--", a.exe, "sidebar", "--run", source)
-}
-
-func (a *app) sidebarGeometry(target string) (string, error) {
-	text, err := a.output("tmux", "list-panes", "-t", target, "-F", "#{pane_id}:#{pane_left},#{pane_top},#{pane_width},#{pane_height}")
-	lines := strings.Split(text, "\n")
-	sort.Strings(lines)
-	return strings.Join(lines, "\n"), err
-}
-
-func (a *app) closeSidebar(id string) error {
-	text, err := a.output("tmux", "display-message", "-p", "-t", id,
-		"#{window_id}"+sep+"#{@pimux_sidebar_layout}"+sep+"#{@pimux_sidebar_geometry}"+sep+"#{@pimux_sidebar_origin}"+sep+"#{@pimux_sidebar_zoom}")
-	if err != nil {
-		return err
-	}
-	fields := strings.Split(text, sep)
-	if len(fields) != 5 {
-		return fmt.Errorf("invalid sidebar layout record")
-	}
-	geometry, err := a.sidebarGeometry(id)
-	if err != nil {
-		return err
-	}
-	args := []string{"kill-pane", "-t", id}
-	// Restore only an untouched layout: do not undo panes added, removed or
-	// resized while the sidebar was open. Focus changes do not affect geometry.
-	if fields[1] != "" && geometry == fields[2] {
-		focus, err := a.output("tmux", "display-message", "-p", "-t", fields[0], "#{pane_id}")
-		if err != nil {
-			return err
-		}
-		if focus == id {
-			focus = fields[3]
-		}
-		args = append(args, ";", "select-layout", "-t", fields[0], fields[1], ";", "select-pane", "-t", focus)
-		if fields[4] == "1" {
-			args = append(args, ";", "resize-pane", "-Z", "-t", focus)
-		}
-	}
-	return a.run("tmux", args...)
-}
-
-func (a *app) runSidebar(source string) error {
-	id := os.Getenv("TMUX_PANE")
-	if id == "" {
-		return fmt.Errorf("the sidebar must run in a tmux pane")
-	}
-	a.sidebar, a.dir = true, source
-	if err := a.run("tmux", "set-option", "-p", "-t", id, "@pimux_sidebar", "1", ";",
-		"set-option", "-p", "-t", id, "remain-on-exit", "off"); err != nil {
-		return err
-	}
-	defer func() {
-		if a.ctx.Err() == nil {
-			_ = a.closeSidebar(id)
-		}
-	}()
-	_, err := a.pick()
-	if errors.Is(err, Err) {
-		return nil
-	}
-	return err
-}
-
-func (a *app) sidebarAlive() (bool, error) {
-	text, err := a.output("tmux", "list-panes", "-t", os.Getenv("TMUX_PANE"), "-F", paneFormat)
-	if err != nil {
-		return false, err
-	}
-	for _, line := range strings.Split(text, "\n") {
-		p, err := parsePane(line)
-		if err != nil {
-			return false, err
-		}
-		if !p.Sidebar {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (a *app) sidebarSummary(rows string) string {
-	title := "pimux · all projects"
-	if a.scope() != "" {
-		title = strings.TrimSuffix(a.listPrompt(), " > ")
-	}
-	return title + "\n" + sidebarCounts(rows)
-}
-
-func (a *app) sidebarAction(action, target string) error {
-	if action == "open" {
-		action = "resume"
-		if strings.HasPrefix(target, "%") || strings.HasPrefix(target, "$") {
-			action = "jump"
-		}
-	}
-	var captured bytes.Buffer
-	a.errOut = io.MultiWriter(a.errOut, &captured)
-	var result outcome
-	var err error
-	if action == "new" {
-		result, err = a.newSession()
-	} else {
-		result, err = a.action(action, target)
-	}
-	if a.ctx.Err() != nil {
-		return a.ctx.Err()
-	}
-	if err != nil {
-		fmt.Fprintln(a.errOut, "pimux:", err)
-	}
-	if err != nil || result == closeWithWarning {
-		if err := a.pause(captured.String(), "enter/esc back to sidebar"); err != nil {
-			return err
-		}
-	}
-	if err == nil && a.navigation != "" {
-		return a.run("tmux", "switch-client", "-t", a.navigation)
-	}
-	return nil
+		"-d", "#{pane_current_path}", shellQuote(a.exe)+" list")
 }
 
 func (a *app) switchClient(target string) error {
-	if a.sidebar || a.dashboard {
-		// Keep setup warnings visible in the sidebar or dashboard until acknowledged.
+	if a.dashboard {
+		// Keep setup warnings visible in the dashboard until acknowledged.
 		a.navigation = target
 		return nil
 	}
@@ -827,17 +595,8 @@ func (a *app) action(action, target string) (outcome, error) {
 
 func (a *app) jump(target string) error {
 	if strings.HasPrefix(target, "$") {
-		p, err := a.sessionInfo(target)
-		if err != nil {
+		if _, err := a.sessionInfo(target); err != nil {
 			return err
-		}
-		if sidebar, _ := a.output("tmux", "display-message", "-p", "-t", target+":", "#{@pimux_sidebar}"); sidebar == "1" {
-			if err := a.run("tmux", "select-window", "-t", p.ID); err != nil {
-				return err
-			}
-			if err := a.run("tmux", "select-pane", "-t", p.ID); err != nil {
-				return err
-			}
 		}
 		return a.switchClient(target)
 	}
@@ -1131,11 +890,7 @@ func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 }
 
 func (a *app) newSession() (outcome, error) {
-	prompt := "Session name > "
-	if a.sidebar {
-		prompt = "Name > "
-	}
-	query, err := a.prompt([]string{"--prompt=" + prompt, "--ghost=name or name@base-revision",
+	query, err := a.prompt([]string{"--prompt=Session name > ", "--ghost=name or name@base-revision",
 		"--footer=enter create | esc back",
 		"--bind=enter:transform:if [ -n {q} ]; then echo accept-or-print-query; fi"})
 	if errors.Is(err, Err) {
@@ -1441,11 +1196,7 @@ func (a *app) rows() (string, error) {
 	}
 	var text strings.Builder
 	for _, r := range rows {
-		if a.sidebar {
-			fmt.Fprintf(&text, "%d%s%s%s%s\x00", r.Rank, sep, r.ID, sep, r.Sidebar)
-		} else {
-			fmt.Fprintf(&text, "%d%s%s%s%s\n", r.Rank, sep, r.ID, sep, r.Display)
-		}
+		fmt.Fprintf(&text, "%d%s%s%s%s\n", r.Rank, sep, r.ID, sep, r.Display)
 	}
 	return text.String(), nil
 }
@@ -1459,15 +1210,6 @@ func (a *app) agentRows(scope string) ([]row, error) {
 	var rows []row
 	dirs := map[string]bool{a.dir: true}
 	now := time.Now()
-	width := 0
-	if a.sidebar {
-		if text, err := a.output("tmux", "display-message", "-p", "-t", os.Getenv("TMUX_PANE"), "#{pane_width}"); err == nil {
-			width, _ = strconv.Atoi(text)
-		}
-		if width <= 0 {
-			width = a.terminalWidth()
-		}
-	}
 	// Each directory's main worktree, asked of Git once: "" outside Git.
 	mainsByDir := make(map[string]string)
 	mainOf := func(dir string) string {
@@ -1512,7 +1254,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 				}
 			}
 		}
-		r := makeRow(p.ID, p.Session, p.Location, a.project(path), p.State, "", stateAge(p.Since, now), title, width)
+		r := makeRow(p.ID, p.Session, p.Location, a.project(path), p.State, "", stateAge(p.Since, now), title)
 		r.Path, r.Activity, r.Root = path, p.Activity, cmp.Or(mainOf(path), path)
 		if since, err := strconv.ParseInt(p.Since, 10, 64); err == nil && since > 0 {
 			r.Since = since
@@ -1604,7 +1346,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			// last commit: that is how stale the branch itself is.
 			committed, _ := a.git(main, "log", "-1", "--format=%ct", "refs/heads/"+tree.Branch)
 			r := makeRow(tree.Path, tree.Branch, "-", filepath.Base(main), "stopped",
-				a.removability(w, panes), stateAge(committed, now), "", width)
+				a.removability(w, panes), stateAge(committed, now), "")
 			r.Path, r.Root = tree.Path, main
 			if since, err := strconv.ParseInt(committed, 10, 64); err == nil && since > 0 {
 				r.Since = since
@@ -1627,7 +1369,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		if scope != "" && mainOf(p.Workspace) != scope {
 			continue
 		}
-		r := makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "", width)
+		r := makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "")
 		r.Path, r.Root = p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
 		rows = append(rows, r)
 	}
@@ -1722,23 +1464,11 @@ func (a *app) writeRows(path string) (bool, error) {
 }
 
 func (a *app) refresh() error {
-	if a.sidebar {
-		if alive, err := a.sidebarAlive(); err != nil {
-			return err
-		} else if !alive {
-			_, err := fmt.Fprintln(a.out, "abort")
-			return err
-		}
-	}
 	changed, err := a.writeRows(os.Getenv("PIMUX_ROWS_FILE"))
 	if err != nil || !changed {
 		return err
 	}
-	command := `reload-sync(cat "$PIMUX_ROWS_FILE")`
-	if a.sidebar {
-		command = "transform-footer(" + shellQuote(a.exe) + " list --summary --sidebar)+" + command
-	}
-	_, err = fmt.Fprintln(a.out, command)
+	_, err = fmt.Fprintln(a.out, `reload-sync(cat "$PIMUX_ROWS_FILE")`)
 	return err
 }
 
@@ -1759,19 +1489,10 @@ func (a *app) toggleScope() error {
 	if err := os.WriteFile(path, []byte(next), 0600); err != nil {
 		return err
 	}
-	changed, err := a.writeRows(os.Getenv("PIMUX_ROWS_FILE"))
-	if err != nil {
+	if _, err := a.writeRows(os.Getenv("PIMUX_ROWS_FILE")); err != nil {
 		return err
 	}
-	command := "reload-sync(cat \"$PIMUX_ROWS_FILE\")+change-prompt(" + a.listPrompt() + ")"
-	if a.sidebar {
-		// Foreground reload-sync discards later actions: update chrome first.
-		command = "transform-footer(" + shellQuote(a.exe) + " list --summary --sidebar)+change-prompt(" + a.listPrompt() + ")"
-		if changed {
-			command += "+reload-sync(cat \"$PIMUX_ROWS_FILE\")"
-		}
-	}
-	_, err = fmt.Fprintln(a.out, command)
+	_, err = fmt.Fprintln(a.out, "reload-sync(cat \"$PIMUX_ROWS_FILE\")+change-prompt("+a.listPrompt()+")")
 	return err
 }
 
@@ -1800,39 +1521,13 @@ func (a *app) pick() (string, error) {
 	}
 	defer input.Close()
 	args := []string{"--ansi", "--delimiter=" + sep, "--with-nth=3", "--no-sort",
-		"--info=inline-right", "--track", "--id-nth=2", "--prompt=" + a.listPrompt()}
-	view := ""
-	if a.sidebar {
-		view = " --sidebar"
-		// reverse-list puts fzf's footer above the rows and filter below.
-		args = append(args, "--read0", "--gap=0", "--layout=reverse-list",
-			"--footer="+a.sidebarSummary(rows))
-		for _, binding := range []struct{ key, action string }{
-			{"enter", "open"}, {"ctrl-n", "new"}, {"ctrl-o", "shell"}, {"ctrl-x", "stop"}, {"ctrl-d", "remove"},
-		} {
-			command := shellQuote(a.exe) + " sidebar --action " + binding.action
-			if binding.action != "new" {
-				command = "if [ -n {2} ]; then " + command + " {2}; fi"
-			}
-			args = append(args, "--bind="+binding.key+":execute("+command+")")
-		}
-	} else {
-		args = append(args, "--reverse", "--expect=ctrl-n,ctrl-o,ctrl-x,ctrl-d",
-			"--footer=enter jump/resume | ctrl-n new | ctrl-p project | ctrl-o shell | ctrl-x stop | ctrl-d remove")
-	}
-	scopeAction := "bg-transform"
-	if a.sidebar {
-		// A periodic background refresh must not cancel a scope toggle after
-		// it writes the scope file but before fzf applies the updated prompt.
-		scopeAction = "transform"
-	}
-	args = append(args, "--bind=every(1),ctrl-r:bg-transform("+shellQuote(a.exe)+" list --refresh"+view+")",
-		"--bind=ctrl-p:"+scopeAction+"("+shellQuote(a.exe)+" list --scope"+view+")")
+		"--info=inline-right", "--track", "--id-nth=2", "--prompt=" + a.listPrompt(),
+		"--reverse", "--expect=ctrl-n,ctrl-o,ctrl-x,ctrl-d",
+		"--footer=enter jump/resume | ctrl-n new | ctrl-p project | ctrl-o shell | ctrl-x stop | ctrl-d remove",
+		"--bind=every(1),ctrl-r:bg-transform(" + shellQuote(a.exe) + " list --refresh)",
+		"--bind=ctrl-p:bg-transform(" + shellQuote(a.exe) + " list --scope)"}
 	cmd := a.command("fzf", args...)
 	cmd.Env = append(cmd.Environ(), "PIMUX_ROWS_FILE="+path, "PIMUX_SCOPE_FILE="+scope)
-	if a.sidebar {
-		cmd.Env = append(cmd.Env, "PIMUX_SOURCE_DIR="+a.dir)
-	}
 	cmd.Stdin, cmd.Stderr = input, a.errOut
 	out, err := cmd.Output()
 	// Ctrl-N on an empty list returns 1 but still prints its expected key.

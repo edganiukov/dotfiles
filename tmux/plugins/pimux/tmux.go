@@ -6,16 +6,12 @@ import (
 )
 
 const sep = "\x1f"
-const piPane = "#{&&:#{!=:#{@pimux_sidebar},1},#{&&:#{==:#{pane_dead},0},#{||:#{==:#{@agent_name},pi},#{==:#{pane_current_command},pi}}}}"
+const piPane = "#{&&:#{==:#{pane_dead},0},#{||:#{==:#{@agent_name},pi},#{==:#{pane_current_command},pi}}}"
 
 const paneFormat = "#{pane_id}" + sep + "#{session_id}" + sep + "#{session_name}" + sep +
 	"#{window_index}.#{pane_index}" + sep + "#{pane_current_path}" + sep + "#{@agent_state}" + sep +
 	"#{@agent_since}" + sep + "#{@agent_session}" + sep + piPane + sep +
-	"#{@pimux_workspace}" + sep + "#{@pimux_agent_workspace}" + sep + uiPane + sep + "#{@agent_activity}"
-
-// The sidebar (1) and the dashboard (native) are UI panes, never agents or
-// workspace users. One field keeps the record's shape.
-const uiPane = "#{?#{==:#{@pimux_native},1},native,#{@pimux_sidebar}}"
+	"#{@pimux_workspace}" + sep + "#{@pimux_agent_workspace}" + sep + "#{@pimux_native}" + sep + "#{@agent_activity}"
 
 type agentState string
 
@@ -29,9 +25,9 @@ type pane struct {
 	ID, SessionID, Session, Location, Path string
 	State                                  agentState
 	Since, Title                           string
-	Pi, Sidebar                            bool
+	Pi                                     bool
 	Workspace, AgentWorkspace              string
-	Native                                 bool
+	Native                                 bool   // the dashboard's pane, never an agent or a workspace user
 	Activity                               string // Pi's latest action, from its extension
 }
 
@@ -40,7 +36,7 @@ func parsePane(line string) (pane, error) {
 	if len(f) != 13 || f[0] == "" {
 		return pane{}, fmt.Errorf("invalid tmux pane record")
 	}
-	return pane{f[0], f[1], f[2], f[3], f[4], agentState(f[5]), f[6], f[7], f[8] == "1" && f[11] != "1", f[11] == "1", f[9], f[10], f[11] == "native", f[12]}, nil
+	return pane{f[0], f[1], f[2], f[3], f[4], agentState(f[5]), f[6], f[7], f[8] == "1", f[9], f[10], f[11] == "1", f[12]}, nil
 }
 
 func (p pane) label() string {
