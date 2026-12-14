@@ -2,6 +2,8 @@
 
 Run with: python3 -m unittest discover -s tmux/plugins/pimux/tests -v
 Only pi, fzf, and client switching are stubbed; no real agent is started.
+Each test works in its own temporary directory: its cwd, its panes and Git's
+discovery stay there, so it never sees the repository the suite runs from.
 """
 
 import fcntl
@@ -12,6 +14,7 @@ import select
 import shlex
 from pathlib import Path
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -30,13 +33,19 @@ SEP = "\x1f"
 class AgentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["go", "build", "-trimpath", "-o", str(BINARY), "."],
+        # Without VCS stamping, Go does not ask Git about the repository the
+        # suite runs from.
+        subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", str(BINARY), "."],
                        cwd=PLUGIN, env=dict(os.environ, CGO_ENABLED="0"), check=True)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pimux-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()  # macOS: /var is a symlink to /private/var
+        # Commands run here unless a test says otherwise, so a tmux pane made
+        # without -c is not in the repository the suite runs from.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
         self.repo = self.root / "repo with 'quotes'"
         self.repo.mkdir()
         self.bin = self.root / "bin"
@@ -45,21 +54,29 @@ class AgentsTest(unittest.TestCase):
         self.socket = str(self.root / "tmux.sock")
         # The user's Git config may sign commits with a hardware key; tests never read it.
         # Test-side Git keeps the original PATH, so stubs in bin only affect pimux.
-        self.git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        # Git looks for repositories no higher than the temporary root, and no
+        # GIT_DIR or the like points it elsewhere.
+        self.git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                            GIT_CEILING_DIRECTORIES=str(self.root))
+        # tmux without -S never reaches the user's server either.
         self.env = dict(self.git_env, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
-                        TMPDIR=str(self.root), TEST_DIR=str(self.root), TEST_SOCKET=self.socket, REAL_TMUX=TMUX,
-                        XDG_STATE_HOME=str(self.root / "state"))
+                        TMPDIR=str(self.root), TMUX_TMPDIR=str(self.root), TEST_DIR=str(self.root),
+                        TEST_SOCKET=self.socket, REAL_TMUX=TMUX, XDG_STATE_HOME=str(self.root / "state"))
         self.registry = self.root / "state" / "pimux" / "sessions.json"
         # Pi's settings come from HOME, the temporary root, not the user's.
         for key in ("TMUX", "TMUX_PANE", "PI_CODING_AGENT_DIR"):
             self.env.pop(key, None)
+        # Stubs write what tests poll for whole, by renaming, so that a test
+        # never reads a file half written.
         self.executable("tmux", '''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 root = Path(os.environ["TEST_DIR"])
 if args[0] == "switch-client":
-    (root / "switch.json").write_text(json.dumps(args))
+    (root / f"switch.json.{os.getpid()}").write_text(json.dumps(args))
+    os.replace(root / f"switch.json.{os.getpid()}", root / "switch.json")
     sys.exit(0)
 if args[0] == "new-session" and os.environ.get("FAIL_NEW"):
     sys.exit(1)
@@ -85,7 +102,8 @@ if "--print" in sys.argv:
     print((root / "naming-reply").read_text())
     sys.exit(0)
 subprocess.check_call(["tmux", "set-option", "-p", "-t", os.environ["TMUX_PANE"], "@agent_name", "pi"])
-(root / "pi.json").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
+(root / f"pi.json.{os.getpid()}").write_text(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd()}))
+os.replace(root / f"pi.json.{os.getpid()}", root / "pi.json")
 time.sleep(600)
 ''')
         # Never the real gh: pull requests come from gh.json when a test writes one.
@@ -188,12 +206,50 @@ sys.exit(130)
         self.git("init", "-q", "-b", "main")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
                  "commit", "-qm", "initial", "--allow-empty")
+        self.addCleanup(self.stop_tmux, self.socket)
         self.tmux("-f", "/dev/null", "new-session", "-d", "-s", "origin",
                   "-c", str(self.repo), "sleep", "600")
-        self.addCleanup(lambda: subprocess.run(
-            [TMUX, "-S", self.socket, "kill-server"], capture_output=True))
         self.env["TMUX"] = f"{self.socket},0,0"
         self.env["TMUX_PANE"] = "%0"
+
+    def stop_tmux(self, socket):
+        """Kills a test's tmux server and every process under it, and waits
+        for them, so that none writes in the temporary directory, as a Pi stub
+        or a hook may, while it is removed. kill-server alone returns before
+        the server has closed its panes."""
+        result = subprocess.run([TMUX, "-S", socket, "display-message", "-p", "#{pid}"],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            return
+        # Stopped first, a process can neither fork nor leave the tree while
+        # it is collected.
+        tree, found = set(), {int(result.stdout)}
+        while found:
+            for pid in found:
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                except ProcessLookupError:
+                    pass
+            tree |= found
+            listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True)
+            parents = dict(map(int, line.split()) for line in listing.stdout.splitlines())
+            found = {pid for pid, ppid in parents.items() if ppid in tree} - tree
+        for pid in tree:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+        deadline = time.monotonic() + 10
+        while any(alive(pid) for pid in tree):
+            self.assertLess(time.monotonic(), deadline, "test processes did not exit")
+            time.sleep(0.01)
 
     def executable(self, name, text):
         path = self.bin / name
@@ -382,7 +438,7 @@ sys.exit(130)
         tmp = self.root / "default-tmux"
         tmp.mkdir()
         socket = tmp / f"tmux-{os.getuid()}" / "default"
-        self.addCleanup(lambda: subprocess.run([TMUX, "-S", str(socket), "kill-server"], capture_output=True))
+        self.addCleanup(self.stop_tmux, str(socket))
         result = self.run_script("pimux-new.sh", args=("task",), TMUX="", TMUX_PANE="", TMUX_TMPDIR=str(tmp))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.wait_for_pi()
@@ -1967,7 +2023,7 @@ time.sleep(600)
         install = self.root / "plugin with 'quotes'"
         binary = install / "pimux"
         result = subprocess.run(["make", "pimux"], cwd=PLUGIN.parents[2],
-                                env=dict(os.environ, GOBIN=str(install)),
+                                env=dict(os.environ, GOBIN=str(install), GOFLAGS="-buildvcs=false"),
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(os.access(binary, os.X_OK))
@@ -2351,7 +2407,8 @@ time.sleep(600)
         # Ctrl-T pins the session, at the top, and saves the pin.
         self.wait_until(lambda: "  Pinned\n  ❯ ▢ task  idle\n" in self.screen(dashboard), "ctrl-t did not pin")
         pins = self.root / "state" / "pimux" / "pins.json"
-        self.wait_until(lambda: pins.exists() and json.loads(pins.read_text()) == [str(workspace)], "the pin was not saved")
+        saved = json.dumps([str(workspace)], indent=2) + "\n"  # whole, not half written
+        self.wait_until(lambda: pins.exists() and pins.read_text() == saved, "the pin was not saved")
         # The pin outlasts the dashboard, which starts again grouped by status.
         self.keys(dashboard, "C-c")
         self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],

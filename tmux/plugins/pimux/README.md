@@ -658,3 +658,8 @@ Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an is
 tmux server, with Pi, fzf, clove and worktrunk stubbed, including a real popup for
 last-session removal and the dashboard driven with `send-keys`. They do not touch existing tmux sessions, start a real
 agent, read your session registry or read your Git config, so commit signing never asks for a key.
+Each test works only in its temporary directory: its commands and panes start
+there, and Git looks no higher (`GIT_CEILING_DIRECTORIES`), so a test never
+lists or locks the worktrees of the repository the suite runs from. Teardown
+kills the test's tmux server and every process under it, and waits for them,
+before it removes the directory.
