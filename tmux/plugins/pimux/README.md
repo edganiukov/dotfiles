@@ -100,16 +100,33 @@ previous session, so it toggles. Outside tmux, `pimux` creates the
 dashboard if needed and attaches to it. An unrelated session already named
 `pimux` is refused rather than reused.
 
-A header, a line down and indented like the headings, carries Pi's logo, the
-scope, the `@pimux-worktree` tool new sessions use, and the state counts (or
-`nothing running`), with two blank lines below it. Rows sit under headings,
-two columns further in, with the selected row's `❯` in the heading's column:
-**Needs input** (waiting), **Working** (busy), **Completed** (done), **Idle**
-and **Not running** (stopped workspaces and shell-only sessions).
-Once any agent runs, a heading appears only when it has rows. While none does,
-as in `claude agents`, Needs input, Working and Completed stay, each with a dim
-line saying what lands there, followed by Not running if it has rows. A search
-that matches nothing says `No matches` instead. Each row shows the state
+A header, a line down and indented like the headings, carries Pi's logo and,
+as in `claude agents`, Pi's version, what new sessions start with and the
+state counts, with two blank lines below it:
+
+```
+  ▀▀█   Pi v1.10.0
+  █▀ █  New sessions: claude-opus-5-5 · xhigh effort · ~/dev/dotfiles
+        2 awaiting input · 8 completed
+```
+
+The version is asked once, with `pi --version`, and left out if that fails.
+The model and thinking level
+are `defaultModel` and `defaultThinkingLevel` in Pi's global settings,
+`$PI_CODING_AGENT_DIR/settings.json`, else `~/.pi/agent/settings.json`, read
+again with every refresh. The level is `medium` when unset, and `off` reads
+`thinking off`; an unset model is left out, and both are when the file cannot
+be read. Then the directory new sessions are created from. The counts say
+`nothing running` when there are none, followed by `· api only` while Ctrl-P
+narrows the list to a project.
+
+Rows sit under headings, two columns further in, with the selected row's `❯`
+in the heading's column: **Needs input** (waiting), **Working** (busy),
+**Completed** (done), **Idle** and **Not running** (stopped workspaces and
+shell-only sessions). All five always show, in that order, so a row moving
+between them does not shift the screen: a heading with no rows has a dim line
+saying what lands there instead, as in `claude agents`. A search shows only
+the headings it matches, or says `No matches`. Each row shows the state
 icon, the name and one main text, then its details and age against the right
 edge, as below. The input line sits at the bottom between two rules, with
 `? for shortcuts` (or a
@@ -129,6 +146,9 @@ A row uses the window's whole width:
 
   Completed
     ✤ docs · site        Updated the README with the new keys.          +5 −2   ↑1  #118 merged  40m
+
+  Idle
+    Open sessions that have not started a turn
 
   Not running
     ○ old · api          unmerged                                               ↑1  #101 closed   3d

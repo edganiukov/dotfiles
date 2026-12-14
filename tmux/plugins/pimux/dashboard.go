@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -136,7 +137,7 @@ const (
 // workspaces (resume, shell, new, stop, remove) queue and run one at a time
 // in the background; the rest run at once in the background: jump, and the
 // queries rows, scope, ask-stop, ask-remove, last (previous session),
-// autoname and details.
+// autoname, details and version.
 type effect struct {
 	kind, target, scope string
 	check               bool   // rows: only if the dashboard is visible
@@ -215,9 +216,10 @@ func (t *transcript) last() string {
 // Query and action results, handed back to the dashboard.
 type (
 	rowsResult struct {
-		rows    []row
-		err     error
-		skipped bool // not visible
+		rows     []row
+		err      error
+		skipped  bool     // not visible
+		defaults []string // new sessions' model and effort, from Pi's settings
 	}
 	scopeResult struct {
 		main string
@@ -236,13 +238,15 @@ type (
 		err         error
 		output, dir string
 	}
-	nameResult struct{ prompt, name string }
+	nameResult    struct{ prompt, name string }
+	versionResult string // pi --version
 )
 
 type dashboard struct {
-	a     app
-	tool  string // @pimux-worktree, for the header
-	scope string // the main worktree the list is narrowed to, or "" for all
+	a        app
+	scope    string   // the main worktree the list is narrowed to, or "" for all
+	version  string   // Pi's, for the header
+	defaults []string // new sessions' model and effort, for the header
 
 	rows           []row
 	err            error
@@ -283,11 +287,13 @@ type section struct {
 // Headings by row rank.
 var sectionTitles = [...]string{"Needs input", "Working", "Completed", "Idle", "Not running"}
 
-// What the first headings say while no agent runs, as in claude agents.
+// What a heading says while it has no rows, as in claude agents.
 var sectionNotes = [...]string{
 	"Agents with a question or waiting on your decision land here",
 	"Agents at work",
 	"Finished turns wait here for you to review",
+	"Open sessions that have not started a turn",
+	"Stopped workspaces and shell-only sessions",
 }
 
 var dashboardKeys = [][2]string{
@@ -432,16 +438,12 @@ func (d *dashboard) progress() (title, detail string, waiting int) {
 	return actionVerbs[j.action.kind][2] + " " + d.label(j.action), detail, waiting - 1
 }
 
-// The headings that have rows. While no agent runs, the first three stay to
-// say what lands in them.
+// Every heading in its place, with its rows or a line saying what lands
+// there, so rows coming and going do not move the rest. Before discovery
+// answers, after it fails, and during a search, only headings with rows.
 func (d *dashboard) sections() []section {
 	rows := d.visible()
-	noneRunning := d.answered && d.err == nil && d.empty() == ""
-	for _, r := range d.rows {
-		if r.State != "stopped" {
-			noneRunning = false
-		}
-	}
+	all := d.answered && d.err == nil && d.filter == ""
 	var sections []section
 	for rank, title := range sectionTitles {
 		s := section{title: title}
@@ -450,7 +452,7 @@ func (d *dashboard) sections() []section {
 				s.rows = append(s.rows, r)
 			}
 		}
-		if len(s.rows) == 0 && noneRunning && rank < len(sectionNotes) {
+		if len(s.rows) == 0 && all {
 			s.note = sectionNotes[rank]
 		}
 		if len(s.rows) > 0 || s.note != "" {
@@ -504,29 +506,36 @@ func (d *dashboard) move(by int) {
 	d.selected = rows[d.index].ID
 }
 
-// The header's state counts, over every row in scope.
+// The header's state counts, over every row in scope, and the project the
+// list is narrowed to.
 func (d *dashboard) summary() string {
 	var counts [5]int
 	for _, r := range d.rows {
 		counts[r.Rank]++
 	}
 	var parts []string
-	for i, name := range []string{"needs input", "working", "completed", "idle"} {
+	for i, name := range []string{"awaiting input", "working", "completed", "idle"} {
 		if counts[i] > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", counts[i], name))
 		}
 	}
 	if len(parts) == 0 {
-		return "nothing running"
+		parts = []string{"nothing running"}
+	}
+	if d.scope != "" {
+		parts = append(parts, filepath.Base(d.scope)+" only")
 	}
 	return strings.Join(parts, " · ")
 }
 
-func (d *dashboard) scopeLabel() string {
-	if d.scope == "" {
-		return "all projects"
+// The header's line on new sessions: their model and effort, and the
+// directory they are created from.
+func (d *dashboard) newSessions() string {
+	line := "New sessions: "
+	for _, part := range d.defaults {
+		line += part + " · "
 	}
-	return filepath.Base(d.scope)
+	return line + tilde(d.a.dir)
 }
 
 // The input line's text, and its ghost text while nothing is typed. A
@@ -674,6 +683,8 @@ func (d *dashboard) update(msg any) (e0 effect) {
 	case key:
 		d.status, d.notice = "", ""
 		return d.dispatch(d.key(msg))
+	case versionResult:
+		d.version = string(msg)
 	case nameResult:
 		if len(d.queue) > 0 {
 			d.queue[0].action.target, d.queue[0].running = msg.name, false
@@ -698,7 +709,7 @@ func (d *dashboard) update(msg any) (e0 effect) {
 		if msg.skipped {
 			return effect{}
 		}
-		d.err, d.answered = msg.err, true
+		d.err, d.answered, d.defaults = msg.err, true, msg.defaults
 		if msg.err == nil {
 			d.rows = msg.rows
 		}
@@ -982,7 +993,10 @@ func (a app) query(e effect) any {
 			return rowsResult{skipped: true}
 		}
 		rows, err := a.agentRows(e.scope)
-		return rowsResult{rows: rows, err: err}
+		return rowsResult{rows: rows, err: err, defaults: piDefaults()}
+	case "version":
+		version, _ := a.output("pi", "--version")
+		return versionResult(version)
 	case "scope":
 		main, err := a.mainWorktree(a.dir)
 		return scopeResult{main, err}
@@ -1032,6 +1046,39 @@ func (a app) perform(e effect) doneResult {
 		fmt.Fprintln(a.errOut, "pimux:", err)
 	}
 	return doneResult{e, result, err, e.log.String(), a.dir}
+}
+
+// What new sessions start with, from Pi's global settings: the default
+// model if set, and the thinking level, medium unless set. Nothing when the
+// file is there but cannot be read.
+func piDefaults() []string {
+	dir := os.Getenv("PI_CODING_AGENT_DIR")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".pi", "agent")
+	}
+	var settings struct {
+		Model string `json:"defaultModel"`
+		Level string `json:"defaultThinkingLevel"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if err == nil {
+		err = json.Unmarshal(data, &settings)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return nil
+	}
+	var parts []string
+	if settings.Model != "" {
+		parts = append(parts, settings.Model)
+	}
+	switch settings.Level {
+	case "off":
+		return append(parts, "thinking off")
+	case "":
+		settings.Level = "medium"
+	}
+	return append(parts, settings.Level+" effort")
 }
 
 // How Pi's default model is asked to name a session for its task.

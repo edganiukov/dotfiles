@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -54,33 +56,47 @@ func sectionText(sections []section) string {
 
 func TestDashboardSections(t *testing.T) {
 	d := loadedDashboard()
-	// Working and Idle have no rows, so they are left out.
-	if got := sectionText(d.sections()); got != "Needs input=%1|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+	// Every heading, in its place; Working and Idle have no rows, so they
+	// say what lands there.
+	want := "Needs input=%1|Working=Agents at work|Completed=%2|Idle=Open sessions that have not started a turn|" +
+		"Not running=/repo/.worktrees/old,$4"
+	if got := sectionText(d.sections()); got != want {
 		t.Fatalf("sections = %q", got)
 	}
+	// A search shows only the headings it matches.
 	typeText(d, "/docs")
 	if got := sectionText(d.sections()); got != "Completed=%2" {
 		t.Fatalf("filtered sections = %q", got)
+	}
+	// An empty search filters nothing.
+	press(d, "ctrl+u")
+	if got := sectionText(d.sections()); got != want || d.mode != searchMode {
+		t.Fatalf("empty search = %q", got)
 	}
 }
 
 func TestDashboardEmptyState(t *testing.T) {
 	d := &dashboard{}
-	// Nothing to say before discovery has answered.
+	// Nothing to say before discovery has answered, but a new session's row.
 	if len(d.sections()) != 0 || d.empty() != "" {
 		t.Fatalf("before discovery: %+v, %q", d.sections(), d.empty())
 	}
+	typeText(d, "task")
+	if press(d, "enter"); sectionText(d.sections()) != "Working=new:1" {
+		t.Fatalf("before discovery, a new session: %q", sectionText(d.sections()))
+	}
+	d.queue = nil
 	d.update(d.refresh(false))
 	d.update(rowsResult{})
-	// While no agent runs, the live headings say what lands in them.
-	live := "Needs input=Agents with a question or waiting on your decision land here|Working=Agents at work|" +
-		"Completed=Finished turns wait here for you to review"
-	if got := sectionText(d.sections()); got != live || d.empty() != "" {
+	// With no rows, every heading says what lands there.
+	notes := "Needs input=Agents with a question or waiting on your decision land here|Working=Agents at work|" +
+		"Completed=Finished turns wait here for you to review|Idle=Open sessions that have not started a turn"
+	if got := sectionText(d.sections()); got != notes+"|Not running=Stopped workspaces and shell-only sessions" || d.empty() != "" {
 		t.Fatalf("no rows: %q, %q", got, d.empty())
 	}
 	d.update(d.refresh(false))
 	d.update(rowsResult{rows: dashboardRows()[2:]})
-	if got := sectionText(d.sections()); got != live+"|Not running=/repo/.worktrees/old,$4" {
+	if got := sectionText(d.sections()); got != notes+"|Not running=/repo/.worktrees/old,$4" {
 		t.Fatalf("only stopped rows: %q", got)
 	}
 	// A search that matches nothing says so instead.
@@ -90,21 +106,21 @@ func TestDashboardEmptyState(t *testing.T) {
 	}
 	press(d, "ctrl+u")
 	typeText(d, "old")
-	if got := sectionText(d.sections()); got != live+"|Not running=/repo/.worktrees/old" {
+	if got := sectionText(d.sections()); got != "Not running=/repo/.worktrees/old" {
 		t.Fatalf("searched: %q", got)
 	}
-	// A running agent, even one the search hides, shows only groups with rows.
+	// A failed discovery shows its error instead, over the rows it had.
+	press(d, "esc")
 	d.update(d.refresh(false))
-	d.update(rowsResult{rows: dashboardRows()})
-	if got := sectionText(d.sections()); got != "Not running=/repo/.worktrees/old" {
-		t.Fatalf("an agent runs: %q", got)
+	d.update(rowsResult{err: errors.New("no server")})
+	if got := sectionText(d.sections()); got != "Not running=/repo/.worktrees/old,$4" || d.empty() != "" {
+		t.Fatalf("after an error: %q, %q", got, d.empty())
 	}
-	// A failed discovery shows its error instead.
 	d = &dashboard{}
 	d.update(d.refresh(false))
 	d.update(rowsResult{err: errors.New("no server")})
 	if len(d.sections()) != 0 || d.empty() != "" {
-		t.Fatalf("after an error: %+v, %q", d.sections(), d.empty())
+		t.Fatalf("after a first error: %+v, %q", d.sections(), d.empty())
 	}
 }
 
@@ -226,12 +242,14 @@ func TestDashboardScopeAndHelp(t *testing.T) {
 	if e := d.update(scopeResult{err: errors.New("not a repository")}); e.kind != "" || d.scope != "" {
 		t.Fatalf("scope = %q, %+v", d.scope, e)
 	}
-	if e := d.update(scopeResult{main: "/src/api"}); !reflect.DeepEqual(e, effect{kind: "rows", scope: "/src/api"}) || d.scopeLabel() != "api" {
-		t.Fatalf("narrowed = %+v, %q", e, d.scopeLabel())
+	// The header's counts say the list is narrowed.
+	if e := d.update(scopeResult{main: "/src/api"}); !reflect.DeepEqual(e, effect{kind: "rows", scope: "/src/api"}) ||
+		d.summary() != "1 awaiting input · 1 completed · api only" {
+		t.Fatalf("narrowed = %+v, %q", e, d.summary())
 	}
 	d.update(rowsResult{rows: dashboardRows()[:1]})
-	if e := press(d, "ctrl+p"); !reflect.DeepEqual(e, effect{kind: "rows"}) || d.scopeLabel() != "all projects" {
-		t.Fatalf("widened = %+v, %q", e, d.scopeLabel())
+	if e := press(d, "ctrl+p"); !reflect.DeepEqual(e, effect{kind: "rows"}) || d.summary() != "1 awaiting input" {
+		t.Fatalf("widened = %+v, %q", e, d.summary())
 	}
 	d.update(rowsResult{rows: dashboardRows()})
 
@@ -579,8 +597,66 @@ func TestDashboardSummary(t *testing.T) {
 	}
 	d.rows = append(dashboardRows(), makeRow("%5", "b", "0.0", "api", busy, "", "1s", "", 0),
 		makeRow("%6", "c", "0.0", "api", busy, "", "1s", "", 0), makeRow("%7", "d", "0.0", "api", "", "", "1s", "", 0))
-	if got := d.summary(); got != "1 needs input · 2 working · 1 completed · 1 idle" {
+	if got := d.summary(); got != "1 awaiting input · 2 working · 1 completed · 1 idle" {
 		t.Fatalf("summary = %q", got)
+	}
+	// Narrowed, the project follows.
+	d.scope = "/src/api"
+	if got := d.summary(); got != "1 awaiting input · 2 working · 1 completed · 1 idle · api only" {
+		t.Fatalf("narrowed summary = %q", got)
+	}
+	d.rows = nil
+	if got := d.summary(); got != "nothing running · api only" {
+		t.Fatalf("narrowed summary = %q", got)
+	}
+}
+
+func TestDashboardNewSessions(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", dir)
+	settings := filepath.Join(dir, "settings.json")
+	for _, tc := range []struct{ file, want string }{
+		// No file: Pi's default level, and no model to guess.
+		{"", "medium effort"},
+		{`{"defaultModel": "claude-opus-5-5", "defaultThinkingLevel": "xhigh"}`, "claude-opus-5-5 · xhigh effort"},
+		{`{"defaultModel": "claude-opus-5-5"}`, "claude-opus-5-5 · medium effort"},
+		{`{"defaultProvider": "openai", "defaultThinkingLevel": "off"}`, "thinking off"},
+		// Unreadable: neither.
+		{`{"defaultModel": `, ""},
+	} {
+		if err := os.Remove(settings); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if tc.file != "" {
+			if err := os.WriteFile(settings, []byte(tc.file), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := strings.Join(piDefaults(), " · "); got != tc.want {
+			t.Errorf("piDefaults(%s) = %q, want %q", tc.file, got, tc.want)
+		}
+	}
+	// Without PI_CODING_AGENT_DIR, ~/.pi/agent.
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".pi", "agent", "settings.json"), []byte(`{"defaultModel": "m"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The header's line, with each discovery's reading and the directory
+	// new sessions come from, home as ~.
+	d := &dashboard{a: app{dir: filepath.Join(dir, "src", "api")}}
+	d.update(d.refresh(false))
+	d.update(rowsResult{defaults: piDefaults()})
+	if got := d.newSessions(); got != "New sessions: m · medium effort · ~/src/api" {
+		t.Fatalf("new sessions = %q", got)
+	}
+	d.update(d.refresh(false))
+	d.update(rowsResult{})
+	if got := d.newSessions(); got != "New sessions: ~/src/api" {
+		t.Fatalf("without settings = %q", got)
 	}
 }
 
@@ -620,7 +696,9 @@ func TestDashboardQueue(t *testing.T) {
 	d.update(askResult{kind: removePrompt, target: w.Path, removal: removal{w: w}})
 	typeText(d, "old")
 	press(d, "enter")
-	if got := sectionText(d.sections()); got != "Needs input=%1|Working=new:1,new:2|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+	sections := "Needs input=%1|Working=new:1,new:2|Completed=%2|Idle=Open sessions that have not started a turn|" +
+		"Not running=/repo/.worktrees/old,$4"
+	if got := sectionText(d.sections()); got != sections {
 		t.Fatalf("sections = %q", got)
 	}
 	status := func(id string) string {
@@ -655,7 +733,7 @@ func TestDashboardQueue(t *testing.T) {
 	// Its workspace appears before its session: the new session's row stands for it.
 	d.update(d.refresh(true))
 	d.update(rowsResult{rows: append(dashboardRows(), makeRow("/repo/.worktrees/fix-login", "fix-login", "-", "repo", "stopped", "changes", "1s", "", 0))})
-	if got := sectionText(d.sections()); got != "Needs input=%1|Working=new:1,new:2|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+	if got := sectionText(d.sections()); got != sections {
 		t.Fatalf("sections while creating = %q", got)
 	}
 	// A failure shows, with the input kept behind it, and the queue goes on.

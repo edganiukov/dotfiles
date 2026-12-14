@@ -50,7 +50,8 @@ class AgentsTest(unittest.TestCase):
                         TMPDIR=str(self.root), TEST_DIR=str(self.root), TEST_SOCKET=self.socket, REAL_TMUX=TMUX,
                         XDG_STATE_HOME=str(self.root / "state"))
         self.registry = self.root / "state" / "pimux" / "sessions.json"
-        for key in ("TMUX", "TMUX_PANE"):
+        # Pi's settings come from HOME, the temporary root, not the user's.
+        for key in ("TMUX", "TMUX_PANE", "PI_CODING_AGENT_DIR"):
             self.env.pop(key, None)
         self.executable("tmux", '''#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -66,12 +67,16 @@ if args[0] == "list-panes" and os.environ.get("FAIL_LIST_PANES"):
     sys.exit(1)
 sys.exit(subprocess.call([os.environ["REAL_TMUX"], "-S", os.environ["TEST_SOCKET"], *args]))
 ''')
-        # The dashboard's naming call (pi --print) records its arguments and
-        # answers with naming-reply when a test writes one; otherwise it fails.
+        # The dashboard asks for Pi's version once. Its naming call (pi --print)
+        # records its arguments and answers with naming-reply when a test
+        # writes one; otherwise it fails.
         self.executable("pi", '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["TEST_DIR"])
+if sys.argv[1:] == ["--version"]:
+    print("1.2.3")
+    sys.exit(0)
 if "--print" in sys.argv:
     (root / "naming.json").write_text(json.dumps(sys.argv[1:]))
     time.sleep(1)
@@ -2358,15 +2363,19 @@ time.sleep(600)
         self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard, "#{session_name}"), "pimux")
         self.wait_until(lambda: "✤ task" in self.screen(dashboard), "rows did not load")
         screen = self.screen(dashboard)
-        # The header, indented like the headings, then only the groups that have
-        # rows, then the input line and its hint. screen() strips the blank
-        # line above the header and its first indent.
-        self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
-                                          "  █▀ █  1 completed\n\n\n  Completed\n  ❯ ✤ task\n"), screen)
+        # The header, indented like the headings, then every group in its
+        # place, a note in place of rows where it has none, then the input line
+        # and its hint. Without settings, new sessions get Pi's default effort.
+        # screen() strips the blank line above the header and its first indent.
+        self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"
+                                          "  █▀ █  New sessions: medium effort · ~/repo with 'quotes'\n"
+                                          "        1 completed\n\n\n"
+                                          "  Needs input\n    Agents with a question or waiting on your decision land here\n\n"
+                                          "  Working\n    Agents at work\n\n  Completed\n  ❯ ✤ task\n\n"
+                                          "  Idle\n    Open sessions that have not started a turn\n\n"
+                                          "  Not running\n    Stopped workspaces and shell-only sessions\n"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
-        for text in ("Needs input", "Working", "Not running"):
-            self.assertNotIn(text, screen)
         self.keys(dashboard, "Enter")
         self.wait_until(lambda: self.switched() is not None, "enter did not switch")
         self.assertEqual(self.switched(), ["switch-client", "-t", self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
@@ -2381,13 +2390,24 @@ time.sleep(600)
         self.wait_until(lambda: self.switched() is not None, "enter in a search did not switch")
 
     def test_dashboard_creates_a_session(self):
+        settings = self.root / ".pi" / "agent" / "settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text('{"defaultModel": "test-model", "defaultThinkingLevel": "high"}')
         dashboard = self.open_dashboard()
-        # With no agent running, the live groups say what lands in them.
+        # With no agent running, every group says what lands in it.
         self.wait_until(lambda: "Agents with a question or waiting on your decision land here" in self.screen(dashboard),
                         "empty list did not say so")
         screen = self.screen(dashboard)
-        self.assertIn("█▀ █  nothing running", screen)
-        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n", screen)
+        self.assertIn("\n  █▀ █  New sessions: test-model · high effort · ~/repo with 'quotes'\n        nothing running\n", screen)
+        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n\n"
+                      "  Idle\n    Open sessions that have not started a turn\n\n"
+                      "  Not running\n    Stopped workspaces and shell-only sessions\n", screen)
+        # Pi's settings are read again with the list, here on Ctrl-R since no
+        # client shows the dashboard to refresh it every second.
+        settings.write_text('{"defaultThinkingLevel": "off"}')
+        self.keys(dashboard, "C-r")
+        self.wait_until(lambda: "New sessions: thinking off · ~/repo with 'quotes'\n" in self.screen(dashboard),
+                        "the header did not follow Pi's settings")
         self.keys(dashboard, "/", "zz")
         self.wait_until(lambda: "No matches" in self.screen(dashboard), "search did not say it matched nothing")
         self.keys(dashboard, "Escape")
@@ -2518,7 +2538,7 @@ time.sleep(600)
         self.keys(dashboard, "C-n", "slow", "Enter")
         self.wait_until(lambda: "creating slow · installing deps" in self.screen(dashboard), "no progress line")
         screen = self.screen(dashboard)
-        self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"), screen)
+        self.assertTrue(screen.startswith("▀▀█   Pi v1.2.3\n"), screen)
         self.assertRegex(screen, r"  Working\n  [❯ ] [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow +creating…\n")
         # The dashboard still takes keys: the shortcuts open and close.
         self.keys(dashboard, "?")

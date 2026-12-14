@@ -26,7 +26,7 @@ import (
 
 func (a *app) runDashboard() error {
 	a.dashboard = true
-	m := &dashboardModel{d: dashboard{a: *a, tool: a.option("@pimux-worktree", "git")}, results: make(chan any)}
+	m := &dashboardModel{d: dashboard{a: *a}, results: make(chan any)}
 	ctx, cancel := context.WithCancel(a.ctx)
 	m.d.a.ctx = ctx
 	if err := m.take(); err != nil {
@@ -45,6 +45,7 @@ func (a *app) runDashboard() error {
 	defer tick.Stop()
 	spin := time.NewTicker(100 * time.Millisecond)
 	defer spin.Stop()
+	m.do(effect{kind: "version"})
 	e := m.d.refresh(false)
 	for {
 		if m.do(e) {
@@ -349,11 +350,17 @@ func (m *dashboardModel) view() []string {
 	}
 	d := &m.d
 	// The header stands off the screen's edge, in line with the headings,
-	// with two blank lines below it.
+	// with two blank lines below it. As in claude agents: Pi's version, what
+	// new sessions start with, and under them, past the logo, the counts.
+	title := boldStyle.render("Pi")
+	if d.version != "" {
+		title += dimStyle.render(" v" + d.version)
+	}
 	top := []string{
 		"",
-		"  " + logo[0] + "  " + boldStyle.render("pimux") + dimStyle.render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
-		"  " + logo[1] + "  " + dimStyle.render(d.summary()),
+		"  " + logo[0] + "  " + title,
+		"  " + logo[1] + "  " + dimStyle.render(d.newSessions()),
+		"        " + dimStyle.render(d.summary()),
 		"",
 		"",
 	}
@@ -459,6 +466,10 @@ func (m *dashboardModel) body() ([]string, int, int) {
 					shown[i] = highlight(shown[i], m.width)
 				}
 				first, last = len(lines), len(lines)+len(shown)-1
+				// The first row brings the headings above it into view.
+				if r.ID == rows[0].ID {
+					first = 0
+				}
 			}
 			lines = append(lines, shown...)
 		}
