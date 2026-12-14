@@ -4,16 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// A dashboard row's details: Pi's latest action, published by its
-// extension, then fetched in the background the workspace's changes against
-// the merge-base with its main checkout's HEAD and its branch's pull request
-// from gh.
+// A dashboard row's details: its main text, Pi's latest action, published by
+// its extension, then fetched in the background the workspace's changes
+// against the merge-base with its main checkout's HEAD and its branch's pull
+// request from gh.
 
 type changes struct {
 	main, branch             string // branch is "" for a main checkout
@@ -23,6 +25,7 @@ type changes struct {
 
 type pull struct {
 	number int
+	title  string
 	state  string // OPEN, MERGED or CLOSED
 	draft  bool
 	review string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or ""
@@ -103,7 +106,7 @@ func (a app) details(paths, fresh []string) detailsResult {
 		}
 		a.dir = c.main
 		list, _ := a.output("gh", "pr", "list", "--state", "all", "--limit", "100",
-			"--json", "number,headRefName,state,isDraft,reviewDecision,statusCheckRollup")
+			"--json", "number,title,headRefName,state,isDraft,reviewDecision,statusCheckRollup")
 		r.pulls[c.main] = pulls{parsePulls(list), now}
 	}
 	return r
@@ -128,6 +131,7 @@ func numstat(text string) (adds, dels, files int) {
 func parsePulls(text string) map[string]pull {
 	var list []struct {
 		Number            int
+		Title             string
 		HeadRefName       string
 		State             string
 		IsDraft           bool
@@ -142,7 +146,7 @@ func parsePulls(text string) map[string]pull {
 		if newer, ok := branches[p.HeadRefName]; ok && newer.number > p.Number {
 			continue
 		}
-		branches[p.HeadRefName] = pull{p.Number, p.State, p.IsDraft, p.ReviewDecision, rollup(p.StatusCheckRollup)}
+		branches[p.HeadRefName] = pull{p.Number, p.Title, p.State, p.IsDraft, p.ReviewDecision, rollup(p.StatusCheckRollup)}
 	}
 	return branches
 }
@@ -166,68 +170,116 @@ func rollup(checks []check) string {
 	return result
 }
 
-// A row's changes and pull request, from what is known, or nothing: in full,
-// or compact for a narrow window. Pi's latest action is the row's own.
-func (d *dashboard) detail(r row, compact bool) []note {
-	var notes []note
-	add := func(parts ...note) {
-		if len(notes) > 0 {
-			notes = append(notes, note{detailTone, " · "})
-		}
-		notes = append(notes, parts...)
+// A row's main text, by state: a waiting agent's question, a working one's
+// action, the first line of a finished one's reply, an idle one's session
+// title, else its action, and a stopped row's cleanup status. A row an
+// action waits on or runs on says so instead, and a new session's row shows
+// its task until it is named.
+func mainText(r row) string {
+	text, action := r.Title, shortAction(r.Activity)
+	switch {
+	case r.Status != "":
+		text = r.Status
+	case action != "" && (r.State == busy || r.State == done || text == ""):
+		text = action
 	}
-	c := d.changes[r.Path]
-	var counts []string
-	ahead, join := fmt.Sprintf("%d ahead", c.ahead), " · "
-	if compact {
-		// +12 −1 ↑2, without the files changed.
-		ahead, join = fmt.Sprintf("↑%d", c.ahead), " "
-	}
-	if c.files > 0 {
-		counts = append(counts, fmt.Sprintf("+%d −%d", c.adds, c.dels))
-		if !compact {
-			counts = append(counts, plural(c.files, "file"))
-		}
-	}
-	if c.ahead > 0 {
-		counts = append(counts, ahead)
-	}
-	if len(counts) > 0 {
-		add(note{detailTone, strings.Join(counts, join)})
-	}
-	if p, ok := d.pulls[c.main].branches[c.branch]; ok && c.branch != "" {
-		add(p.badge(compact)...)
-	}
-	return notes
+	return strings.Join(strings.Fields(text), " ")
 }
 
-// A pull request's number and state, and for an open one its checks and
-// review. Compact, an open one's colour alone says whether it is a draft, and
-// of its review only changes requested is said, as changes.
-func (p pull) badge(compact bool) []note {
-	switch {
-	case p.state == "MERGED":
+var toolName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+
+// Pi's latest action as its row shows it: a tool's path as its file name,
+// and a command after $. The detail line has the path in full.
+func shortAction(text string) string {
+	text = fullAction(text)
+	if tool, path, ok := strings.Cut(text, " "); ok && toolName.MatchString(tool) && !strings.Contains(path, " ") {
+		return tool + " " + filepath.Base(path)
+	}
+	return text
+}
+
+// Pi's latest action as its extension published it, but for a command after $.
+func fullAction(text string) string {
+	if command, ok := strings.CutPrefix(text, "bash: "); ok {
+		return "$ " + command
+	}
+	return text
+}
+
+// What a row's columns at the right edge say, each empty when not known:
+// lines added and deleted, commits ahead and the pull request.
+type facts struct {
+	adds, dels, ahead string
+	pull              []note
+}
+
+func (d *dashboard) facts(r row) facts {
+	var f facts
+	c := d.changes[r.Path]
+	if c.files > 0 {
+		f.adds, f.dels = fmt.Sprintf("+%d", c.adds), fmt.Sprintf("−%d", c.dels)
+	}
+	if c.ahead > 0 {
+		f.ahead = fmt.Sprintf("↑%d", c.ahead)
+	}
+	if p, ok := d.pull(c); ok {
+		f.pull = p.badge()
+	}
+	return f
+}
+
+// A workspace's pull request. A main checkout's own branch has none of its own.
+func (d *dashboard) pull(c changes) (pull, bool) {
+	p, ok := d.pulls[c.main].branches[c.branch]
+	return p, ok && c.branch != ""
+}
+
+// A pull request's number in its state's colour, open or draft, then its
+// checks; a merged or closed one says so in words.
+func (p pull) badge() []note {
+	switch p.state {
+	case "MERGED":
 		return []note{{mergedTone, fmt.Sprintf("#%d merged", p.number)}}
-	case p.state == "CLOSED":
+	case "CLOSED":
 		return []note{{detailTone, fmt.Sprintf("#%d closed", p.number)}}
 	}
-	notes := []note{{okTone, fmt.Sprintf("#%d open", p.number)}}
+	notes := []note{{okTone, fmt.Sprintf("#%d", p.number)}}
 	if p.draft {
-		notes = []note{{detailTone, fmt.Sprintf("#%d draft", p.number)}}
-	}
-	if compact {
-		notes[0].text = fmt.Sprintf("#%d", p.number)
+		notes[0].tone = detailTone
 	}
 	if tone, ok := map[string]tone{"✓": okTone, "✗": dangerTone, "…": cautionTone}[p.checks]; ok {
 		notes = append(notes, note{tone, " " + p.checks})
 	}
-	switch {
-	case p.review == "APPROVED" && !compact:
-		notes = append(notes, note{okTone, " approved"})
-	case p.review == "CHANGES_REQUESTED" && !compact:
-		notes = append(notes, note{dangerTone, " changes requested"})
-	case p.review == "CHANGES_REQUESTED":
-		notes = append(notes, note{dangerTone, " changes"})
-	}
 	return notes
+}
+
+// The selected row's detail line: its branch, workspace, window.pane and
+// Pi's latest action in full, then its pull request's title, the files
+// changed, and for an open pull request whether it is a draft and its
+// review. What does not apply is left out.
+func (d *dashboard) detailLine(r row) string {
+	c := d.changes[r.Path]
+	p, pulled := d.pull(c)
+	open := pulled && p.state == "OPEN"
+	var parts []string
+	for _, part := range []struct {
+		ok   bool
+		text string
+	}{
+		{c.branch != "", "branch " + c.branch},
+		{r.Path != "", tilde(r.Path)},
+		{r.Location != "" && r.Location != "-", r.Location},
+		{r.Activity != "", fullAction(r.Activity)},
+		{pulled && p.title != "", "PR: " + p.title},
+		{c.files > 0, plural(c.files, "file")},
+		{open && !p.draft, "open"},
+		{open && p.draft, "draft"},
+		{open && p.review == "APPROVED", "approved"},
+		{open && p.review == "CHANGES_REQUESTED", "changes requested"},
+	} {
+		if part.ok {
+			parts = append(parts, part.text)
+		}
+	}
+	return strings.Join(parts, " · ")
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 )
@@ -10,7 +9,7 @@ import (
 func TestParsePulls(t *testing.T) {
 	list := `[
 	{"number": 12, "headRefName": "fix", "state": "CLOSED", "isDraft": false, "reviewDecision": "", "statusCheckRollup": []},
-	{"number": 15, "headRefName": "fix", "state": "OPEN", "isDraft": false, "reviewDecision": "APPROVED", "statusCheckRollup": [
+	{"number": 15, "title": "Fix the login", "headRefName": "fix", "state": "OPEN", "isDraft": false, "reviewDecision": "APPROVED", "statusCheckRollup": [
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"}]},
 	{"number": 9, "headRefName": "wip", "state": "OPEN", "isDraft": true, "reviewDecision": "CHANGES_REQUESTED", "statusCheckRollup": [
@@ -21,10 +20,10 @@ func TestParsePulls(t *testing.T) {
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]},
 	{"number": 3, "headRefName": "old", "state": "MERGED", "isDraft": false, "reviewDecision": "", "statusCheckRollup": []}]`
 	want := map[string]pull{
-		"fix": {15, "OPEN", false, "APPROVED", "✓"}, // the newest of the branch's pull requests
-		"wip": {9, "OPEN", true, "CHANGES_REQUESTED", "…"},
-		"bad": {7, "OPEN", false, "REVIEW_REQUIRED", "✗"},
-		"old": {3, "MERGED", false, "", ""},
+		"fix": {15, "Fix the login", "OPEN", false, "APPROVED", "✓"}, // the newest of the branch's pull requests
+		"wip": {9, "", "OPEN", true, "CHANGES_REQUESTED", "…"},
+		"bad": {7, "", "OPEN", false, "REVIEW_REQUIRED", "✗"},
+		"old": {3, "", "MERGED", false, "", ""},
 	}
 	if got := parsePulls(list); !reflect.DeepEqual(got, want) {
 		t.Fatalf("pulls = %+v", got)
@@ -42,76 +41,98 @@ func TestNumstat(t *testing.T) {
 	}
 }
 
-func TestDashboardDetailLine(t *testing.T) {
-	d := loadedDashboard()
-	r := row{Path: "/repo/.worktrees/fix", Activity: "edit internal/auth/token.go"}
-	text := func(notes []note) string {
-		var b strings.Builder
-		for _, n := range notes {
-			b.WriteString(n.text)
+func TestDashboardRowText(t *testing.T) {
+	for _, tc := range []struct {
+		r    row
+		want string
+	}{
+		// A waiting agent's question; a working one's action, shortened.
+		{row{State: wait, Title: "Allow npm test?", Activity: "bash: npm test"}, "Allow npm test?"},
+		{row{State: wait, Activity: "bash: npm test"}, "$ npm test"},
+		{row{State: busy, Title: "Fix auth", Activity: "bash: npm test --workspace auth"}, "$ npm test --workspace auth"},
+		{row{State: busy, Activity: "edit internal/db/0042_sessions.sql"}, "edit 0042_sessions.sql"},
+		{row{State: busy, Activity: "read docs/a b.md"}, "read docs/a b.md"},
+		// A finished one's reply, as Pi's extension published it.
+		{row{State: done, Title: "Fix auth", Activity: "Updated the README with the new keys."}, "Updated the README with the new keys."},
+		// An idle one's session title, else its action.
+		{row{Title: "Fix auth", Activity: "edit a/b.go"}, "Fix auth"},
+		{row{Activity: "edit a/b.go"}, "edit b.go"},
+		// A stopped row's cleanup status, and a queued or running action.
+		{row{State: "stopped", Status: "unmerged"}, "unmerged"},
+		{row{State: wait, Title: "Allow npm test?", Status: "stopping…"}, "stopping…"},
+		// A new session's task, on one line, until it is named.
+		{row{State: busy, Title: "fix the\nlogin"}, "fix the login"},
+		{row{State: busy, Status: "creating…", Title: "fix the login"}, "creating…"},
+	} {
+		if got := mainText(tc.r); got != tc.want {
+			t.Errorf("mainText(%+v) = %q, want %q", tc.r, got, tc.want)
 		}
-		return b.String()
 	}
-	// Pi's latest action is the row's own, not a detail.
-	if got := d.detail(r, false); got != nil {
-		t.Fatalf("activity only = %+v", got)
+}
+
+func TestDashboardFacts(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	d := loadedDashboard()
+	r := row{Path: "/home/u/repo/.worktrees/fix", Location: "1.0", Activity: "edit internal/auth/token.go"}
+	// Before any details, a row has only its path, window.pane and action.
+	if got := d.facts(r); !reflect.DeepEqual(got, facts{}) {
+		t.Fatalf("no details = %+v", got)
+	}
+	if got := d.detailLine(r); got != "~/repo/.worktrees/fix · 1.0 · edit internal/auth/token.go" {
+		t.Fatalf("detail line = %q", got)
 	}
 	d.update(detailsResult{
-		changes: map[string]changes{r.Path: {main: "/repo", branch: "fix", adds: 42, dels: 7, files: 3, ahead: 2}},
-		pulls:   map[string]pulls{"/repo": {branches: map[string]pull{"fix": {123, "OPEN", false, "", "✓"}}}},
+		changes: map[string]changes{r.Path: {main: "/home/u/repo", branch: "fix", adds: 42, dels: 7, files: 3, ahead: 2}},
+		pulls: map[string]pulls{"/home/u/repo": {branches: map[string]pull{
+			"fix": {123, "Fix the token refresh", "OPEN", false, "APPROVED", "✓"}}}},
 	})
-	notes := d.detail(r, false)
-	if got := text(notes); got != "+42 −7 · 3 files · 2 ahead · #123 open ✓" {
-		t.Fatalf("detail = %q", got)
+	want := facts{"+42", "−7", "↑2", []note{{okTone, "#123"}, {okTone, " ✓"}}}
+	if got := d.facts(r); !reflect.DeepEqual(got, want) {
+		t.Fatalf("facts = %+v", got)
 	}
-	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123 open" {
-		t.Fatalf("badge = %+v", n)
+	// The long form is the detail line's, with the action in full.
+	r.Activity = "bash: go test ./..."
+	if got := d.detailLine(r); got != "branch fix · ~/repo/.worktrees/fix · 1.0 · $ go test ./... · PR: Fix the token refresh · 3 files · open · approved" {
+		t.Fatalf("detail line = %q", got)
 	}
-	// Compact, the files go, ahead is an arrow, and the open state is the colour.
-	notes = d.detail(r, true)
-	if got := text(notes); got != "+42 −7 ↑2 · #123 ✓" {
-		t.Fatalf("compact detail = %q", got)
+	// What is missing is left out.
+	d.changes[r.Path] = changes{main: "/home/u/repo", branch: "fix", ahead: 1}
+	d.pulls["/home/u/repo"].branches["fix"] = pull{123, "", "OPEN", true, "CHANGES_REQUESTED", ""}
+	if got := d.facts(r); !reflect.DeepEqual(got, facts{ahead: "↑1", pull: []note{{detailTone, "#123"}}}) {
+		t.Fatalf("no changes = %+v", got)
 	}
-	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123" {
-		t.Fatalf("compact badge = %+v", n)
+	if got := d.detailLine(row{Path: r.Path, Location: "-"}); got != "branch fix · ~/repo/.worktrees/fix · draft · changes requested" {
+		t.Fatalf("detail line = %q", got)
 	}
-	// What is missing is left out, and a row with nothing to say has no line.
-	r.Activity = ""
-	d.changes[r.Path] = changes{main: "/repo", branch: "fix", ahead: 1}
-	if got := text(d.detail(r, false)); got != "1 ahead · #123 open ✓" {
-		t.Fatalf("no activity or changes = %q", got)
-	}
-	if got := text(d.detail(r, true)); got != "↑1 · #123 ✓" {
-		t.Fatalf("compact, no activity or changes = %q", got)
-	}
-	if got := d.detail(row{Path: "/elsewhere"}, true); got != nil {
+	if got := d.facts(row{Path: "/elsewhere"}); !reflect.DeepEqual(got, facts{}) {
 		t.Fatalf("nothing = %+v", got)
 	}
-	for _, tc := range []struct {
-		p             pull
-		full, compact []note
-	}{
-		{pull{4, "OPEN", true, "CHANGES_REQUESTED", "✗"}, []note{{detailTone, "#4 draft"}, {dangerTone, " ✗"}, {dangerTone, " changes requested"}},
-			[]note{{detailTone, "#4"}, {dangerTone, " ✗"}, {dangerTone, " changes"}}},
-		{pull{5, "OPEN", false, "APPROVED", "…"}, []note{{okTone, "#5 open"}, {cautionTone, " …"}, {okTone, " approved"}},
-			[]note{{okTone, "#5"}, {cautionTone, " …"}}},
-		{pull{6, "MERGED", false, "APPROVED", "✓"}, []note{{mergedTone, "#6 merged"}}, []note{{mergedTone, "#6 merged"}}},
-		{pull{7, "CLOSED", false, "", "✗"}, []note{{detailTone, "#7 closed"}}, []note{{detailTone, "#7 closed"}}},
-	} {
-		if got := tc.p.badge(false); !reflect.DeepEqual(got, tc.full) {
-			t.Errorf("badge(%+v) = %+v", tc.p, got)
-		}
-		if got := tc.p.badge(true); !reflect.DeepEqual(got, tc.compact) {
-			t.Errorf("compact badge(%+v) = %+v", tc.p, got)
-		}
+	if got := d.detailLine(row{}); got != "" {
+		t.Fatalf("nothing = %q", got)
 	}
 	// The main checkout's own branch has no pull request of its own.
-	d.changes["/repo"] = changes{main: "/repo", files: 1, adds: 1}
-	if got := text(d.detail(row{Path: "/repo"}, false)); got != "+1 −0 · 1 file" {
+	d.changes["/home/u/repo"] = changes{main: "/home/u/repo", files: 1, adds: 1}
+	d.pulls["/home/u/repo"].branches[""] = pull{number: 1, state: "OPEN"}
+	if got := d.facts(row{Path: "/home/u/repo"}); !reflect.DeepEqual(got, facts{adds: "+1", dels: "−0"}) {
+		t.Fatalf("main checkout = %+v", got)
+	}
+	if got := d.detailLine(row{Path: "/home/u/repo"}); got != "~/repo · 1 file" {
 		t.Fatalf("main checkout = %q", got)
 	}
-	if got := text(d.detail(row{Path: "/repo"}, true)); got != "+1 −0" {
-		t.Fatalf("compact main checkout = %q", got)
+	// A pull request's number in its state's colour, then its checks; merged
+	// and closed say so in words.
+	for _, tc := range []struct {
+		p    pull
+		want []note
+	}{
+		{pull{4, "", "OPEN", true, "CHANGES_REQUESTED", "✗"}, []note{{detailTone, "#4"}, {dangerTone, " ✗"}}},
+		{pull{5, "", "OPEN", false, "APPROVED", "…"}, []note{{okTone, "#5"}, {cautionTone, " …"}}},
+		{pull{6, "", "MERGED", false, "APPROVED", "✓"}, []note{{mergedTone, "#6 merged"}}},
+		{pull{7, "", "CLOSED", false, "", "✗"}, []note{{detailTone, "#7 closed"}}},
+	} {
+		if got := tc.p.badge(); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("badge(%+v) = %+v", tc.p, got)
+		}
 	}
 }
 

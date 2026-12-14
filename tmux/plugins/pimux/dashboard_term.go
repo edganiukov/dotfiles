@@ -310,7 +310,6 @@ const (
 	boldStyle    style = "1"
 	headingStyle style = "1;97"
 	dimStyle     style = "38;5;245"
-	faintStyle   style = "38;5;241"
 	ruleStyle    style = "38;5;240"
 	// The state icons' colours: waiting's red, busy's yellow, done's green.
 	errorStyle   style = "38;5;167"
@@ -318,6 +317,8 @@ const (
 	okStyle      style = "38;5;142"
 	mergedStyle  style = "38;5;175" // the palette's purple, for a merged pull request
 	cursorStyle  style = "7"        // reverse video, for the input's drawn cursor
+	// The selected row's background, a subtle grey.
+	selectedStyle style = "48;5;236"
 )
 
 // The frames of a busy row's and the progress line's spinner.
@@ -421,6 +422,7 @@ func (m *dashboardModel) view() []string {
 }
 
 // The list under its headings, and the selected row's first and last line.
+// The selected row has a background, and a detail line under its name.
 func (m *dashboardModel) body() ([]string, int, int) {
 	d := &m.d
 	var lines []string
@@ -429,15 +431,11 @@ func (m *dashboardModel) body() ([]string, int, int) {
 		lines = append(lines, "  "+errorStyle.render("pimux: "+d.err.Error()), "")
 	}
 	sections := d.sections()
-	var c columns
 	var rows []row
 	for _, s := range sections {
-		for _, r := range s.rows {
-			c.fit(r)
-			rows = append(rows, r)
-		}
+		rows = append(rows, s.rows...)
 	}
-	c.settle(rows, m.width, d.detail)
+	c := layout(rows, m.width, d.facts)
 	if text := d.empty(); text != "" {
 		lines = append(lines, "  "+dimStyle.render(text))
 	}
@@ -448,9 +446,6 @@ func (m *dashboardModel) body() ([]string, int, int) {
 			lines = append(lines, "    "+dimStyle.render(s.note))
 		}
 		for _, r := range s.rows {
-			if r.ID == d.selected {
-				first = len(lines)
-			}
 			// An action's row turns a spinner while it runs, a dot while it waits.
 			mark := ""
 			if j, busy := d.jobFor(r.ID); busy && j.started {
@@ -458,96 +453,112 @@ func (m *dashboardModel) body() ([]string, int, int) {
 			} else if busy {
 				mark = dimStyle.render("·")
 			}
-			lines = append(lines, c.render(r, r.ID == d.selected, mark, m.width, d.detail(r, false), d.detail(r, true))...)
+			shown := c.render(r, r.ID == d.selected, mark, m.width, d.facts(r))
 			if r.ID == d.selected {
-				last = len(lines) - 1
+				if detail := d.detailLine(r); detail != "" && m.width > 6 {
+					shown = append(shown, "      "+dimStyle.render(cut(detail, m.width-6)))
+				}
+				for i := range shown {
+					shown[i] = highlight(shown[i], m.width)
+				}
+				first, last = len(lines), len(lines)+len(shown)-1
 			}
+			lines = append(lines, shown...)
 		}
 		lines = append(lines, "")
 	}
 	return lines, first, last
 }
 
-// Column widths shared by every row on screen, the title's included, so
-// that Pi's latest action starts in the same column on every row, and the
-// form of every row's details: compact on rows' own lines, and on the
-// second lines of rows that wrap.
+// Columns every row on screen shares, so that they line up: the name, with
+// its project after it while the rows span projects, then against the right
+// edge the changes, commits ahead, pull request and age, each as wide as its
+// widest and blank on a row without it.
 type columns struct {
-	name, project, status, age, title int
-	compact, wrapCompact              bool
+	name                         int
+	projects                     bool
+	adds, dels, ahead, pull, age int
 }
 
-func rowName(r row) string {
-	if r.Location == "" || r.Location == "-" {
-		return r.Name
-	}
-	return r.Name + " " + r.Location
-}
+// The widest a name and a project get, and the narrowest a row's main text
+// gets before its right block takes a line of its own.
+const nameMax, projectMax, textMin = 32, 20, 10
 
-func rowTitle(r row) string { return strings.Join(strings.Fields(r.Title), " ") }
-
-func (c *columns) fit(r row) {
-	c.name = min(max(c.name, textWidth(rowName(r))), 32)
-	c.project = min(max(c.project, textWidth(r.Project)), 20)
-	c.status = max(c.status, textWidth(r.Status))
-	c.age = max(c.age, textWidth(r.Age))
-	c.title = min(max(c.title, textWidth(rowTitle(r))), textMax)
-}
-
-// Settles, for every row alike, the form of the details and the title
-// column's width. The details are in full only if every row fits so, its
-// action at no less than its minimum. Else they are compact, and the title
-// column narrows, to no less than textMin, for rows whose action would still
-// not fit. Rows that need more wrap; their second lines are in full only if
-// all of them fit so.
-func (c *columns) settle(rows []row, width int, detail func(row, bool) []note) {
+// Settles the columns for the rows on screen. While any row's main text
+// would get less than its minimum, the projects go, from every row; a row
+// that still does not fit wraps (see render).
+func layout(rows []row, width int, facts func(row) facts) columns {
+	var c columns
+	projects := map[string]bool{}
 	for _, r := range rows {
-		if _, ok := c.fits(r, width, detail(r, false), false); !ok {
-			c.compact = true
+		if r.Project != "" {
+			projects[r.Project] = true
 		}
+		f := facts(r)
+		c.adds, c.dels, c.ahead = max(c.adds, textWidth(f.adds)), max(c.dels, textWidth(f.dels)), max(c.ahead, textWidth(f.ahead))
+		c.pull, c.age = max(c.pull, textWidth(notesText(f.pull))), max(c.age, textWidth(r.Age))
 	}
-	if !c.compact {
-		return
+	c.projects = len(projects) > 1
+	c.fitNames(rows)
+	if c.projects && slices.ContainsFunc(rows, func(r row) bool { return !c.fits(r, width, facts(r)) }) {
+		c.projects = false
+		c.fitNames(rows)
 	}
+	return c
+}
+
+func (c *columns) fitNames(rows []row) {
+	c.name = 0
 	for _, r := range rows {
-		n := tailNeed(r, detail(r, true))
-		if title := width - textWidth(c.lead(r, false, "")) - 2 - n; r.Activity != "" && title < c.title && title >= textMin {
-			c.title = title
-		}
-	}
-	for _, r := range rows {
-		if _, ok := c.fits(r, width, detail(r, true), true); !ok && width-4 < tailNeed(r, detail(r, false)) {
-			c.wrapCompact = true
-		}
+		name, project := c.label(r)
+		c.name = max(c.name, textWidth(name+project))
 	}
 }
 
-// Whether a row fits on its line with these details, and its title's width
-// there: the shared column, or for a row without an action its own title,
-// which may narrow, to its minimum, once the details are compact. A row
-// with nothing after its title always fits.
-func (c columns) fits(r row, width int, details []note, narrow bool) (int, bool) {
-	own := min(textWidth(rowTitle(r)), c.title)
-	if r.Activity == "" && len(details) == 0 {
-		return own, true
+// A row's name, and its project while rows span projects.
+func (c columns) label(r row) (name, project string) {
+	if c.projects && r.Project != "" {
+		project = " · " + cut(r.Project, projectMax)
 	}
-	title := own
-	if r.Activity != "" {
-		title = c.title
-	}
-	room := width - textWidth(c.lead(r, false, "")) - tailNeed(r, details)
-	if title > 0 {
-		room -= 2
-	}
-	if r.Activity == "" && narrow && title > room {
-		return room, room >= min(own, textMin)
-	}
-	return title, room >= title
+	return cut(r.Name, nameMax), project
 }
 
-// The widest a row's title gets, and the narrowest its title and Pi's latest
-// action get before its details go to a second line.
-const textMax, textMin = 40, 12
+// Where the main text starts: after the marker, the icon and the names.
+func (c columns) lead() int { return 6 + c.name + 2 }
+
+// A row's right block: its columns coloured, each padded to its width, two
+// apart, or "" for a row with nothing to show there.
+func (c columns) block(r row, f facts) string {
+	if f.adds == "" && f.ahead == "" && f.pull == nil && r.Age == "" {
+		return ""
+	}
+	var parts []string
+	if c.adds > 0 {
+		// The signs line up: additions to the right, deletions to the left.
+		diff := strings.Repeat(" ", c.adds+1+c.dels)
+		if f.adds != "" {
+			diff = strings.Repeat(" ", c.adds-textWidth(f.adds)) + okStyle.render(f.adds) + " " + pad(errorStyle.render(f.dels), c.dels)
+		}
+		parts = append(parts, diff)
+	}
+	if c.ahead > 0 {
+		parts = append(parts, pad(dimStyle.render(f.ahead), c.ahead))
+	}
+	if c.pull > 0 {
+		parts = append(parts, pad(notesText(f.pull), c.pull))
+	}
+	if c.age > 0 {
+		parts = append(parts, strings.Repeat(" ", c.age-textWidth(r.Age))+dimStyle.render(r.Age))
+	}
+	return strings.Join(parts, "  ")
+}
+
+// Whether a row's main text gets its minimum, or all of it if less, beside
+// its right block.
+func (c columns) fits(r row, width int, f facts) bool {
+	block := c.block(r, f)
+	return block == "" || width-c.lead()-2-textWidth(block) >= min(textWidth(mainText(r)), textMin)
+}
 
 // The details, coloured.
 func notesText(notes []note) string {
@@ -558,97 +569,54 @@ func notesText(notes []note) string {
 	return text
 }
 
-// What a row needs after its title column: its action at its minimum and its
-// details, each two columns clear.
-func tailNeed(r row, details []note) int {
-	n := 0
-	if r.Activity != "" {
-		n += 2 + min(textWidth(r.Activity), textMin)
-	}
-	if right := textWidth(notesText(details)); right > 0 {
-		n += 2 + right
-	}
-	return n
-}
-
-// A row's columns up to its age. A row an action waits on or runs on has
+// A row: its icon, its name in bright bold, its main text, and its right
+// block against the right edge. The main text fills the room between, cut
+// with …; when even its minimum does not fit, the right block takes a second
+// line, against the right edge too. A row an action waits on or runs on has
 // the action's mark for its icon, and is dimmed. Rows are nested under their
 // heading, the selected one marked in its column.
-func (c columns) lead(r row, selected bool, mark string) string {
+func (c columns) render(r row, selected bool, mark string, width int, f facts) []string {
 	_, icon, _ := stateDisplay(r.State)
-	marker, name, rest := "    ", plainStyle, dimStyle
+	marker, name, text := "    ", headingStyle, plainStyle
 	if selected {
-		marker, name, rest = "  "+boldStyle.render("❯")+" ", headingStyle, plainStyle
+		marker = "  " + boldStyle.render("❯") + " "
+	}
+	// A waiting agent's question keeps its state's colour.
+	if r.State == wait {
+		text = errorStyle
 	}
 	if mark != "" {
-		icon, name, rest = mark, dimStyle, dimStyle
+		icon, name, text = mark, dimStyle, dimStyle
 	}
-	line := marker + icon + " " + name.render(pad(truncate(rowName(r), c.name), c.name)) +
-		"  " + rest.render(pad(truncate(r.Project, c.project), c.project))
-	if c.status > 0 {
-		line += "  " + rest.render(pad(r.Status, c.status))
+	label, project := c.label(r)
+	label = name.render(label)
+	if project != "" {
+		label += dimStyle.render(project)
 	}
-	return line + "  " + rest.render(strings.Repeat(" ", c.age-textWidth(r.Age))+r.Age)
+	line := marker + icon + " " + pad(label, c.name) + "  "
+	main := mainText(r)
+	fill := func(room int) string {
+		if main == "" || room <= 0 {
+			return ""
+		}
+		return text.render(cut(main, room))
+	}
+	block := c.block(r, f)
+	switch {
+	case block == "":
+		return []string{line + fill(width-c.lead())}
+	case !c.fits(r, width, f):
+		return []string{line + fill(width-c.lead()), strings.Repeat(" ", max(width-textWidth(block), 4)) + block}
+	}
+	room := width - c.lead() - 2 - textWidth(block)
+	return []string{pad(line+fill(room), width-textWidth(block)) + block}
 }
 
-// A row: its columns and title, then Pi's latest action, which fills the
-// line up to the row's changes and pull request against the right edge, in
-// the form and with the title width settled for every row (see settle). When
-// it does not fit even so, the action and details take a second line, under
-// the name, laid out the same way.
-func (c columns) render(r row, selected bool, mark string, width int, full, compact []note) []string {
-	line := c.lead(r, selected, mark)
-	title := rowTitle(r)
-	// The title column, padded when more follows on the line.
-	titled := func(w int, padded bool) string {
-		if w <= 0 {
-			return ""
-		}
-		text := cut(title, w)
-		if padded {
-			text = pad(text, w)
-		}
-		if text == "" {
-			return ""
-		}
-		return "  " + faintStyle.render(text)
-	}
-	// From column at: the action, two columns clear, filling the room the
-	// details leave against the right edge.
-	tail := func(at int, details []note) string {
-		right := notesText(details)
-		room := width - at
-		if right != "" {
-			room -= textWidth(right) + 2
-		}
-		text := ""
-		if r.Activity != "" && room > 2 {
-			text = "  " + dimStyle.render(cut(r.Activity, room-2))
-		}
-		if right != "" {
-			text = pad(text, room) + "  " + right
-		}
-		return text
-	}
-	alone := line + titled(min(c.title, width-textWidth(line)-2), false)
-	if r.Activity == "" && len(full) == 0 {
-		return []string{alone}
-	}
-	// An action starts in the same column on every row; without one, the
-	// details may follow the title closer.
-	details := full
-	if c.compact {
-		details = compact
-	}
-	if w, ok := c.fits(r, width, details, c.compact); ok {
-		first := line + titled(w, r.Activity != "")
-		return []string{first + tail(textWidth(first), details)}
-	}
-	details = full
-	if c.wrapCompact {
-		details = compact
-	}
-	return []string{alone, "    " + tail(4, details)}
+// The selected row's lines, on a background across the width.
+func highlight(line string, width int) string {
+	on := "\x1b[" + string(selectedStyle) + "m"
+	line = strings.NewReplacer("\x1b[m", "\x1b[m"+on, "\x1b[0m", "\x1b[0m"+on).Replace(line)
+	return on + pad(line, width) + "\x1b[m"
 }
 
 // Text cut to a width, ending in … when it does not fit.

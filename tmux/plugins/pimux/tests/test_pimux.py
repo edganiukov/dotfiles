@@ -2362,7 +2362,7 @@ time.sleep(600)
         # rows, then the input line and its hint. screen() strips the blank
         # line above the header and its first indent.
         self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
-                                          "  █▀ █  1 completed\n\n\n  Completed\n  ❯ ✤ task 0.0"), screen)
+                                          "  █▀ █  1 completed\n\n\n  Completed\n  ❯ ✤ task\n"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Needs input", "Working", "Not running"):
@@ -2405,8 +2405,7 @@ time.sleep(600)
         self.assertIn("❯ describe a task for a new session", self.screen(dashboard))
         self.assertFalse((self.root / "naming.json").exists())
         # The new session waits in the list; the client stays on the dashboard.
-        self.wait_until(lambda: re.search(r"\bfresh( 0\.0)? +repo with 'quotes'", self.screen(dashboard)),
-                        "the new session is not listed")
+        self.wait_until(lambda: re.search(r"[❯ ] ▢ fresh\n", self.screen(dashboard)), "the new session is not listed")
         self.assertIsNone(self.switched())
 
     def test_dashboard_names_a_task_and_starts_pi_on_it(self):
@@ -2449,34 +2448,40 @@ time.sleep(600)
         self.git("add", "new.txt", cwd=workspace)
         self.commit("new", cwd=workspace)
         (workspace / "base.txt").write_text("x\nz\n")
-        self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "edit base.txt")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "edit sub/base.txt")
         (self.root / "gh.json").write_text(json.dumps([
-            {"number": 7, "headRefName": "task", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
+            {"number": 7, "title": "Edit the base", "headRefName": "task", "state": "OPEN", "isDraft": False,
+             "reviewDecision": "APPROVED",
              "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}]))
         dashboard = self.open_dashboard()
-        # At 80 columns the details go compact; narrower, they take a second
-        # line; wider, they follow the row in full. The action follows the
-        # row's columns, and the changes and pull request end at the right edge.
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt  ", "  +3 −1 ↑1 · #7 ✓", 80),
-                        "details did not go compact")
-        self.tmux("resize-window", "-t", dashboard, "-x", "60")
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n      edit base.txt  " in self.screen(dashboard)
-                        and self.row(dashboard, "edit base.txt  ", "  +3 −1 ↑1 · #7 ✓", 60), "details did not wrap")
-        self.tmux("resize-window", "-t", dashboard, "-x", "120")
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt  ",
-                                         "  +3 −1 · 2 files · 1 ahead · #7 open ✓ approved", 120),
-                        "details did not follow the row")
+        # An idle agent's action, its file's name only, then against the right
+        # edge its changes, commits ahead and pull request. Under it, as it is
+        # selected, its detail line has the rest.
+        location = self.tmux("display-message", "-p", "-t", pane, "#{window_index}.#{pane_index}")
+        detail = (f"      branch task · ~/repo with 'quotes'/.worktrees/task · {location} · edit sub/base.txt · "
+                  "PR: Edit the base · 2 files · open · approved")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 ✓", 80),
+                        "details did not show")
+        self.tmux("resize-window", "-t", dashboard, "-x", "140")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 ✓", 140)
+                        and detail + "\n" in self.screen(dashboard), "the detail line did not show")
+        # Narrow, the right block takes a line of its own and the detail line is cut.
+        self.tmux("resize-window", "-t", dashboard, "-x", "36")
+        self.wait_until(lambda: "  ❯ ▢ task  edit base.txt\n" + " " * 21 + "+3 −1  ↑1  #7 ✓\n" + detail[:35] + "…\n"
+                        in self.screen(dashboard), "the right block did not wrap")
+        self.tmux("resize-window", "-t", dashboard, "-x", "80")
         calls = [json.loads(line) for line in (self.root / "gh.log").read_text().splitlines()]
         self.assertEqual(calls[0], {"args": ["pr", "list", "--state", "all", "--limit", "100", "--json",
-                                             "number,headRefName,state,isDraft,reviewDecision,statusCheckRollup"],
+                                             "number,title,headRefName,state,isDraft,reviewDecision,statusCheckRollup"],
                                     "cwd": str(self.repo)})
         # Ctrl-R fetches pull requests again. A squash merge looks unmerged to
         # Git, so the removal prompt says the pull request was merged.
         (self.root / "gh.json").write_text(json.dumps([
-            {"number": 7, "headRefName": "task", "state": "MERGED", "isDraft": False, "reviewDecision": "",
-             "statusCheckRollup": []}]))
+            {"number": 7, "title": "Edit the base", "headRefName": "task", "state": "MERGED", "isDraft": False,
+             "reviewDecision": "", "statusCheckRollup": []}]))
         self.keys(dashboard, "C-r")
-        self.wait_until(lambda: "· 1 ahead · #7 merged\n" in self.screen(dashboard), "ctrl-r did not fetch the pull request")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 merged", 80),
+                        "ctrl-r did not fetch the pull request")
         self.keys(dashboard, "C-d")
         self.wait_until(lambda: "  ✓ PR #7 merged\n" in self.screen(dashboard), "removal prompt did not say it was merged")
 
@@ -2492,14 +2497,12 @@ time.sleep(600)
             (tools / tool).symlink_to(shutil.which(tool))
         self.tmux("set-environment", "-g", "PATH", f"{self.bin}:{tools}")
         dashboard = self.open_dashboard()
-        # Untracked files are not changes; the activity shows, and nothing else.
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    bash: make test\n" in self.screen(dashboard),
-                        "details did not show")
+        # Untracked files are not changes; the command shows, and nothing else.
+        self.wait_until(lambda: "❯ ▢ task  $ make test\n" in self.screen(dashboard), "details did not show")
         (self.worktree("task") / "README").write_text("tracked\n")
         self.git("add", "README", cwd=self.worktree("task"))
         self.keys(dashboard, "C-r")
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    bash: make test  ", "  +1 −0 · 1 file", 80),
-                        "changes did not show")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  $ make test  ", "  +1 −0", 80), "changes did not show")
         time.sleep(1)
         self.assertNotIn("#", self.screen(dashboard))
         self.assertIn("? for shortcuts", self.screen(dashboard))
@@ -2560,8 +2563,7 @@ time.sleep(600)
                                                capture_output=True).returncode == 0, "the queue stopped at the failure")
         self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
         self.keys(dashboard, "Enter")
-        self.wait_until(lambda: re.search(r"\bgood( 0\.0)? +repo with 'quotes'", self.screen(dashboard)),
-                        "the new session is not listed")
+        self.wait_until(lambda: re.search(r"[❯ ] ▢ good\n", self.screen(dashboard)), "the new session is not listed")
         self.assertNotIn("Could not", self.screen(dashboard))
         self.assertTrue(self.worktree("first").exists())
 

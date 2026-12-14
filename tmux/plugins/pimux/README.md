@@ -110,52 +110,66 @@ Once any agent runs, a heading appears only when it has rows. While none does,
 as in `claude agents`, Needs input, Working and Completed stay, each with a dim
 line saying what lands there, followed by Not running if it has rows. A search
 that matches nothing says `No matches` instead. Each row shows the state
-icon, name and window.pane, project, the cleanup status of a stopped row, the
-age and, dimmed, the question or Pi's own session title, then its details. The
-input line sits at the bottom between two rules, with `? for shortcuts` (or a
+icon, the name and one main text, then its details and age against the right
+edge, as below. The input line sits at the bottom between two rules, with
+`? for shortcuts` (or a
 prompt's keys) below it. Its cursor is drawn as a steady reverse-video cell,
 on the placeholder's first letter while nothing is typed; the terminal's own
 cursor stays hidden, so it does not blink and needs no cursor-style support.
 
-A row uses the window's whole width. After its columns and title come, dimmed,
-Pi's latest action, then the details that are known, against the right edge,
-so that they line up from row to row; what is not known is left out:
+A row uses the window's whole width:
 
 ```
+  Needs input
+  ❯ ◆ fix-auth · api     Allow npm test in packages/auth?              +12 −1   ↑2  #123 ✓        2m
+      branch fix-auth · ~/src/api/.worktrees/fix-auth · 1.0 · $ npm test --workspace auth · PR: Fix…
+
   Working
-  ❯ ◌ fix-auth 0.0     repo  12s  Fix the token refresh   edit internal/auth/token.go       +42 −7 · 3 files · 2 ahead · #123 open ✓
-    ◌ refactor-db 0.0  repo  27s  Move the session store  bash: go test ./internal/db/...            +30 −13 · 1 file · #130 draft …
+    ◌ refactor-db · api  edit 0042_sessions.sql                        +30 −13  ↑1  #130 …       27s
+    ◌ search-ui · site   $ npm run build                               +88 −20  ↑3  #131 ✗        5m
+
+  Completed
+    ✤ docs · site        Updated the README with the new keys.          +5 −2   ↑1  #118 merged  40m
+
+  Not running
+    ○ old · api          unmerged                                               ↑1  #101 closed   3d
 ```
 
-- Pi's latest action: a tool call (`bash: <command>`, `edit <path>`, or the
-  tool's name), then once it settles the first line of its answer. The Pi
-  extension publishes it as `@agent_activity`, at most twice a second.
-- The workspace's changes against the merge-base with its main checkout's
-  `HEAD`: lines added and removed and files changed in the working tree
-  (untracked files aside), and commits ahead. They are worked out in the
+- The name, bright and bold, then dimmed its project while the rows on
+  screen span more than one project.
+- The main text, by state: a waiting agent's question, in red; a working
+  agent's action; the first line of a finished agent's answer; an idle
+  agent's Pi session title if it differs from the name, else its action; a
+  stopped row's cleanup status (`merged`, `unmerged`, `changes`, `in use`,
+  `locked`, or `session`). A row an action waits on or runs on says so
+  instead, and a new session's row shows its task until it is named. The Pi
+  extension publishes the action, then once it settles the first line of
+  its answer, as `@agent_activity`, at most twice a second; the row shows
+  `bash: <command>` as `$ <command>`, and a tool's path as its file name.
+- Against the right edge, in columns that line up from row to row and are
+  left blank where a row has nothing: the lines added, in green, and removed,
+  in red, in the working tree (untracked files aside) against the merge-base
+  with its main checkout's `HEAD`; the commits ahead, as `↑2`; the branch's
+  newest pull request; and the age. The changes are worked out in the
   background, at most every 5 seconds per workspace.
-- The branch's newest pull request, from one `gh pr list` per repository every
-  minute and on Ctrl-R: `#123 open` in green, `draft` and `closed` dimmed,
-  `merged` in purple, then for an open one its checks (`✓`, `✗` in red, `…` in
-  yellow) and its review (`approved`, `changes requested`). Without `gh`,
-  logged out, or outside GitHub there is none, silently. A main checkout's own
-  branch shows no pull request.
+- The pull request comes from one `gh pr list` per repository every minute
+  and on Ctrl-R: its number in green when open and dimmed as a draft, then
+  its checks (`✓` in green, `✗` in red, `…` in yellow), or `merged` in purple
+  and `closed` dimmed. Without `gh`, logged out, or outside GitHub there is
+  none, silently. A main checkout's own branch shows no pull request.
 
-The title stops at 40 columns, with `…`, in a column as wide as the longest,
-so the actions start in the same column on every row. The action takes the
-room between the title and the details, at least two columns clear of each,
-cut with `…`. When a row does not fit, the action shrinks first, to 12
-columns. Then the changes and pull requests go compact, as in `+42 −7 ↑2 ·
-#123 ✓`, on every row at once so that they read alike, and the actions may
-grow back into the room that frees: no files count, commits ahead as `↑`, and
-an open or draft pull request's state and approval shown only by its colour
-and checks. `merged`, `closed` and a red `changes` (for changes requested)
-stay. Then the title column narrows, to 12 columns, for every row; a row with
-no action needs no column, so its details follow its own title, which
-narrows alone. Only when even that does not fit do the action and details
-move to a line under the row's name, laid out the same way: the details
-against the right edge, in full if every such line fits so, else compact,
-and the action cut to the room left.
+The rest is dimmed. The selected row has a grey background and, under its
+name, a dimmed detail line: the branch, the workspace (`~` for home), the
+window.pane, Pi's latest action in full, the pull request's title, the files
+changed and, for an open pull request, `open` or `draft` and its review
+(`approved`, `changes requested`). What does not apply is left out, and the
+line is cut with `…` to the width.
+
+The main text takes the room between the name and the right edge's
+columns, at least two columns clear of them, cut with `…`. When a row does
+not fit, its main text shrinks first, to 10 columns. Then the projects go,
+from every row. Only when even that does not fit do the row's right-edge
+columns move to a second line, still against the right edge.
 
 The keys are the popup's, with these differences:
 
@@ -214,8 +228,8 @@ Preparing worktree (new branch 'fix-auth') · +1 queued`.
 
 ```
   Working
-  ❯ ⠴ fix-auth    creating…
-    · docs-fix    queued
+  ❯ ⠴ fix-auth  creating…
+    · docs-fix  queued
 
   ⠴ creating fix-auth · installing deps (npm ci) · +1 queued
 ```

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -56,19 +57,16 @@ func TestDashboardViewLayout(t *testing.T) {
 			t.Errorf("header line 2 lacks %q: %q", want, styled[2])
 		}
 	}
-	// Only groups with rows, below the header, their rows nested under them.
+	// Only groups with rows, below the header, their rows nested under them:
+	// the name and, as the rows span projects, the project, then the main
+	// text, and the age against the right edge. The selected row has its
+	// window.pane on a detail line.
 	text := strings.Join(plain, "\n")
-	if !strings.HasPrefix(strings.Join(plain[5:], "\n"), "  Needs input\n  ❯ ◆ fix-auth 1.0  api   ") {
+	want := []string{"  Needs input", flush("  ❯ ◆ fix-auth · api  Allow npm test?", "4m", 80), "      1.0", "",
+		"  Completed", flush("    ✤ docs · site", "40m", 80), "",
+		"  Not running", flush("    ○ old · repo      unmerged", "3d", 80), "    ○ shell · repo    session", ""}
+	if got := plain[5 : 5+len(want)]; !reflect.DeepEqual(got, want) {
 		t.Errorf("sections do not follow the header:\n%s", text)
-	}
-	for _, want := range []string{
-		"\n\n  Completed\n    ✤ docs 2.0      site  ",
-		"\n\n  Not running\n    ○ old           repo  unmerged   3d\n    ○ shell         repo  session\n",
-		"Allow npm test?",
-	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("missing %q in\n%s", want, text)
-		}
 	}
 	if strings.Contains(text, "Working") || strings.Contains(text, "Idle") || strings.Contains(text, "No agents") {
 		t.Errorf("empty groups shown:\n%s", text)
@@ -109,7 +107,7 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	m.d.update(m.d.refresh(false))
 	m.d.update(rowsResult{rows: dashboardRows()[2:]})
 	_, plain, _ = viewLines(t, m)
-	if got := strings.Join(plain[:16], "\n"); got != empty+"\n  Not running\n  ❯ ○ old    repo  unmerged  3d" {
+	if got := strings.Join(plain[:16], "\n"); got != empty+"\n  Not running\n"+flush("  ❯ ○ old    unmerged", "3d", 70) {
 		t.Fatalf("only stopped rows:\n%s", strings.Join(plain, "\n"))
 	}
 	m.d.update(rowsResult{rows: dashboardRows()})
@@ -171,7 +169,8 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 }
 
 func TestDashboardViewScrollsToTheSelection(t *testing.T) {
-	// At 30 columns, an activity takes a second line, which stays in view too.
+	// The selected row's detail line stays in view, and at 24 columns so does
+	// an action's right block, on a line of its own.
 	for extra, activity := range []string{"", "bash: make test"} {
 		d := dashboard{}
 		for i := range 30 {
@@ -180,11 +179,12 @@ func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 			d.rows = append(d.rows, r)
 		}
 		d.track()
-		m := &dashboardModel{d: d, width: 30, height: 15}
+		m := &dashboardModel{d: d, width: 24, height: 15}
+		detail := "      " + strings.TrimSuffix("0.0 · "+fullAction(activity), " · ")
 		at := func() int {
 			_, plain, _ := viewLines(t, m)
 			for i, line := range plain {
-				if strings.HasPrefix(line, "  ❯ ◌") && (activity == "" || plain[i+1] == "      "+activity) {
+				if strings.HasPrefix(line, "  ❯ ◌") && i+1+extra < len(plain) && plain[i+1+extra] == detail {
 					return i
 				}
 			}
@@ -198,7 +198,7 @@ func TestDashboardViewScrollsToTheSelection(t *testing.T) {
 		// Going back up moves the selection, not the list, until it nears the top.
 		before := at()
 		m.d.update(key{name: "up"})
-		if after := at(); after != before-1-extra {
+		if after := at(); after != before-1 {
 			t.Fatalf("selection moved from line %d to %d", before, after)
 		}
 		// Back at the first row, its heading shows again, below the header.
@@ -226,10 +226,11 @@ func TestDashboardFrameRedrawsOnlyChanges(t *testing.T) {
 	if again := m.frame(); again != "" {
 		t.Fatalf("unchanged screen redrawn: %q", again)
 	}
-	// Moving down redraws the two rows, not the header or the input line.
+	// Moving down redraws the lines from the first row to the second's
+	// detail line, not the header or the input line.
 	m.d.update(key{name: "down"})
 	moved := m.frame()
-	if strings.Count(moved, "\x1b[2K") != 2 || strings.Contains(moved, "\x1b[1;1H") || strings.Contains(moved, "\x1b[18;1H") {
+	if strings.Count(moved, "\x1b[2K") != 5 || strings.Contains(moved, "\x1b[1;1H") || strings.Contains(moved, "\x1b[18;1H") {
 		t.Fatalf("selection frame: %q", moved)
 	}
 	// A failure draws no cursor; a resize redraws everything.
@@ -304,107 +305,105 @@ func TestDashboardClip(t *testing.T) {
 	}
 }
 
-func TestDashboardViewDetailsAndLongTasks(t *testing.T) {
-	m := &dashboardModel{d: *loadedDashboard(), width: 140, height: 24}
+// A line of a width: its left part, then its right part flush with the edge.
+func flush(left, right string, width int) string {
+	return left + strings.Repeat(" ", width-textWidth(left)-textWidth(right)) + right
+}
+
+func TestDashboardViewRows(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	m := &dashboardModel{d: *loadedDashboard(), width: 100, height: 30}
 	rows := dashboardRows()
-	rows[0].Path, rows[0].Activity = "/repo/.worktrees/fix-auth", "edit internal/auth/token.go"
-	rows[1].Path, rows[1].Activity = "/repo/.worktrees/docs", "bash: go test ./..."
+	reply := "Updated the README with the new keys."
+	rows[0].Path, rows[0].Activity = "/repo/.worktrees/fix-auth", "bash: npm test --workspace auth"
+	rows[1].Path, rows[1].Activity = "/repo/.worktrees/docs", reply
 	rows[2].Path = "/repo/.worktrees/old"
 	m.d.update(rowsResult{rows: rows})
 	m.d.update(detailsResult{
 		changes: map[string]changes{
-			rows[0].Path: {main: "/repo", branch: "fix-auth", adds: 42, dels: 7, files: 3, ahead: 2},
-			rows[1].Path: {main: "/repo", branch: "docs", adds: 1, files: 1},
+			rows[0].Path: {main: "/repo", branch: "fix-auth", adds: 12, dels: 1, files: 2, ahead: 2},
+			rows[1].Path: {main: "/repo", branch: "docs", adds: 5, dels: 2, files: 1, ahead: 1},
 			rows[2].Path: {main: "/repo", branch: "old", ahead: 1}},
 		pulls: map[string]pulls{"/repo": {branches: map[string]pull{
-			"fix-auth": {123, "OPEN", false, "", "✓"}, "old": {3, "MERGED", false, "", ""}}}},
+			"fix-auth": {123, "Fix token refresh", "OPEN", false, "APPROVED", "✓"},
+			"docs":     {118, "", "MERGED", false, "", ""},
+			"old":      {101, "", "CLOSED", false, "", ""}}}},
 	})
-	// A line of a width: its left part, then its right part flush with the edge.
-	flush := func(left, right string, width int) string {
-		return left + strings.Repeat(" ", width-textWidth(left)-textWidth(right)) + right
-	}
-	// The column a text starts at in a line.
-	at := func(line, text string) int { return textWidth(line[:max(strings.Index(line, text), 0)]) }
-	styled, plain, _ := viewLines(t, m)
-	// The title in its column, Pi's latest action dimmed after it, then the
-	// changes and pull request against the right edge, dim but for the pull
-	// request's colours. Every row's action and details line up.
-	head := "  ❯ ◆ fix-auth 1.0  api" + strings.Repeat(" ", 14) + "4m  "
-	facts := "+42 −7 · 3 files · 2 ahead · #123 open ✓"
-	if plain[6] != flush(head+"Allow npm test?  edit internal/auth/token.go", facts, 140) || plain[7] != "" ||
-		!strings.Contains(styled[6], "\x1b[38;5;241mAllow npm test?\x1b[m  \x1b[38;5;245medit internal/auth/token.go\x1b[m") ||
-		!strings.Contains(styled[6], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123 open\x1b[m\x1b[38;5;142m ✓\x1b[m") {
-		t.Fatalf("details:\n%s\n%q", strings.Join(plain, "\n"), styled[6])
-	}
-	if plain[9] != flush("    ✤ docs 2.0      site            40m  "+strings.Repeat(" ", 15)+"  bash: go test ./...", "+1 −0 · 1 file", 140) ||
-		at(plain[9], "bash") != at(plain[6], "edit") {
-		t.Fatalf("a row without a title:\n%s\n%s", plain[6], plain[9])
-	}
-	// Narrower, the action shrinks to 12 columns; then the details go compact,
-	// keeping the pull request's colour, and the action grows again; then the
-	// title column narrows to 12 columns, on every row; then the action and
-	// details wrap under the name, in full if they fit there.
-	compact := "+42 −7 ↑2 · #123 ✓"
-	for _, c := range []struct {
-		width int
-		want  []string
-	}{
-		{127, []string{flush(head+"Allow npm test?  edit internal/auth/token.go", facts, 127), ""}},
-		{120, []string{head + "Allow npm test?  edit internal/auth/…  " + facts, ""}},
-		{112, []string{head + "Allow npm test?  edit intern…  " + facts, ""}},
-		{111, []string{flush(head+"Allow npm test?  edit internal/auth/token.go", compact, 111), ""}},
-		{90, []string{head + "Allow npm test?  edit intern…  " + compact, ""}},
-		{88, []string{head + "Allow npm te…  edit intern…  " + compact, ""}},
-		{87, []string{head + "Allow npm t…  edit intern…  " + compact, ""}},
-		{86, []string{head + "Allow npm test?", flush("      edit internal/auth/token.go", facts, 86), ""}},
-		{60, []string{head + "Allow npm test?", "      edit intern…  " + facts, ""}},
-		{50, []string{head + "Allow np…", "      edit internal/auth/toke…  " + compact, ""}},
-	} {
-		m.width = c.width
-		if styled, plain, _ = viewLines(t, m); !reflect.DeepEqual(plain[6:6+len(c.want)], c.want) {
-			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[6:6+len(c.want)], "\n"))
+	// The right block's columns line up from row to row, blank where a row
+	// has nothing: the changes, aligned on their signs, commits ahead, the
+	// pull request and the age against the right edge. Under the selected
+	// row, its detail line, cut to the width.
+	blocks := []string{"+12 −1  ↑2  #123 ✓        4m", " +5 −2  ↑1  #118 merged  40m", "        ↑1  #101 closed   3d"}
+	detail := "branch fix-auth · /repo/.worktrees/fix-auth · 1.0 · $ npm test --workspace auth · PR: Fix token refresh · 2 files · open · approved"
+	view := func(width int, want []string) []string {
+		t.Helper()
+		m.width = width
+		styled, plain, _ := viewLines(t, m)
+		if got := plain[6 : 6+len(want)]; !reflect.DeepEqual(got, want) {
+			t.Errorf("at %d columns:\n%s\nwant:\n%s", width, strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
-		if c.width == 111 && !strings.Contains(styled[6], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123\x1b[m\x1b[38;5;142m ✓\x1b[m") {
-			t.Errorf("compact pull request lost its colour: %q", styled[6])
+		return styled
+	}
+	view(160, []string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 160), "      " + detail})
+	styled := view(100, []string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 100), "      " + cut(detail, 94), "",
+		"  Completed", flush("    ✤ docs · site     "+reply, blocks[1], 100), "",
+		"  Not running", flush("    ○ old · repo      unmerged", blocks[2], 100), "    ○ shell · repo    session"})
+	// The name is bright, its project dim; the main text is plain, but for a
+	// question in the waiting state's red. Additions are green, deletions
+	// red, a merged pull request purple, and the rest dim.
+	if !strings.Contains(styled[10], "\x1b[1;97mdocs\x1b[m\x1b[38;5;245m · site\x1b[m     "+reply+" ") || !strings.HasSuffix(styled[10],
+		" \x1b[38;5;142m+5\x1b[m \x1b[38;5;167m−2\x1b[m  \x1b[38;5;245m↑1\x1b[m  \x1b[38;5;175m#118 merged\x1b[m  \x1b[38;5;245m40m\x1b[m") {
+		t.Errorf("row colours: %q", styled[10])
+	}
+	// The selected row and its detail line have a background across the width.
+	bg := "\x1b[48;5;236m"
+	for _, line := range styled[6:8] {
+		if !strings.HasPrefix(line, bg) || !strings.HasSuffix(line, "\x1b[m") || textWidth(line) != 100 ||
+			strings.Count(line, "\x1b[m") != strings.Count(line, "\x1b[m"+bg)+1 {
+			t.Errorf("selected row: %q", line)
 		}
 	}
-	// Rows whose full details would fit go compact with the rest, a row with
-	// no action too.
-	docs := "    ✤ docs 2.0      site            40m  " + strings.Repeat(" ", 15) + "  bash: go test ./..."
-	old := "    ○ old           repo  unmerged   3d"
-	m.width = 111
-	if _, plain, _ = viewLines(t, m); plain[9] != flush(docs, "+1 −0", 111) || plain[12] != flush(old, "↑1 · #3 merged", 111) {
-		t.Fatalf("compact on every row:\n%s", strings.Join(plain[6:14], "\n"))
+	for _, want := range []string{"\x1b[38;5;167mAllow npm test?\x1b[m", "\x1b[38;5;142m#123\x1b[m" + bg + "\x1b[38;5;142m ✓\x1b[m"} {
+		if !strings.Contains(styled[6], want) {
+			t.Errorf("selected row lacks %q: %q", want, styled[6])
+		}
 	}
-	// The other rows keep their columns when one wraps. A row with no action
-	// needs no title column: its details stay on its line, without narrowing
-	// the titles of the rest.
-	m.width = 86
-	if _, plain, _ = viewLines(t, m); at(plain[10], "bash") != textWidth(head)+15+2 || plain[10] != flush(docs, "+1 −0", 86) ||
-		plain[13] != flush(old, "↑1 · #3 merged", 86) {
-		t.Fatalf("beside a wrapped row:\n%s", strings.Join(plain[6:15], "\n"))
+	if !strings.HasPrefix(styled[7], bg+"      \x1b[38;5;245mbranch fix-auth") || strings.Contains(styled[10], bg) {
+		t.Errorf("detail line %q, other row %q", styled[7], styled[10])
 	}
-	// Second lines share their form too: compact on both, since one needs it.
-	m.width = 56
-	if _, plain, _ = viewLines(t, m); plain[6] != head+"Allow npm test?" || plain[7] != flush("      edit internal/auth/token.go", compact, 56) ||
-		plain[11] != flush("      bash: go test ./...", "+1 −0", 56) || plain[14] != flush(old, "↑1 · #3 merged", 56) {
-		t.Fatalf("narrow:\n%s", strings.Join(plain[6:16], "\n"))
-	}
-	// A long title stops at 40 columns; the action has no cap but the room.
-	rows[0].Title, rows[0].Activity = strings.Repeat("q", 50), "bash: "+strings.Repeat("x", 80)
+	// Narrower, the main text is cut, down to 10 columns; then the projects
+	// go from every row; then a row whose main text still does not fit has
+	// its right block on a second line, against the right edge.
+	view(70, []string{flush("  ❯ ◆ fix-auth · api  Allow npm test?", blocks[0], 70), "      " + cut(detail, 64), "",
+		"  Completed", flush("    ✤ docs · site     "+cut(reply, 18), blocks[1], 70)})
+	view(62, []string{flush("  ❯ ◆ fix-auth · api  Allow npm…", blocks[0], 62), "      " + cut(detail, 56), "",
+		"  Completed", flush("    ✤ docs · site     Updated t…", blocks[1], 62)})
+	view(61, []string{flush("  ❯ ◆ fix-auth  Allow npm test?", blocks[0], 61), "      " + cut(detail, 55), "",
+		"  Completed", flush("    ✤ docs      "+cut(reply, 15), blocks[1], 61), "",
+		"  Not running", flush("    ○ old       unmerged", blocks[2], 61)})
+	view(55, []string{"  ❯ ◆ fix-auth  Allow npm test?", flush("", blocks[0], 55), "      " + cut(detail, 49), "",
+		"  Completed", "    ✤ docs      " + reply, flush("", blocks[1], 55), "",
+		"  Not running", flush("    ○ old       unmerged", blocks[2], 55)})
+	view(30, []string{"  ❯ ◆ fix-auth  Allow npm tes…", "    +12 −1  ↑2  #123 ✓", "      " + cut(detail, 24)})
+	// Rows of one project have no project, and only the columns they use.
+	typeText(&m.d, "/repo")
+	view(100, []string{flush("  ❯ ○ old    unmerged", "↑1  #101 closed  3d", 100), "      branch old · /repo/.worktrees/old",
+		"    ○ shell  session"})
+	press(&m.d, "esc")
+	// A long name is cut.
+	rows[3].Name = strings.Repeat("n", 40)
 	m.d.update(rowsResult{rows: rows})
-	m.width = 200
-	if _, plain, _ = viewLines(t, m); plain[6] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 68)+"…  "+facts {
-		t.Fatalf("long title and activity:\n%s", plain[6])
+	if _, plain, _ := viewLines(t, m); !slices.Contains(plain, "    ○ "+strings.Repeat("n", 31)+"… · repo  session") {
+		t.Errorf("long name:\n%s", strings.Join(plain, "\n"))
 	}
 	m.width = 90
 	// A merged pull request says force is safe in the removal prompt.
-	r := removal{w: workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"},
+	r := removal{w: workspace{Path: "/repo/.worktrees/docs", Main: "/repo", Name: "docs"},
 		refused: errors.New("workspace has commits not merged into the main checkout's HEAD"), force: []string{"discards 1 unmerged commit"}}
 	m.d.update(askResult{kind: removePrompt, removal: r})
-	styled, plain, _ = viewLines(t, m)
+	styled, plain, _ := viewLines(t, m)
 	n := len(plain)
-	if plain[n-6] != "  ✓ PR #3 merged" || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;142m✓") || plain[n-5] != "  ⚠ force: discards 1 unmerged commit" {
+	if plain[n-6] != "  ✓ PR #118 merged" || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;142m✓") || plain[n-5] != "  ⚠ force: discards 1 unmerged commit" {
 		t.Fatalf("merged pull request:\n%s", strings.Join(plain, "\n"))
 	}
 	// A task wider than the input line shows its end, where the cursor is.
@@ -435,8 +434,8 @@ func TestDashboardViewQueue(t *testing.T) {
 	styled, plain, _ := viewLines(t, m)
 	text := strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠋ naming…" + strings.Repeat(" ", 27) + "fix the login redirect loop\n    · docs-fix            queued\n",
-		"  Not running\n    · old           repo  queued    3d\n    ○ shell",
+		"  Working\n    ⠋ naming…         fix the login redirect loop\n    · docs-fix        queued\n",
+		"  Not running\n" + flush("    · old · repo      queued", "3d", 80) + "\n    ○ shell",
 		"  ⠋ naming · fix the login redirect loop · +2 queued\n" + strings.Repeat("─", 80),
 	} {
 		if !strings.Contains(text, want) {
@@ -444,7 +443,7 @@ func TestDashboardViewQueue(t *testing.T) {
 		}
 	}
 	all := strings.Join(styled, "\n")
-	for _, want := range []string{"    \x1b[38;5;214m⠋\x1b[m \x1b[38;5;245mnaming…", "    \x1b[38;5;245m·\x1b[m \x1b[38;5;245mold  ",
+	for _, want := range []string{"    \x1b[38;5;214m⠋\x1b[m \x1b[38;5;245mnaming…", "    \x1b[38;5;245m·\x1b[m \x1b[38;5;245mold\x1b[m\x1b[38;5;245m · repo\x1b[m      \x1b[38;5;245mqueued",
 		"\x1b[38;5;214m⠋\x1b[m naming\x1b[38;5;245m · fix the login redirect loop\x1b[m\x1b[38;5;245m · +2 queued\x1b[m"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("missing %q in\n%s", want, all)
@@ -458,7 +457,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, _ = viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Working\n    ⠸ fix-login           creating…       fix the login redirect loop\n",
+		"  Working\n    ⠸ fix-login       creating…\n",
 		"  ⠸ creating fix-login · Preparing worktree (new branch 'fix-login') · +2 queued\n",
 	} {
 		if !strings.Contains(text, want) {
@@ -481,7 +480,7 @@ func TestDashboardViewQueue(t *testing.T) {
 	_, plain, x := viewLines(t, m)
 	text = strings.Join(plain, "\n")
 	for _, want := range []string{
-		"  Not running\n    ⠸ old           repo  removing…   3d\n",
+		"  Not running\n" + flush("    ⠸ old · repo      removing…", "3d", 80) + "\n",
 		"  ⠸ removing old\n  ✗ Could not create docs-fix\n  branch already exists: docs-fix\n" + strings.Repeat("─", 80) + "\n❯\n",
 	} {
 		if !strings.Contains(text, want) || x != -1 {
