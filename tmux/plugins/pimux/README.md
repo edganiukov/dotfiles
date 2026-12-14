@@ -128,9 +128,9 @@ row moving between them does not shift the screen: with no rows, each has a
 dim line saying what lands there instead, as in `claude agents`. Idle and Not
 running show only while they have rows. A search shows only the headings it
 matches, or says `No matches`. Each row shows the state
-icon, the name and one main text, then its details and age against the right
-edge, as below. The input line sits at the bottom between two rules, with
-`? for shortcuts` (or a
+icon, the name, a second column and one main text, then its details and age
+against the right edge, as below. The input line sits at the bottom between
+two rules, with `? for shortcuts` (or a
 prompt's keys) below it. A task of several lines, or one too long for a
 line, grows it upwards, up to 8 lines; past them it shows the task's end.
 Its cursor is drawn as a steady reverse-video cell, at the end of the text,
@@ -141,21 +141,26 @@ A row uses the window's whole width:
 
 ```
   Needs input
-  ❯ ◆ fix-auth · api     Allow npm test in packages/auth?              +12 −1   ↑2  #123 ✓        2m
+  ❯ ◆ fix-auth     ~/src/api   Allow npm test in packages/auth?        +12 −1   ↑2  #123 ✓        2m
 
   Working
-    ◌ refactor-db · api  edit 0042_sessions.sql                        +30 −13  ↑1  #130 …       27s
-    ◌ search-ui · site   $ npm run build                               +88 −20  ↑3  #131 ✗        5m
+    ◌ refactor-db  ~/src/api   edit 0042_sessions.sql                  +30 −13  ↑1  #130 …       27s
+    ◌ search-ui    ~/src/site  $ npm run build                         +88 −20  ↑3  #131 ✗        5m
 
   Completed
-    ✤ docs · site        Updated the README with the new keys.          +5 −2   ↑1  #118 merged  40m
+    ✤ docs         ~/src/site  Updated the README with the new keys.    +5 −2   ↑1  #118 merged  40m
 
   Not running
-    ○ old · api          unmerged                                               ↑1  #101 closed   3d
+    ○ old          ~/src/api   unmerged                                         ↑1  #101 closed   3d
 ```
 
-- The name, bright and bold, then dimmed its project while the rows on
-  screen span more than one project.
+- The name, bright and bold, then a second column, dimmed. Grouped by
+  status, it is the row's directory, its repository's main checkout (outside
+  Git, Pi's own directory) with `~` for home and a long one cut at its start,
+  while the rows on screen span more than one; grouped by directory, the
+  row's status (`needs input`, `working`, `completed`, `idle` or `not
+  running`). Like the name, it is as wide as its widest, so the main texts
+  line up.
 - The main text, by state: a waiting agent's question, in red; a working
   agent's action; the first line of a finished agent's answer; an idle
   agent's Pi session title if it differs from the name, else its action; a
@@ -179,11 +184,45 @@ A row uses the window's whole width:
 
 The rest is dimmed. The selected row has a grey background.
 
-The main text takes the room between the name and the right edge's
+The main text takes the room between the second column and the right edge's
 columns, at least two columns clear of them, cut with `…`. When a row does
-not fit, its main text shrinks first, to 10 columns. Then the projects go,
-from every row. Only when even that does not fit do the row's right-edge
+not fit, its main text shrinks first, to 10 columns. Then the second column
+goes, from every row. Only when even that does not fit do the row's right-edge
 columns move to a second line, still against the right edge.
+
+**Ctrl-S** groups the rows by directory instead, and Ctrl-S again by status.
+Each directory, a repository's main checkout (outside Git, Pi's own
+directory), heads its rows in their usual order; the directories are sorted
+by path, and a new session's row sits under the one new sessions come from.
+The selection stops on these headings too, where row keys do nothing and
+**Enter** folds the directory under its heading, which then says how many
+rows it hides, or unfolds it. A row whose directory folds leaves the
+selection on its heading, and Ctrl-S on a heading selects its first row. A
+search shows the matches in folded directories too, and selects only rows,
+so Enter opens the match. The grouping and the folds last as long as the
+dashboard.
+
+**Ctrl-T** pins the selected session, or unpins it. Pinned rows sit under
+**Pinned**, at the top in either grouping, with that grouping's second
+column:
+
+```
+  Pinned
+  ❯ ✤ docs         completed    Updated the README with the new keys.   +5 −2   ↑1  #118 merged  40m
+
+  ~/src/api
+    ◆ fix-auth     needs input  Allow npm test in packages/auth?       +12 −1   ↑2  #123 ✓        2m
+    ◌ refactor-db  working      edit 0042_sessions.sql                 +30 −13  ↑1  #130 …       27s
+    ○ old          not running  unmerged                                        ↑1  #101 closed   3d
+
+  ~/src/site (1)
+```
+
+A pin belongs to the session's workspace (outside one, to Pi's directory), so
+it stays while Pi stops and starts there. Pins are kept in
+`$XDG_STATE_HOME/pimux/pins.json`, beside the [registry](#resume-and-shells),
+and a pin goes once its workspace has gone, as the dashboard starts and as it
+refreshes.
 
 The keys are the popup's, with these differences:
 

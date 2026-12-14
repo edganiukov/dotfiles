@@ -145,7 +145,7 @@ type effect struct {
 	prompt              string // new: Pi's first message
 	removal             removal
 	force               bool
-	paths, fresh        []string    // details: workspaces to look at, main checkouts not to
+	paths, fresh        []string    // details: workspaces to look at, main checkouts not to; rows: pinned workspaces
 	name                string      // what a queued action acts on, as the list named it then
 	log                 *transcript // a queued action's output
 }
@@ -221,6 +221,7 @@ type (
 		err      error
 		skipped  bool     // not visible
 		defaults []string // new sessions' model and effort, from Pi's settings
+		gone     []string // pinned workspaces no longer there
 	}
 	scopeResult struct {
 		main string
@@ -534,11 +535,12 @@ func (d *dashboard) current() (row, bool) {
 }
 
 // What the selection moves through, in screen order: the rows shown, and
-// the directories' headings.
+// the directories' headings. A search shows the matches in folded
+// directories too, so it skips the headings and enter opens a match.
 func (d *dashboard) entries() []string {
 	var ids []string
 	for _, s := range d.sections() {
-		if s.id != "" {
+		if s.id != "" && d.filter == "" {
 			ids = append(ids, s.id)
 		}
 		for _, r := range s.rows {
@@ -734,7 +736,13 @@ func (d *dashboard) refresh(check bool) effect {
 		return effect{}
 	}
 	d.loading = true
-	return effect{kind: "rows", scope: d.scope, check: check}
+	// It also asks which pinned workspaces have gone.
+	var pinned []string
+	for path := range d.pins {
+		pinned = append(pinned, path)
+	}
+	slices.Sort(pinned)
+	return effect{kind: "rows", scope: d.scope, check: check, paths: pinned}
 }
 
 // Every second the status line may lapse, and a shown dashboard refreshes.
@@ -788,7 +796,17 @@ func (d *dashboard) update(msg any) effect {
 		if msg.err == nil {
 			d.rows = msg.rows
 		}
+		// A pin goes with its workspace, and the pins are saved at once; the
+		// details then wait for the next discovery.
+		unpinned := false
+		for _, path := range msg.gone {
+			unpinned = unpinned || d.pins[path]
+			delete(d.pins, path)
+		}
 		d.track()
+		if unpinned {
+			return effect{kind: "pins"}
+		}
 		return d.fetchDetails()
 	case scopeResult:
 		// Outside a repository there is no project to narrow to.
@@ -1109,7 +1127,13 @@ func (a app) query(e effect) any {
 			return rowsResult{skipped: true}
 		}
 		rows, err := a.agentRows(e.scope)
-		return rowsResult{rows: rows, err: err, defaults: piDefaults()}
+		var gone []string
+		for _, path := range e.paths {
+			if missing(path) {
+				gone = append(gone, path)
+			}
+		}
+		return rowsResult{rows: rows, err: err, defaults: piDefaults(), gone: gone}
 	case "version":
 		version, _ := a.output("pi", "--version")
 		return versionResult(version)

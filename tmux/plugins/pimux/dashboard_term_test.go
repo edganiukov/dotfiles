@@ -242,14 +242,19 @@ func TestDashboardViewDirectories(t *testing.T) {
 		t.Fatalf("pinned by status:\n%s", strings.Join(plain, "\n"))
 	}
 	// By directory, the second column shows for one directory too, and goes
-	// when the window is too narrow.
-	press(&m.d, "ctrl+s", "up", "enter")
+	// when the window is too narrow. A search selects its match, not the
+	// heading of its folded directory.
+	press(&m.d, "ctrl+s")
 	typeText(&m.d, "/fix")
 	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm test?", "4m", 80)}) {
 		t.Fatalf("one directory:\n%s", strings.Join(plain, "\n"))
 	}
 	m.width = 43
-	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  Allow npm test?", "4m", 43)}) {
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  needs input  Allow npm…", "4m", 43)}) {
+		t.Fatalf("main text at its minimum:\n%s", strings.Join(plain, "\n"))
+	}
+	m.width = 42
+	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"  ~/dev/api", flush("  ❯ ◆ fix-auth  Allow npm test?", "4m", 42)}) {
 		t.Fatalf("narrow:\n%s", strings.Join(plain, "\n"))
 	}
 }

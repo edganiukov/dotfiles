@@ -20,7 +20,7 @@
  * pimux dashboard if one is running; every other key passes through.
  *
  * The latest tool call, and once settled the first line of the final answer,
- * go to the pane as well, for the dashboard's line under the agent's row.
+ * go to the pane as well, for the main text of the agent's row in the dashboard.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";

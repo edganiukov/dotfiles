@@ -118,16 +118,23 @@ func TestDashboardDirectories(t *testing.T) {
 	d.queue = nil
 	d.track()
 	// A search shows its matches in a folded directory, and only directories
-	// with matches; once it ends, the selection goes to the folded heading.
+	// with matches; it selects rows only, so enter opens the match. Once it
+	// ends, the selection goes to the folded heading.
 	press(d, "up", "up", "up", "up")
 	if press(d, "enter"); d.selected != "dir:/repo" || sectionText(d.sections()) != "/repo=(2)|/src/api=%1|/src/site=%2" {
 		t.Fatalf("folded /repo = %q, selected %q", sectionText(d.sections()), d.selected)
 	}
 	typeText(d, "/old")
-	press(d, "down")
 	if got := sectionText(d.sections()); got != "/repo=/repo/.worktrees/old" || d.selected != "/repo/.worktrees/old" {
 		t.Fatalf("search = %q, selected %q", got, d.selected)
 	}
+	if press(d, "up"); d.selected != "/repo/.worktrees/old" {
+		t.Fatalf("up in a search, selected %q", d.selected)
+	}
+	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" || !d.folded["/repo"] {
+		t.Fatalf("enter in a search = %+v, folded %v", d.queue, d.folded)
+	}
+	d.queue = nil
 	if press(d, "esc"); d.selected != "dir:/repo" {
 		t.Fatalf("after the search, selected %q", d.selected)
 	}
@@ -187,6 +194,20 @@ func TestDashboardPins(t *testing.T) {
 	}
 	if e := press(d, "ctrl+t"); e.kind != "" || len(d.pins) != 0 {
 		t.Fatalf("ctrl-t on a new session = %+v, %v", e, d.pins)
+	}
+	// Each discovery asks which pinned workspaces have gone. Their pins go,
+	// and are saved, the details waiting for the next discovery.
+	d.queue = nil
+	d.pins = map[string]bool{path: true, "/gone": true}
+	if e := d.refresh(false); !reflect.DeepEqual(e.paths, []string{"/gone", path}) {
+		t.Fatalf("discovery = %+v", e)
+	}
+	if e := d.update(rowsResult{rows: rows, gone: []string{"/gone"}}); e.kind != "pins" || !reflect.DeepEqual(d.pins, map[string]bool{path: true}) {
+		t.Fatalf("a gone pin = %+v, pins %v", e, d.pins)
+	}
+	d.update(d.refresh(false))
+	if e := d.update(rowsResult{rows: rows, gone: []string{"/gone"}}); e.kind == "pins" {
+		t.Fatalf("nothing to unpin = %+v", e)
 	}
 }
 

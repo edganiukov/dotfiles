@@ -2631,6 +2631,31 @@ time.sleep(600)
         self.assertTrue(self.worktree("task").exists())
         self.assertIsNone(self.switched())
 
+    def test_dashboard_groups_by_directory_folds_and_keeps_pins(self):
+        self.create_task()
+        workspace = self.worktree("task")
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "❯ ▢ task\n" in self.screen(dashboard), "rows did not load")
+        # Ctrl-S groups by directory, the row's status in its second column.
+        self.keys(dashboard, "C-s")
+        self.wait_until(lambda: "  ~/repo with 'quotes'\n  ❯ ▢ task  idle\n" in self.screen(dashboard),
+                        "ctrl-s did not group by directory")
+        # Enter on the heading folds the directory, and again unfolds it.
+        self.keys(dashboard, "Up", "Enter")
+        self.wait_until(lambda: "  ~/repo with 'quotes' (1)\n\n" in self.screen(dashboard), "enter did not fold")
+        self.assertNotIn("▢ task", self.screen(dashboard))
+        self.keys(dashboard, "Enter", "Down", "C-t")
+        # Ctrl-T pins the session, at the top, and saves the pin.
+        self.wait_until(lambda: "  Pinned\n  ❯ ▢ task  idle\n" in self.screen(dashboard), "ctrl-t did not pin")
+        pins = self.root / "state" / "pimux" / "pins.json"
+        self.wait_until(lambda: pins.exists() and json.loads(pins.read_text()) == [str(workspace)], "the pin was not saved")
+        # The pin outlasts the dashboard, which starts again grouped by status.
+        self.keys(dashboard, "C-c")
+        self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=pimux"],
+                                               capture_output=True).returncode != 0, "ctrl-c did not end the dashboard")
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "  Pinned\n  ❯ ▢ task\n\n  Needs input\n" in self.screen(dashboard), "the pin was lost")
+
     def test_dashboard_double_ctrl_d_forces_removal(self):
         pane = self.create_task()
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")

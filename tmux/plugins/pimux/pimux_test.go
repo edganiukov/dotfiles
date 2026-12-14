@@ -349,6 +349,13 @@ func TestPinsRoundTrip(t *testing.T) {
 	if pins := loadPins(); !reflect.DeepEqual(pins, map[string]bool{live: true}) {
 		t.Fatalf("pins = %v", pins)
 	}
+	// So are those gone since, as they are loaded.
+	if err := os.WriteFile(path, []byte(`["`+live+`", "`+gone+`"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if pins := loadPins(); !reflect.DeepEqual(pins, map[string]bool{live: true}) {
+		t.Fatalf("loaded pins = %v", pins)
+	}
 	// An unreadable file is no pins.
 	if err := os.WriteFile(path, []byte("[broken"), 0600); err != nil {
 		t.Fatal(err)

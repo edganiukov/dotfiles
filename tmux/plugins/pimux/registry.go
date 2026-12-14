@@ -133,7 +133,14 @@ func pinsPath() (string, error) {
 	return filepath.Join(filepath.Dir(path), "pins.json"), err
 }
 
-// A missing or unreadable file is no pins.
+// Whether a pinned workspace has gone.
+func missing(path string) bool {
+	_, err := os.Stat(path)
+	return os.IsNotExist(err)
+}
+
+// A missing or unreadable file is no pins. Pins whose workspace has gone
+// are left out.
 func loadPins() map[string]bool {
 	pins := make(map[string]bool)
 	path, err := pinsPath()
@@ -143,7 +150,9 @@ func loadPins() map[string]bool {
 	var paths []string
 	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &paths) == nil {
 		for _, p := range paths {
-			pins[p] = true
+			if !missing(p) {
+				pins[p] = true
+			}
 		}
 	}
 	return pins
@@ -158,7 +167,7 @@ func savePins(pins map[string]bool) error {
 	}
 	paths := []string{}
 	for p := range pins {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
+		if !missing(p) {
 			paths = append(paths, p)
 		}
 	}
