@@ -116,8 +116,9 @@ const (
 	noPrompt promptKind = iota
 	stopPrompt
 	removePrompt
-	failure    // a failed action, until enter or esc
-	quitPrompt // ctrl-c while actions wait or run
+	failure     // a failed action, until enter or esc
+	quitPrompt  // ctrl-c while actions wait or run
+	cleanPrompt // ctrl-l: remove the finished workspaces
 )
 
 // A key press: a name such as "enter", "esc", "up" or "ctrl+n", and the text
@@ -276,6 +277,7 @@ type dashboard struct {
 	asked       string // the row a stop or removal prompt is about
 	stopping    pane
 	removal     removal
+	cleaning    []effect // the removals the clean-up prompt confirms
 	failed      []note   // what the failure shown says
 	failures    [][]note // failures waiting to be shown
 	status      string   // what the last action did, until a key or statusUntil
@@ -315,6 +317,7 @@ var dashboardKeys = [][2]string{
 	{"ctrl-o", "shell in the agent's worktree"},
 	{"ctrl-x", "stop Pi"},
 	{"ctrl-d", "remove the workspace; again to force"},
+	{"ctrl-l", "remove every merged workspace that is not running"},
 	{"ctrl-p", "this project only, or all projects"},
 	{"ctrl-s", "by status or by directory; enter folds a directory"},
 	{"ctrl-t", "pin the session, or unpin it"},
@@ -381,10 +384,21 @@ func matches(r row, query string) bool {
 	return true
 }
 
-// The rows the filter matches, in section order: a new session's row first
-// under Working, until it is created, then the discovered rows. A row an
-// action waits on or runs on says so in place of its status.
+// The rows the filter matches.
 func (d *dashboard) visible() []row {
+	var rows []row
+	for _, r := range d.listed() {
+		if matches(r, d.filter) {
+			rows = append(rows, r)
+		}
+	}
+	return rows
+}
+
+// The rows in section order: a new session's row first under Working, until
+// it is created, then the discovered rows. A row an action waits on or runs
+// on says so in place of its status.
+func (d *dashboard) listed() []row {
 	var pending, all []row
 	creating := map[string]bool{}
 	for _, j := range d.queue {
@@ -414,14 +428,7 @@ func (d *dashboard) visible() []row {
 	if at < 0 {
 		at = len(all)
 	}
-	all = slices.Insert(all, at, pending...)
-	var rows []row
-	for _, r := range all {
-		if matches(r, d.filter) {
-			rows = append(rows, r)
-		}
-	}
-	return rows
+	return slices.Insert(all, at, pending...)
 }
 
 // The job acting on a row, queued or running.
@@ -646,6 +653,8 @@ func (d *dashboard) hint() string {
 		return "enter/esc back to list"
 	case quitPrompt:
 		return "ctrl-c quit · esc cancel"
+	case cleanPrompt:
+		return "type y to remove · esc cancel"
 	}
 	switch {
 	case d.notice != "":
@@ -696,8 +705,41 @@ func (d *dashboard) notes() []note {
 			notes = append(notes, note{detailTone, strings.Join(parts, " · ")})
 		}
 		return notes
+	case cleanPrompt:
+		var names []string
+		for _, e := range d.cleaning {
+			names = append(names, e.removal.w.Name)
+		}
+		return []note{{titleTone, fmt.Sprintf("Remove %d merged: %s? y/N", len(names), strings.Join(names, ", "))}}
 	}
 	return nil
+}
+
+// What ctrl-l removes: every Not running workspace in scope, whatever the
+// search, that is finished with. Either safe removal takes it (merged), or
+// its pull request was merged, which a squash or rebase merge hides from
+// Git, while it has no changes (unmerged is the only check it fails) and
+// its branch is still at the pull request's head; its branch then goes
+// with -D. Rows an action waits on or runs on say so in place of their
+// status, so they are left out, as are running agents and sessions.
+func (d *dashboard) finished() []effect {
+	var removals []effect
+	for _, r := range d.listed() {
+		if r.State != "stopped" || r.ID != r.Path {
+			continue
+		}
+		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Name}}}
+		p, ok := d.pulls[r.Root].branches[r.Name]
+		switch {
+		case r.Status == "merged":
+		case r.Status == "unmerged" && ok && p.state == "MERGED" && p.head != "" && p.head == d.changes[r.Path].tip:
+			e.removal.pull = p.head
+		default:
+			continue
+		}
+		removals = append(removals, e)
+	}
+	return removals
 }
 
 // A path with the home directory as ~.
@@ -956,6 +998,11 @@ func (d *dashboard) key(k key) effect {
 			return effect{kind: "stop", target: d.stopping.ID}
 		case kind == removePrompt && input == d.removal.w.Name:
 			return effect{kind: "remove", target: d.asked, removal: d.removal}
+		case kind == cleanPrompt && (input == "y" || input == "Y"):
+			// One removal each, which checks again as it runs.
+			for _, e := range d.cleaning {
+				d.dispatch(e)
+			}
 		}
 	default:
 		d.input = edit(d.input, k)
@@ -966,7 +1013,8 @@ func (d *dashboard) key(k key) effect {
 // The input is a task for a new session, or after ctrl-n its name; from an
 // empty input, / searches instead. Shift-enter starts a new line in a task,
 // and ctrl-g edits it in the editor. Ctrl-s groups the list by status or by
-// directory, and ctrl-t pins the selected session first in both.
+// directory, and ctrl-t pins the selected session first in both. Ctrl-l
+// removes every finished workspace, after one prompt.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
@@ -1035,6 +1083,12 @@ func (d *dashboard) listKey(k key) effect {
 		}
 		d.byDirectory = !d.byDirectory
 		d.track()
+	case "ctrl+l":
+		if d.cleaning = d.finished(); len(d.cleaning) == 0 {
+			d.notice = "no merged workspaces to remove"
+			return effect{}
+		}
+		d.open(cleanPrompt)
 	case "ctrl+t":
 		if !selected || r.Path == "" {
 			return effect{}

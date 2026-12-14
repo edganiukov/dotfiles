@@ -685,7 +685,7 @@ func (a *app) removability(w workspace, panes []pane) string {
 	return "merged"
 }
 
-func (a *app) checkRemovable(w workspace, stopPane string) error {
+func (a *app) checkRemovable(w workspace, stopPane, pull string) error {
 	if stopPane != "" {
 		p, err := a.paneInfo(stopPane)
 		if err != nil {
@@ -698,10 +698,13 @@ func (a *app) checkRemovable(w workspace, stopPane string) error {
 			return fmt.Errorf("Pi pane has moved out of the workspace; select it again")
 		}
 	}
-	return a.checkWorkspace(w, stopPane)
+	return a.checkWorkspace(w, stopPane, pull)
 }
 
-func (a *app) checkWorkspace(w workspace, except string) error {
+// With pull, the head of the branch's merged pull request, a branch still
+// there passes in place of the merge check: a squash or rebase merge looks
+// unmerged to Git.
+func (a *app) checkWorkspace(w workspace, except, pull string) error {
 	panes, err := a.panes()
 	if err != nil {
 		return fmt.Errorf("could not check active tmux panes: %w", err)
@@ -718,6 +721,12 @@ func (a *app) checkWorkspace(w workspace, except string) error {
 	}
 	if changes != "" {
 		return fmt.Errorf("workspace has uncommitted, untracked or ignored files")
+	}
+	if pull != "" {
+		if tip, err := a.git(w.Main, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Name); err != nil || tip != pull {
+			return fmt.Errorf("workspace branch has moved since its pull request was merged")
+		}
+		return nil
 	}
 	if _, err := a.git(w.Main, "merge-base", "--is-ancestor", "refs/heads/"+w.Name, "HEAD"); err != nil {
 		return fmt.Errorf("workspace has commits not merged into the main checkout's HEAD")
@@ -975,6 +984,7 @@ type removal struct {
 	label    string   // the Pi pane removal stops, if any
 	refused  error    // why removal without force is refused, if it is
 	force    []string // what ctrl-d destroys beyond the workspace and branch
+	pull     string   // the head of the branch's merged pull request, when that makes it finished
 }
 
 func (a *app) remove(target string) error {
@@ -1042,7 +1052,7 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 	if err != nil {
 		return removal{}, err
 	}
-	return removal{w, stopPane, label, a.checkRemovable(w, stopPane), force}, nil
+	return removal{w: w, stopPane: stopPane, label: label, refused: a.checkRemovable(w, stopPane, ""), force: force}, nil
 }
 
 func (a *app) removeConfirmed(r removal, forced bool) (err error) {
@@ -1063,7 +1073,7 @@ func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 			return err
 		}
 	} else {
-		if err := a.checkRemovable(w, stopPane); err != nil {
+		if err := a.checkRemovable(w, stopPane, r.pull); err != nil {
 			return err
 		}
 		if stopPane != "" {
@@ -1082,7 +1092,7 @@ func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 			return err
 		}
 		if !forced {
-			if err := a.checkWorkspace(w, stopPane); err != nil {
+			if err := a.checkWorkspace(w, stopPane, r.pull); err != nil {
 				return err
 			}
 		}
@@ -1104,7 +1114,7 @@ func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 			}
 		}
 	}()
-	if err := a.deleteWorkspace(w, forced); err != nil {
+	if err := a.deleteWorkspace(w, forced, r.pull != ""); err != nil {
 		return err
 	}
 	// The workspace is gone either way; a stale entry is pruned by the next list.
@@ -1256,12 +1266,14 @@ func (a *app) addWorktree(w workspace, base, commit, tool string) (outcome, erro
 }
 
 // Unless forced, nothing is: the tools refuse changes, and branch -d refuses unmerged commits.
-// clove and worktrunk keep the branch so the same merge check decides its deletion.
-func (a *app) deleteWorkspace(w workspace, force bool) error {
+// clove and worktrunk keep the branch so the same merge check decides its deletion. A branch
+// whose pull request was merged, which Git sees as unmerged, goes with -D, its worktree still
+// without force.
+func (a *app) deleteWorkspace(w workspace, force, pulled bool) error {
 	if err := a.removeWorktree(w, force); err != nil {
 		return err
 	}
-	if force {
+	if force || pulled {
 		return a.runGit(w.Main, "branch", "-D", w.Name)
 	}
 
@@ -1361,7 +1373,7 @@ func (a *app) createSession(query, prompt string) (outcome, error) {
 		// Fail closed rather than rolling its worktree out from under it.
 		if panes, queryErr := a.panes(); queryErr == nil && !workspaceInUse(w.Path, panes, "") {
 			if unlock := a.setWorkspaceLock(w, false); unlock == nil {
-				_ = a.deleteWorkspace(w, false)
+				_ = a.deleteWorkspace(w, false, false)
 			}
 		}
 		return backToList, fmt.Errorf("could not create tmux session: %s: %w", name, err)

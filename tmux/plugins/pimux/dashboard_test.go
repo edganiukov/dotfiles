@@ -684,6 +684,73 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	}
 }
 
+func TestDashboardCleanUp(t *testing.T) {
+	stopped := func(name, status string) row {
+		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "", 0)
+		r.Path, r.Root = r.ID, "/repo"
+		return r
+	}
+	live := makeRow("%1", "live", "1.0", "repo", done, "", "1m", "", 0)
+	live.Path, live.Root = "/repo/.worktrees/live", "/repo"
+	shell := makeRow("$2", "shell", "-", "repo", "stopped", "session", "", "", 0)
+	shell.Path, shell.Root = "/repo/.worktrees/shell", "/repo"
+	rows := []row{live, stopped("done", "merged"), stopped("squashed", "unmerged"), stopped("moved", "unmerged"),
+		stopped("open", "unmerged"), stopped("plain", "unmerged"), stopped("dirty", "changes"), stopped("used", "in use"),
+		stopped("held", "locked"), stopped("waiting", "merged"), shell}
+	d := &dashboard{}
+	d.update(d.refresh(false))
+	d.update(rowsResult{rows: rows})
+	tips := map[string]changes{}
+	for _, name := range []string{"live", "squashed", "moved", "open", "plain", "dirty", "used", "held", "shell"} {
+		tips["/repo/.worktrees/"+name] = changes{main: "/repo", branch: name, tip: name + "-tip"}
+	}
+	branches := map[string]pull{"open": {number: 2, state: "OPEN", head: "open-tip"}, "moved": {number: 3, state: "MERGED", head: "older"}}
+	for _, name := range []string{"live", "squashed", "dirty", "used", "held", "shell"} {
+		branches[name] = pull{number: 1, state: "MERGED", head: name + "-tip"}
+	}
+	d.update(detailsResult{changes: tips, pulls: map[string]pulls{"/repo": {branches: branches}}})
+	d.dispatch(effect{kind: "shell", target: "/repo/.worktrees/waiting"})
+	// Ctrl-L names every Not running workspace that is finished with, a
+	// search aside: merged, or its pull request merged with its branch still
+	// at the pull request's head. Not a running agent or a session, nor a
+	// workspace with changes, in use, locked, or that an action waits on.
+	typeText(d, "/live")
+	press(d, "ctrl+l")
+	want := []note{{titleTone, "Remove 2 merged: done, squashed? y/N"}}
+	if d.prompt != cleanPrompt || !reflect.DeepEqual(d.notes(), want) || d.hint() != "type y to remove · esc cancel" {
+		t.Fatalf("prompt = %d, %+v, %q", d.prompt, d.notes(), d.hint())
+	}
+	typeText(d, "n")
+	if e := press(d, "enter"); e.kind != "" || d.prompt != noPrompt || len(d.queue) != 1 {
+		t.Fatalf("declined = %+v, queue %+v", e, d.queue)
+	}
+	press(d, "ctrl+l")
+	if e := press(d, "esc"); e.kind != "" || d.prompt != noPrompt || len(d.queue) != 1 {
+		t.Fatalf("esc = %+v, queue %+v", e, d.queue)
+	}
+	// Y queues a removal for each: a merged one safe, a pull request's with
+	// its head, for its branch to go with -D while it is still there.
+	press(d, "ctrl+l")
+	typeText(d, "y")
+	press(d, "enter")
+	removal := func(name, pull string) effect {
+		path := "/repo/.worktrees/" + name
+		return effect{kind: "remove", target: path, name: name,
+			removal: removal{w: workspace{Path: path, Main: "/repo", Name: name}, pull: pull}}
+	}
+	queued := []effect{d.queue[1].action, d.queue[2].action}
+	if len(d.queue) != 3 || !reflect.DeepEqual(queued, []effect{removal("done", ""), removal("squashed", "squashed-tip")}) {
+		t.Fatalf("queued = %+v", d.queue)
+	}
+	// Once they are queued, or when nothing is finished, it says so instead.
+	if press(d, "ctrl+l"); d.prompt != noPrompt || d.hint() != "no merged workspaces to remove" {
+		t.Fatalf("nothing to clean = %d, %q", d.prompt, d.hint())
+	}
+	if press(d, "up"); d.hint() != "? for shortcuts" {
+		t.Fatalf("hint after a key = %q", d.hint())
+	}
+}
+
 func TestDashboardActionResults(t *testing.T) {
 	d := loadedDashboard()
 	jump := effect{kind: "jump", target: "%1"}

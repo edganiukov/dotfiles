@@ -19,6 +19,7 @@ import (
 
 type changes struct {
 	main, branch             string // branch is "" for a main checkout
+	tip                      string // the commit checked out
 	adds, dels, files, ahead int
 	at                       time.Time
 }
@@ -28,6 +29,7 @@ type pull struct {
 	state  string // OPEN, MERGED or CLOSED
 	draft  bool
 	checks string // ✓, ✗ or … for passing, failing or pending checks, or ""
+	head   string // the commit the branch was at, as the pull request has it
 }
 
 type pulls struct {
@@ -88,6 +90,7 @@ func (a app) details(paths, fresh []string) detailsResult {
 			if top, _ := a.git(path, "rev-parse", "--show-toplevel"); top != main {
 				c.branch, _ = a.git(path, "symbolic-ref", "--quiet", "--short", "HEAD")
 			}
+			c.tip, _ = a.git(path, "rev-parse", "HEAD")
 			head, _ := a.git(main, "rev-parse", "HEAD")
 			if base, err := a.git(path, "merge-base", "HEAD", head); err == nil {
 				diff, _ := a.git(path, "diff", "--numstat", base)
@@ -104,7 +107,7 @@ func (a app) details(paths, fresh []string) detailsResult {
 		}
 		a.dir = c.main
 		list, _ := a.output("gh", "pr", "list", "--state", "all", "--limit", "100",
-			"--json", "number,headRefName,state,isDraft,statusCheckRollup")
+			"--json", "number,headRefName,headRefOid,state,isDraft,statusCheckRollup")
 		r.pulls[c.main] = pulls{parsePulls(list), now}
 	}
 	return r
@@ -130,6 +133,7 @@ func parsePulls(text string) map[string]pull {
 	var list []struct {
 		Number            int
 		HeadRefName       string
+		HeadRefOid        string
 		State             string
 		IsDraft           bool
 		StatusCheckRollup []check
@@ -142,7 +146,7 @@ func parsePulls(text string) map[string]pull {
 		if newer, ok := branches[p.HeadRefName]; ok && newer.number > p.Number {
 			continue
 		}
-		branches[p.HeadRefName] = pull{p.Number, p.State, p.IsDraft, rollup(p.StatusCheckRollup)}
+		branches[p.HeadRefName] = pull{p.Number, p.State, p.IsDraft, rollup(p.StatusCheckRollup), p.HeadRefOid}
 	}
 	return branches
 }

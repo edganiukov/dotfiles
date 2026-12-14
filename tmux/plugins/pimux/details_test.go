@@ -9,7 +9,7 @@ import (
 func TestParsePulls(t *testing.T) {
 	list := `[
 	{"number": 12, "headRefName": "fix", "state": "CLOSED", "isDraft": false, "statusCheckRollup": []},
-	{"number": 15, "headRefName": "fix", "state": "OPEN", "isDraft": false, "statusCheckRollup": [
+	{"number": 15, "headRefName": "fix", "headRefOid": "f00d", "state": "OPEN", "isDraft": false, "statusCheckRollup": [
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SKIPPED"}]},
 	{"number": 9, "headRefName": "wip", "state": "OPEN", "isDraft": true, "statusCheckRollup": [
@@ -18,12 +18,12 @@ func TestParsePulls(t *testing.T) {
 	{"number": 7, "headRefName": "bad", "state": "OPEN", "isDraft": false, "statusCheckRollup": [
 		{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""},
 		{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}]},
-	{"number": 3, "headRefName": "old", "state": "MERGED", "isDraft": false, "statusCheckRollup": []}]`
+	{"number": 3, "headRefName": "old", "headRefOid": "beef", "state": "MERGED", "isDraft": false, "statusCheckRollup": []}]`
 	want := map[string]pull{
-		"fix": {15, "OPEN", false, "✓"}, // the newest of the branch's pull requests
-		"wip": {9, "OPEN", true, "…"},
-		"bad": {7, "OPEN", false, "✗"},
-		"old": {3, "MERGED", false, ""},
+		"fix": {15, "OPEN", false, "✓", "f00d"}, // the newest of the branch's pull requests
+		"wip": {9, "OPEN", true, "…", ""},
+		"bad": {7, "OPEN", false, "✗", ""},
+		"old": {3, "MERGED", false, "", "beef"}, // the commit its branch was at
 	}
 	if got := parsePulls(list); !reflect.DeepEqual(got, want) {
 		t.Fatalf("pulls = %+v", got)
@@ -79,7 +79,7 @@ func TestDashboardFacts(t *testing.T) {
 	d.update(detailsResult{
 		changes: map[string]changes{r.Path: {main: "/home/u/repo", branch: "fix", adds: 42, dels: 7, files: 3, ahead: 2}},
 		pulls: map[string]pulls{"/home/u/repo": {branches: map[string]pull{
-			"fix": {123, "OPEN", false, "✓"}}}},
+			"fix": {123, "OPEN", false, "✓", ""}}}},
 	})
 	want := facts{"+42", "−7", "↑2", []note{{okTone, "#123"}, {okTone, " ✓"}}}
 	if got := d.facts(r); !reflect.DeepEqual(got, want) {
@@ -87,7 +87,7 @@ func TestDashboardFacts(t *testing.T) {
 	}
 	// What is missing is left out.
 	d.changes[r.Path] = changes{main: "/home/u/repo", branch: "fix", ahead: 1}
-	d.pulls["/home/u/repo"].branches["fix"] = pull{123, "OPEN", true, ""}
+	d.pulls["/home/u/repo"].branches["fix"] = pull{123, "OPEN", true, "", ""}
 	if got := d.facts(r); !reflect.DeepEqual(got, facts{ahead: "↑1", pull: []note{{detailTone, "#123"}}}) {
 		t.Fatalf("no changes = %+v", got)
 	}
@@ -106,10 +106,10 @@ func TestDashboardFacts(t *testing.T) {
 		p    pull
 		want []note
 	}{
-		{pull{4, "OPEN", true, "✗"}, []note{{detailTone, "#4"}, {dangerTone, " ✗"}}},
-		{pull{5, "OPEN", false, "…"}, []note{{okTone, "#5"}, {cautionTone, " …"}}},
-		{pull{6, "MERGED", false, "✓"}, []note{{mergedTone, "#6 merged"}}},
-		{pull{7, "CLOSED", false, "✗"}, []note{{detailTone, "#7 closed"}}},
+		{pull{4, "OPEN", true, "✗", ""}, []note{{detailTone, "#4"}, {dangerTone, " ✗"}}},
+		{pull{5, "OPEN", false, "…", ""}, []note{{okTone, "#5"}, {cautionTone, " …"}}},
+		{pull{6, "MERGED", false, "✓", ""}, []note{{mergedTone, "#6 merged"}}},
+		{pull{7, "CLOSED", false, "✗", ""}, []note{{detailTone, "#7 closed"}}},
 	} {
 		if got := tc.p.badge(); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("badge(%+v) = %+v", tc.p, got)

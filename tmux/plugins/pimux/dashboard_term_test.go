@@ -420,9 +420,9 @@ func TestDashboardViewRows(t *testing.T) {
 			rows[1].Path: {main: "/repo", branch: "docs", adds: 5, dels: 2, files: 1, ahead: 1},
 			rows[2].Path: {main: "/repo", branch: "old", ahead: 1}},
 		pulls: map[string]pulls{"/repo": {branches: map[string]pull{
-			"fix-auth": {123, "OPEN", false, "✓"},
-			"docs":     {118, "MERGED", false, ""},
-			"old":      {101, "CLOSED", false, ""}}}},
+			"fix-auth": {123, "OPEN", false, "✓", ""},
+			"docs":     {118, "MERGED", false, "", ""},
+			"old":      {101, "CLOSED", false, "", ""}}}},
 	})
 	// The right block's columns line up from row to row, blank where a row
 	// has nothing: the changes, aligned on their signs, commits ahead, the

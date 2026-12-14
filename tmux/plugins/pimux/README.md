@@ -274,6 +274,20 @@ The keys are the popup's, with these differences:
   removal prompt forces it, as in the popup. When the branch's pull request
   was merged, a green `✓ PR #123 merged` says so: a squash merge looks
   unmerged to Git, so force is safe then.
+- Ctrl-L removes every finished workspace at once. Of the Not running rows
+  in scope (Ctrl-P narrows them; a search does not), it takes those
+  `merged`, which Ctrl-D would remove without force, and those whose pull
+  request was merged, which a squash or rebase merge leaves `unmerged` to
+  Git, while they have no uncommitted, untracked or ignored files and their
+  branch is still at the pull request's head commit (its `headRefOid`). One
+  prompt names them, e.g. `Remove 3 merged: a, b, c? y/N`, and `y` then
+  Enter queues a removal for each, which checks again as it runs, as Ctrl-D
+  does. The merged ones go by safe removal. For the others the worktree is
+  removed without force and the branch with `git branch -D`, the only part
+  of force they use, once it is found still at the pull request's head.
+  Running agents, sessions, and workspaces in use, locked, with changes or
+  with any other unmerged commits are left alone. With nothing to remove,
+  the line below the input says so.
 - Esc clears a typed task, leaves a name, a search or a prompt; with nothing
   to clear it goes back to the previous session. Ctrl-C quits the dashboard
   and ends its session; its clients move to the most recently used other

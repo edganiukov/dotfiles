@@ -2350,6 +2350,12 @@ time.sleep(600)
         return any(line.lstrip().startswith(start) and line.endswith(end) and len(line) == width
                    for line in self.screen(pane).splitlines())
 
+    def until_refreshed(self, dashboard, predicate, message):
+        """Waits for what a discovery shows. A new session's Pi may register
+        after the discovery its creation brings, and with no client showing
+        the dashboard only Ctrl-R brings another."""
+        self.wait_until(lambda: predicate() or self.keys(dashboard, "C-r"), message, tries=30)
+
     def keys(self, pane, *keys):
         # One at a time: Escape followed at once by another key reads as Alt.
         for key in keys:
@@ -2426,7 +2432,8 @@ time.sleep(600)
         self.assertIn("❯ describe a task for a new session", self.screen(dashboard))
         self.assertFalse((self.root / "naming.json").exists())
         # The new session waits in the list; the client stays on the dashboard.
-        self.wait_until(lambda: re.search(r"[❯ ] ▢ fresh\n", self.screen(dashboard)), "the new session is not listed")
+        self.until_refreshed(dashboard, lambda: re.search(r"[❯ ] ▢ fresh\n", self.screen(dashboard)),
+                             "the new session is not listed")
         self.assertIsNone(self.switched())
 
     def test_dashboard_names_a_task_and_starts_pi_on_it(self):
@@ -2511,7 +2518,7 @@ time.sleep(600)
         self.tmux("resize-window", "-t", dashboard, "-x", "80")
         calls = [json.loads(line) for line in (self.root / "gh.log").read_text().splitlines()]
         self.assertEqual(calls[0], {"args": ["pr", "list", "--state", "all", "--limit", "100", "--json",
-                                             "number,headRefName,state,isDraft,statusCheckRollup"],
+                                             "number,headRefName,headRefOid,state,isDraft,statusCheckRollup"],
                                     "cwd": str(self.repo)})
         # Ctrl-R fetches pull requests again. A squash merge looks unmerged to
         # Git, so the removal prompt says the pull request was merged.
@@ -2604,7 +2611,8 @@ time.sleep(600)
                                                capture_output=True).returncode == 0, "the queue stopped at the failure")
         self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
         self.keys(dashboard, "Enter")
-        self.wait_until(lambda: re.search(r"[❯ ] ▢ good\n", self.screen(dashboard)), "the new session is not listed")
+        self.until_refreshed(dashboard, lambda: re.search(r"[❯ ] ▢ good\n", self.screen(dashboard)),
+                             "the new session is not listed")
         self.assertNotIn("Could not", self.screen(dashboard))
         self.assertTrue(self.worktree("first").exists())
 
@@ -2655,6 +2663,71 @@ time.sleep(600)
                                                capture_output=True).returncode != 0, "ctrl-c did not end the dashboard")
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "  Pinned\n  ❯ ▢ task\n\n  Needs input\n" in self.screen(dashboard), "the pin was lost")
+
+    def test_dashboard_ctrl_l_removes_every_finished_workspace(self):
+        now = int(time.time())
+        self.stopped_task()  # merged: safe removal takes it
+
+        def workspace(name, days):
+            path = self.worktree(name)
+            self.git("worktree", "add", "-qb", name, str(path))
+            self.commit(f"{name} work", cwd=path, date=f"@{now - days * 86400} +0000")
+            return self.git("rev-parse", "HEAD", cwd=path)
+
+        # Pull requests merged by squashing look unmerged to Git: taken while
+        # the branch is at the pull request's head and the worktree is clean.
+        pulls = {name: workspace(name, days) for name, days in
+                 (("squashed", 2), ("late", 3), ("moved", 4), ("dirty", 5))}
+        pulls["moved"] = self.git("rev-parse", "HEAD~1", cwd=self.worktree("moved"))
+        (self.worktree("dirty") / "notes").write_text("keep")
+        workspace("unmerged", 6)
+        held = self.worktree("held")
+        self.git("worktree", "add", "-qb", "held", str(held))
+        self.git("worktree", "lock", str(held))
+        (self.root / "gh.json").write_text(json.dumps([
+            {"number": n, "headRefName": name, "headRefOid": head, "state": "MERGED", "isDraft": False, "statusCheckRollup": []}
+            for n, (name, head) in enumerate(pulls.items(), 1)]))
+        # A running agent, and another project reached through a pane, with a
+        # merged workspace of its own.
+        result = self.run_script("pimux-new.sh", "running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        other = self.root / "other"
+        other.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=other)
+        self.commit("initial", cwd=other, date=f"@{now - 86400} +0000")
+        self.git("worktree", "add", "-qb", "side", str(other / ".worktrees" / "side"), cwd=other)
+        self.tmux("new-session", "-d", "-s", "other", "-c", str(other), "sleep", "600")
+        dashboard = self.open_dashboard()
+        self.tmux("resize-window", "-t", dashboard, "-y", "40")
+        self.wait_until(lambda: "#1 merged" in self.screen(dashboard) and "▢ running" in self.screen(dashboard),
+                        "pull requests did not load")
+        # One prompt names them all; Ctrl-P narrows it to the project.
+        self.keys(dashboard, "C-l")
+        self.wait_until(lambda: "Remove 4 merged: task, side, squashed, late? y/N" in self.screen(dashboard),
+                        "ctrl-l did not ask")
+        self.assertIn("  type y to remove · esc cancel", self.screen(dashboard))
+        self.keys(dashboard, "Escape", "C-p")
+        self.wait_until(lambda: "○ side" not in self.screen(dashboard), "ctrl-p did not narrow the list")
+        self.keys(dashboard, "C-l")
+        self.wait_until(lambda: "Remove 3 merged: task, squashed, late? y/N" in self.screen(dashboard),
+                        "ctrl-l did not keep to the project")
+        # Each removal checks again as it runs: a branch moved meanwhile stays.
+        self.commit("more", cwd=self.worktree("late"))
+        self.keys(dashboard, "y", "Enter")
+        self.wait_until(lambda: "✗ Could not remove late" in self.screen(dashboard), "the moved branch was removed")
+        self.assertIn("  workspace branch has moved since its pull request was merged\n", self.screen(dashboard))
+        for name in ("task", "squashed"):
+            self.assertFalse(self.worktree(name).exists(), name)
+        self.assertEqual(sorted(self.git("branch", "--format=%(refname:short)").split()),
+                         ["dirty", "held", "late", "main", "moved", "running", "unmerged"])
+        self.assertEqual((self.worktree("dirty") / "notes").read_text(), "keep")
+        self.assertTrue((other / ".worktrees" / "side").exists())
+        # Once the details show the moved branch, nothing is left to remove.
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: self.keys(dashboard, "C-r") or re.search(r"○ late .*↑2", self.screen(dashboard)),
+                        "the details did not follow the branch", tries=30)
+        self.keys(dashboard, "C-l")
+        self.wait_until(lambda: "  no merged workspaces to remove" in self.screen(dashboard), "ctrl-l found more")
 
     def test_dashboard_double_ctrl_d_forces_removal(self):
         pane = self.create_task()
