@@ -154,6 +154,8 @@ interface ReportDetails extends StartDetails {
 	status: RunStatus;
 	turns: number;
 	cost: number;
+	// The run's time in ms; absent in reports from older versions.
+	duration?: number;
 	report: string;
 }
 
@@ -286,7 +288,10 @@ function clock(time: number): string {
 
 function elapsed(run: { start: number; end?: number }): string {
 	const seconds = Math.round(((run.end ?? Date.now()) - run.start) / 1000);
-	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
+	const minutes = Math.floor(seconds / 60);
+	const pad = (n: number) => String(n).padStart(2, "0");
+	if (seconds < 60) return `${seconds}s`;
+	return minutes < 60 ? `${minutes}m${pad(seconds % 60)}s` : `${Math.floor(minutes / 60)}h${pad(minutes % 60)}m`;
 }
 
 const CRON_RANGES = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
@@ -663,7 +668,7 @@ export default function (pi: ExtensionAPI) {
 	const { runs, monitors } = store;
 	// Monitor events wait while the supervisor runs, then go out as one message per monitor.
 	let busy = false;
-	// Repaints the widget so monitor elapsed times move while nothing else renders.
+	// Repaints the widget so elapsed times move while nothing else renders.
 	let widgetTimer: NodeJS.Timeout | undefined;
 	// This instance's pi and ctx are stale after shutdown.
 	let shutdown = false;
@@ -737,7 +742,7 @@ export default function (pi: ExtensionAPI) {
 		if (!workers.length && !mons.length) return [];
 		return [
 			...workers.map((run) => {
-				const parts = [`worker #${run.id}`, run.worker, ...usage(run), run.activity && `→ ${run.activity}`];
+				const parts = [`worker #${run.id}`, run.worker, ...usage(run), elapsed(run), run.activity && `→ ${run.activity}`];
 				return line("●", parts.filter(Boolean).join(" · "));
 			}),
 			...mons.map((mon) => line(mon.cron ? "◷" : "◆", `${monitorName(mon)} · ${monitorInfo(mon)}`)),
@@ -754,10 +759,8 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.setWidget(WIDGET, undefined);
 			return;
 		}
-		if (monitors.some(isRunning)) {
-			widgetTimer = setInterval(() => liveTui?.requestRender(), 1000);
-			widgetTimer.unref();
-		}
+		widgetTimer = setInterval(() => liveTui?.requestRender(), 1000);
+		widgetTimer.unref();
 		ctx.ui.setWidget(
 			WIDGET,
 			(tui, theme) => {
@@ -1246,8 +1249,9 @@ export default function (pi: ExtensionAPI) {
 			const typed = run.transcript.slice(from).filter((entry) => entry.kind === "prompt" && entry.user);
 			const steers = typed.slice(byUser ? 1 : 0).map((entry) => JSON.stringify(firstLine(entry.text).slice(0, 120)));
 			const note = steers.length ? `\nThe user also messaged the worker directly: ${steers.join(", ")}` : "";
-			const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}. Task: ${first}${note}`;
-			const reportDetails: ReportDetails = { ...details, byUser, status: run.status, turns: run.turns, cost: run.cost, report };
+			const header = `Worker #${run.id} (${run.worker}) ${status} — ${run.turns} turns, $${run.cost.toFixed(3)}, ${elapsed(run)}. Task: ${first}${note}`;
+			const duration = run.end! - run.start;
+			const reportDetails: ReportDetails = { ...details, byUser, status: run.status, turns: run.turns, cost: run.cost, duration, report };
 			withHost((host) => host.wake(REPORT, `${header}\n\n${report}`, reportDetails));
 		});
 	}
@@ -1275,6 +1279,7 @@ export default function (pi: ExtensionAPI) {
 			theme.fg(STATUS_COLOR[details.status], details.status),
 			details.action === "resumed" && (details.byUser ? "resumed by user" : "resumed"),
 			...usage(details),
+			details.duration !== undefined && elapsed({ start: 0, end: details.duration }),
 		];
 		box.addChild(new Text(theme.fg("dim", stats.filter(Boolean).join(" · ")), 0, 0));
 		box.addChild(
