@@ -2489,11 +2489,24 @@ time.sleep(600)
         self.tmux("set-environment", "-g", "PATH", f"{self.bin}:{tools}")
         dashboard = self.open_dashboard()
         # Untracked files are not changes; the command shows, and nothing else.
+        log = self.root / "debug.log"
+        def mark(text):
+            with open(log, "a") as f:
+                f.write(time.strftime("%H:%M:%S") + f".{int(time.time() * 1000) % 1000:03d} TEST {text}\n")
         self.wait_until(lambda: "❯ ▢ task  $ make test\n" in self.screen(dashboard), "details did not show")
+        mark("row seen")
         (self.worktree("task") / "README").write_text("tracked\n")
         self.git("add", "README", cwd=self.worktree("task"))
+        mark("git add done, sending C-r")
         self.keys(dashboard, "C-r")
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  $ make test  ", "  +1 −0", 80), "changes did not show")
+        mark("C-r sent")
+        try:
+            self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  $ make test  ", "  +1 −0", 80), "changes did not show")
+        except AssertionError:
+            mark("wait gave up")
+            print("\n===== SCREEN AT FAILURE =====\n" + self.tmux("capture-pane", "-p", "-t", dashboard) +
+                  "\n===== DEBUG LOG =====\n" + log.read_text(), flush=True)
+            raise
         time.sleep(1)
         self.assertNotIn("#", self.screen(dashboard))
         self.assertIn("? for shortcuts", self.screen(dashboard))

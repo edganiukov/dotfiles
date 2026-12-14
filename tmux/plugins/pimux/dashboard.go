@@ -664,7 +664,11 @@ func (d *dashboard) tick(now time.Time) effect {
 
 // Applies a key or a result, and says what to do next. A failure shows once
 // no prompt is open.
-func (d *dashboard) update(msg any) effect {
+func (d *dashboard) update(msg any) (e0 effect) {
+	debugf("update %T %s | detailing=%v reload=%v loading=%v stale=%v", msg, describe(msg), d.detailing, d.reload, d.loading, d.stale)
+	defer func() {
+		debugf("  -> %q paths=%v | detailing=%v reload=%v loading=%v stale=%v", e0.kind, e0.paths, d.detailing, d.reload, d.loading, d.stale)
+	}()
 	defer d.showFailure()
 	switch msg := msg.(type) {
 	case key:
@@ -969,6 +973,9 @@ func edit(s string, k key) string {
 
 // Answers a query; it runs off the UI's event loop, on its own copy of app.
 func (a app) query(e effect) any {
+	start := time.Now()
+	debugf("query %s start check=%v paths=%v", e.kind, e.check, e.paths)
+	defer func() { debugf("query %s done in %v", e.kind, time.Since(start)) }()
 	switch e.kind {
 	case "rows":
 		if e.check && !a.dashboardVisible() {
