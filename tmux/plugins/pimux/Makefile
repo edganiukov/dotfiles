@@ -10,7 +10,7 @@ install:
 
 test: pimux
 	go test ./...
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/run.py
 
 clean:
 	rm -f pimux

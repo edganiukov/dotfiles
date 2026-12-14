@@ -24,19 +24,25 @@ import unittest
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
-BINARY = PLUGIN / "pimux"
+# run.py builds it once for all the processes it starts.
+BINARY = Path(os.environ.get("PIMUX_TEST_BINARY") or PLUGIN / "pimux")
 TMUX = shutil.which("tmux")
 SEP = "\x1f"
+
+
+def build(binary):
+    # Without VCS stamping, Go does not ask Git about the repository the
+    # suite runs from.
+    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", str(binary), "."],
+                   cwd=PLUGIN, env=dict(os.environ, CGO_ENABLED="0"), check=True)
 
 
 @unittest.skipUnless(TMUX and shutil.which("git"), "requires tmux and git")
 class AgentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Without VCS stamping, Go does not ask Git about the repository the
-        # suite runs from.
-        subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", str(BINARY), "."],
-                       cwd=PLUGIN, env=dict(os.environ, CGO_ENABLED="0"), check=True)
+        if not os.environ.get("PIMUX_TEST_BINARY"):
+            build(BINARY)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pimux-")
@@ -68,21 +74,20 @@ class AgentsTest(unittest.TestCase):
         for key in ("TMUX", "TMUX_PANE", "PI_CODING_AGENT_DIR"):
             self.env.pop(key, None)
         # Stubs write what tests poll for whole, by renaming, so that a test
-        # never reads a file half written.
-        self.executable("tmux", '''#!/usr/bin/env python3
-import json, os, subprocess, sys
-from pathlib import Path
-args = sys.argv[1:]
-root = Path(os.environ["TEST_DIR"])
-if args[0] == "switch-client":
-    (root / f"switch.json.{os.getpid()}").write_text(json.dumps(args))
-    os.replace(root / f"switch.json.{os.getpid()}", root / "switch.json")
-    sys.exit(0)
-if args[0] == "new-session" and os.environ.get("FAIL_NEW"):
-    sys.exit(1)
-if args[0] == "list-panes" and os.environ.get("FAIL_LIST_PANES"):
-    sys.exit(1)
-sys.exit(subprocess.call([os.environ["REAL_TMUX"], "-S", os.environ["TEST_SOCKET"], *args]))
+        # never reads a file half written. pimux calls tmux often, so its
+        # stub is a shell script, which starts far faster than Python.
+        self.executable("tmux", '''#!/bin/sh
+case "$1" in
+switch-client)
+    exec python3 -c 'import json, os, sys
+partial = os.path.join(os.environ["TEST_DIR"], "switch.json.%d" % os.getpid())
+with open(partial, "w") as f:
+    json.dump(sys.argv[1:], f)
+os.replace(partial, os.path.join(os.environ["TEST_DIR"], "switch.json"))' "$@" ;;
+new-session) [ -n "$FAIL_NEW" ] && exit 1 ;;
+list-panes) [ -n "$FAIL_LIST_PANES" ] && exit 1 ;;
+esac
+exec "$REAL_TMUX" -S "$TEST_SOCKET" "$@"
 ''')
         # The dashboard asks for Pi's version once. Its naming call (pi --print)
         # records its arguments and answers with naming-reply when a test
@@ -299,11 +304,8 @@ sys.exit(130)
         return self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")
 
     def wait_for_pi(self):
-        for _ in range(100):
-            if (self.root / "pi.json").exists():
-                return json.loads((self.root / "pi.json").read_text())
-            time.sleep(0.02)
-        self.fail("Pi did not start")
+        self.wait_until(lambda: (self.root / "pi.json").exists(), "Pi did not start")
+        return json.loads((self.root / "pi.json").read_text())
 
     def stopped_task(self):
         pane = self.create_task()
@@ -337,11 +339,7 @@ sys.exit(130)
         self.assertEqual(self.git("rev-parse", "task-1"), self.git("rev-parse", "source"))
         self.assertTrue((nested / "dirty").exists())
         self.assertFalse((self.worktree("task-1") / "nested" / "dirty").exists())
-        for _ in range(100):
-            if (self.root / "pi.json").exists():
-                break
-            time.sleep(0.02)
-        launched = json.loads((self.root / "pi.json").read_text())
+        launched = self.wait_for_pi()
         self.assertEqual(launched, {"args": ["--name", "task-1"], "cwd": str(self.worktree("task-1"))})
         self.assertEqual(json.loads((self.root / "switch.json").read_text()),
                          ["switch-client", "-t", "=task-1"])
@@ -784,12 +782,12 @@ print("task")
         self.assertIn("in use", result.stderr)
         self.assertIn(pane, self.listed_ids())
 
-    def wait_until(self, predicate, message, tries=150):
-        for _ in range(tries):
-            if predicate():
-                return
+    def wait_until(self, predicate, message, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail(message)
             time.sleep(0.02)
-        self.fail(message)
 
     def test_setup_hook_pwd_tracks_its_worktree_with_filtered_environment(self):
         hook = self.repo / ".pi" / "worktree-setup"
@@ -2091,7 +2089,9 @@ time.sleep(600)
         result = self.pimux(**env)
         self.assertEqual(result.returncode, 0, result.stderr)
         dashboard = self.tmux("show-option", "-gqv", "@pimux_native_pane")
-        self.wait_until(lambda: "? for shortcuts" in self.screen(dashboard), "dashboard did not start")
+        # Pi's version, asked apart from the rows, is in the header too.
+        self.wait_until(lambda: "? for shortcuts" in self.screen(dashboard) and "Pi v1.2.3" in self.screen(dashboard),
+                        "dashboard did not start")
         self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
         (self.root / "switch.json").unlink()
         return dashboard
@@ -2105,13 +2105,20 @@ time.sleep(600)
         """Waits for what a discovery shows. A new session's Pi may register
         after the discovery its creation brings, and with no client showing
         the dashboard only Ctrl-R brings another."""
-        self.wait_until(lambda: predicate() or self.keys(dashboard, "C-r"), message, tries=30)
+        def refreshed():
+            if not predicate():
+                self.keys(dashboard, "C-r")
+                time.sleep(0.2)
+            return predicate()
+        self.wait_until(refreshed, message)
 
     def keys(self, pane, *keys):
-        # One at a time: Escape followed at once by another key reads as Alt.
+        # Escape followed at once by another key reads as Alt, so the next
+        # key waits.
         for key in keys:
             self.tmux("send-keys", "-t", pane, key)
-            time.sleep(0.1)
+            if key == "Escape":
+                time.sleep(0.1)
 
     def test_dashboard_lists_agents_by_state_and_enter_switches_to_one(self):
         pane = self.create_task()
@@ -2213,7 +2220,7 @@ time.sleep(600)
         self.tmux("paste-buffer", "-p", "-t", dashboard)
         self.wait_until(lambda: "❯ @notes.md first line\n  second line" in self.screen(dashboard), "paste did not show")
         self.keys(dashboard, "Enter")
-        self.wait_until(lambda: (self.root / "pi.json").exists(), "creation did not start Pi", tries=300)
+        self.wait_until(lambda: (self.root / "pi.json").exists(), "creation did not start Pi", timeout=10)
         self.assertEqual(self.wait_for_pi()["args"], ["--name", "notes-md-first-line-second", "--",
                                                       " @notes.md first line\nsecond line"])
 
@@ -2300,8 +2307,8 @@ time.sleep(600)
         # Ctrl-R during the first details fetch waits for the next discovery,
         # which only runs while a client shows the dashboard: press it until
         # the changes show.
-        self.wait_until(lambda: self.keys(dashboard, "C-r") or self.row(dashboard, "❯ ▢ task  $ make test  ", "  +1 −0", 80),
-                        "changes did not show", tries=30)
+        self.until_refreshed(dashboard, lambda: self.row(dashboard, "❯ ▢ task  $ make test  ", "  +1 −0", 80),
+                             "changes did not show")
         time.sleep(1)
         self.assertNotIn("#", self.screen(dashboard))
         self.assertIn("? for shortcuts", self.screen(dashboard))
@@ -2340,7 +2347,7 @@ time.sleep(600)
         self.assertIn("naming · first task · +1 queued", self.screen(dashboard))
         # One at a time, so the second is named after the first exists.
         self.wait_until(lambda: "✓ created fix-login-redirect-2" in self.screen(dashboard), "the second was not created",
-                        tries=400)
+                        timeout=10)
         sessions = self.tmux("list-sessions", "-F", "#{session_name}").split()
         self.assertIn("fix-login-redirect", sessions)
         self.assertIn("fix-login-redirect-2", sessions)
@@ -2476,8 +2483,8 @@ time.sleep(600)
         self.assertTrue((other / ".worktrees" / "side").exists())
         # Once the details show the moved branch, nothing is left to remove.
         self.keys(dashboard, "Enter")
-        self.wait_until(lambda: self.keys(dashboard, "C-r") or re.search(r"○ late .*↑2", self.screen(dashboard)),
-                        "the details did not follow the branch", tries=30)
+        self.until_refreshed(dashboard, lambda: re.search(r"○ late .*↑2", self.screen(dashboard)),
+                             "the details did not follow the branch")
         self.keys(dashboard, "C-l")
         self.wait_until(lambda: "  no merged workspaces to remove" in self.screen(dashboard), "ctrl-l found more")
 

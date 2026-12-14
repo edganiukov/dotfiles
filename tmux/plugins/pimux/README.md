@@ -654,7 +654,11 @@ make -C tmux/plugins/pimux test
 ```
 
 This runs Go unit tests and the Python integration suite (requires Python 3,
-Git, tmux and fzf 0.74+). Integration tests use temporary repositories and an isolated
+Git, tmux and fzf 0.74+). `tests/run.py` builds the binary once and runs the
+integration tests in parallel, each in a process of its own, as many at once as
+there are cores; a failing test's output, with its traceback, follows the run.
+`python3 tests/run.py <test id>...` runs only some, and `python3 -m unittest`
+still runs them one by one. Integration tests use temporary repositories and an isolated
 tmux server, with Pi, fzf, clove and worktrunk stubbed, including a real popup for
 last-session removal and the dashboard driven with `send-keys`. They do not touch existing tmux sessions, start a real
 agent, read your session registry or read your Git config, so commit signing never asks for a key.
