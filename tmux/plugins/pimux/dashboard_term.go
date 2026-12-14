@@ -422,7 +422,7 @@ func (m *dashboardModel) view() []string {
 }
 
 // The list under its headings, and the selected row's first and last line.
-// The selected row has a background, and a detail line under its name.
+// The selected row has a background.
 func (m *dashboardModel) body() ([]string, int, int) {
 	d := &m.d
 	var lines []string
@@ -455,9 +455,6 @@ func (m *dashboardModel) body() ([]string, int, int) {
 			}
 			shown := c.render(r, r.ID == d.selected, mark, m.width, d.facts(r))
 			if r.ID == d.selected {
-				if detail := d.detailLine(r); detail != "" && m.width > 6 {
-					shown = append(shown, "      "+dimStyle.render(cut(detail, m.width-6)))
-				}
 				for i := range shown {
 					shown[i] = highlight(shown[i], m.width)
 				}

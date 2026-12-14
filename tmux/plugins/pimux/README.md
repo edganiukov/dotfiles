@@ -122,7 +122,6 @@ A row uses the window's whole width:
 ```
   Needs input
   ❯ ◆ fix-auth · api     Allow npm test in packages/auth?              +12 −1   ↑2  #123 ✓        2m
-      branch fix-auth · ~/src/api/.worktrees/fix-auth · 1.0 · $ npm test --workspace auth · PR: Fix…
 
   Working
     ◌ refactor-db · api  edit 0042_sessions.sql                        +30 −13  ↑1  #130 …       27s
@@ -158,12 +157,7 @@ A row uses the window's whole width:
   and `closed` dimmed. Without `gh`, logged out, or outside GitHub there is
   none, silently. A main checkout's own branch shows no pull request.
 
-The rest is dimmed. The selected row has a grey background and, under its
-name, a dimmed detail line: the branch, the workspace (`~` for home), the
-window.pane, Pi's latest action in full, the pull request's title, the files
-changed and, for an open pull request, `open` or `draft` and its review
-(`approved`, `changes requested`). What does not apply is left out, and the
-line is cut with `…` to the width.
+The rest is dimmed. The selected row has a grey background.
 
 The main text takes the room between the name and the right edge's
 columns, at least two columns clear of them, cut with `…`. When a row does

@@ -25,10 +25,8 @@ type changes struct {
 
 type pull struct {
 	number int
-	title  string
 	state  string // OPEN, MERGED or CLOSED
 	draft  bool
-	review string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED or ""
 	checks string // ✓, ✗ or … for passing, failing or pending checks, or ""
 }
 
@@ -106,7 +104,7 @@ func (a app) details(paths, fresh []string) detailsResult {
 		}
 		a.dir = c.main
 		list, _ := a.output("gh", "pr", "list", "--state", "all", "--limit", "100",
-			"--json", "number,title,headRefName,state,isDraft,reviewDecision,statusCheckRollup")
+			"--json", "number,headRefName,state,isDraft,statusCheckRollup")
 		r.pulls[c.main] = pulls{parsePulls(list), now}
 	}
 	return r
@@ -131,11 +129,9 @@ func numstat(text string) (adds, dels, files int) {
 func parsePulls(text string) map[string]pull {
 	var list []struct {
 		Number            int
-		Title             string
 		HeadRefName       string
 		State             string
 		IsDraft           bool
-		ReviewDecision    string
 		StatusCheckRollup []check
 	}
 	if json.Unmarshal([]byte(text), &list) != nil {
@@ -146,7 +142,7 @@ func parsePulls(text string) map[string]pull {
 		if newer, ok := branches[p.HeadRefName]; ok && newer.number > p.Number {
 			continue
 		}
-		branches[p.HeadRefName] = pull{p.Number, p.Title, p.State, p.IsDraft, p.ReviewDecision, rollup(p.StatusCheckRollup)}
+		branches[p.HeadRefName] = pull{p.Number, p.State, p.IsDraft, rollup(p.StatusCheckRollup)}
 	}
 	return branches
 }
@@ -188,20 +184,14 @@ func mainText(r row) string {
 
 var toolName = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
-// Pi's latest action as its row shows it: a tool's path as its file name,
-// and a command after $. The detail line has the path in full.
+// Pi's latest action as its row shows it: a command after $, and a tool's
+// path as its file name.
 func shortAction(text string) string {
-	text = fullAction(text)
-	if tool, path, ok := strings.Cut(text, " "); ok && toolName.MatchString(tool) && !strings.Contains(path, " ") {
-		return tool + " " + filepath.Base(path)
-	}
-	return text
-}
-
-// Pi's latest action as its extension published it, but for a command after $.
-func fullAction(text string) string {
 	if command, ok := strings.CutPrefix(text, "bash: "); ok {
 		return "$ " + command
+	}
+	if tool, path, ok := strings.Cut(text, " "); ok && toolName.MatchString(tool) && !strings.Contains(path, " ") {
+		return tool + " " + filepath.Base(path)
 	}
 	return text
 }
@@ -222,16 +212,11 @@ func (d *dashboard) facts(r row) facts {
 	if c.ahead > 0 {
 		f.ahead = fmt.Sprintf("↑%d", c.ahead)
 	}
-	if p, ok := d.pull(c); ok {
+	// A main checkout's own branch has no pull request of its own.
+	if p, ok := d.pulls[c.main].branches[c.branch]; ok && c.branch != "" {
 		f.pull = p.badge()
 	}
 	return f
-}
-
-// A workspace's pull request. A main checkout's own branch has none of its own.
-func (d *dashboard) pull(c changes) (pull, bool) {
-	p, ok := d.pulls[c.main].branches[c.branch]
-	return p, ok && c.branch != ""
 }
 
 // A pull request's number in its state's colour, open or draft, then its
@@ -251,35 +236,4 @@ func (p pull) badge() []note {
 		notes = append(notes, note{tone, " " + p.checks})
 	}
 	return notes
-}
-
-// The selected row's detail line: its branch, workspace, window.pane and
-// Pi's latest action in full, then its pull request's title, the files
-// changed, and for an open pull request whether it is a draft and its
-// review. What does not apply is left out.
-func (d *dashboard) detailLine(r row) string {
-	c := d.changes[r.Path]
-	p, pulled := d.pull(c)
-	open := pulled && p.state == "OPEN"
-	var parts []string
-	for _, part := range []struct {
-		ok   bool
-		text string
-	}{
-		{c.branch != "", "branch " + c.branch},
-		{r.Path != "", tilde(r.Path)},
-		{r.Location != "" && r.Location != "-", r.Location},
-		{r.Activity != "", fullAction(r.Activity)},
-		{pulled && p.title != "", "PR: " + p.title},
-		{c.files > 0, plural(c.files, "file")},
-		{open && !p.draft, "open"},
-		{open && p.draft, "draft"},
-		{open && p.review == "APPROVED", "approved"},
-		{open && p.review == "CHANGES_REQUESTED", "changes requested"},
-	} {
-		if part.ok {
-			parts = append(parts, part.text)
-		}
-	}
-	return strings.Join(parts, " · ")
 }

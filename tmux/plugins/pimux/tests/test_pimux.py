@@ -2450,35 +2450,26 @@ time.sleep(600)
         (workspace / "base.txt").write_text("x\nz\n")
         self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "edit sub/base.txt")
         (self.root / "gh.json").write_text(json.dumps([
-            {"number": 7, "title": "Edit the base", "headRefName": "task", "state": "OPEN", "isDraft": False,
-             "reviewDecision": "APPROVED",
+            {"number": 7, "headRefName": "task", "state": "OPEN", "isDraft": False,
              "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}]))
         dashboard = self.open_dashboard()
         # An idle agent's action, its file's name only, then against the right
-        # edge its changes, commits ahead and pull request. Under it, as it is
-        # selected, its detail line has the rest.
-        location = self.tmux("display-message", "-p", "-t", pane, "#{window_index}.#{pane_index}")
-        detail = (f"      branch task · ~/repo with 'quotes'/.worktrees/task · {location} · edit sub/base.txt · "
-                  "PR: Edit the base · 2 files · open · approved")
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 ✓", 80),
-                        "details did not show")
-        self.tmux("resize-window", "-t", dashboard, "-x", "140")
-        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 ✓", 140)
-                        and detail + "\n" in self.screen(dashboard), "the detail line did not show")
-        # Narrow, the right block takes a line of its own and the detail line is cut.
+        # edge its changes, commits ahead and pull request, on one line.
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 ✓", 80)
+                        and "#7 ✓\n\n" in self.screen(dashboard), "details did not show")
+        # Narrow, the right block takes a line of its own.
         self.tmux("resize-window", "-t", dashboard, "-x", "36")
-        self.wait_until(lambda: "  ❯ ▢ task  edit base.txt\n" + " " * 21 + "+3 −1  ↑1  #7 ✓\n" + detail[:35] + "…\n"
+        self.wait_until(lambda: "  ❯ ▢ task  edit base.txt\n" + " " * 21 + "+3 −1  ↑1  #7 ✓\n\n"
                         in self.screen(dashboard), "the right block did not wrap")
         self.tmux("resize-window", "-t", dashboard, "-x", "80")
         calls = [json.loads(line) for line in (self.root / "gh.log").read_text().splitlines()]
         self.assertEqual(calls[0], {"args": ["pr", "list", "--state", "all", "--limit", "100", "--json",
-                                             "number,title,headRefName,state,isDraft,reviewDecision,statusCheckRollup"],
+                                             "number,headRefName,state,isDraft,statusCheckRollup"],
                                     "cwd": str(self.repo)})
         # Ctrl-R fetches pull requests again. A squash merge looks unmerged to
         # Git, so the removal prompt says the pull request was merged.
         (self.root / "gh.json").write_text(json.dumps([
-            {"number": 7, "title": "Edit the base", "headRefName": "task", "state": "MERGED", "isDraft": False,
-             "reviewDecision": "", "statusCheckRollup": []}]))
+            {"number": 7, "headRefName": "task", "state": "MERGED", "isDraft": False, "statusCheckRollup": []}]))
         self.keys(dashboard, "C-r")
         self.wait_until(lambda: self.row(dashboard, "❯ ▢ task  edit base.txt  ", "  +3 −1  ↑1  #7 merged", 80),
                         "ctrl-r did not fetch the pull request")
