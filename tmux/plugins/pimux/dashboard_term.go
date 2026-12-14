@@ -48,6 +48,8 @@ func (a *app) runDashboard() error {
 	defer tick.Stop()
 	spin := time.NewTicker(100 * time.Millisecond)
 	defer spin.Stop()
+	peek := time.NewTicker(500 * time.Millisecond)
+	defer peek.Stop()
 	m.do(effect{kind: "version"})
 	e := m.d.refresh(false)
 	for {
@@ -55,12 +57,17 @@ func (a *app) runDashboard() error {
 			return nil
 		}
 		m.do(m.d.next())
+		m.do(m.d.peekNext())
 		os.Stdout.WriteString(m.frame())
 		e = effect{}
-		// The spinners turn while actions wait or run.
-		var spinning <-chan time.Time
+		// The spinners turn while actions wait or run, and an open peek
+		// panel captures its pane again.
+		var spinning, peeking <-chan time.Time
 		if len(m.d.queue) > 0 {
 			spinning = spin.C
+		}
+		if m.d.peek.open {
+			peeking = peek.C
 		}
 		select {
 		case <-a.ctx.Done():
@@ -83,6 +90,8 @@ func (a *app) runDashboard() error {
 			e = m.d.tick(now)
 		case <-spinning:
 			m.spin++
+		case <-peeking:
+			m.d.repeek()
 		}
 	}
 }
@@ -300,6 +309,8 @@ func parseEvent(b []byte, timedOut bool) (any, int) {
 			return key{name: "up"}, end + 1
 		case "[B", "OB":
 			return key{name: "down"}, end + 1
+		case "[C", "OC":
+			return key{name: "right"}, end + 1
 		case "[I":
 			return focusIn{}, end + 1
 		case "[200~":
@@ -496,6 +507,13 @@ func (m *dashboardModel) view() []string {
 
 	body, first, last := m.body()
 	height := max(m.height-len(top)-len(bottom), 0)
+	// The peek panel takes the lower half of the list's room, but at least
+	// peekMin lines, and the list scrolls in the rest.
+	var panel []string
+	if d.peek.open {
+		panel = m.peekPanel(min(max(height/2, peekMin), height))
+		height -= len(panel)
+	}
 	// Scroll only as far as needed to show the selected row, with its details
 	// when they wrap, and the two lines above it.
 	off := min(m.offset, max(len(body)-height, 0))
@@ -506,6 +524,7 @@ func (m *dashboardModel) view() []string {
 	for len(lines) < len(top)+height {
 		lines = append(lines, "")
 	}
+	lines = append(lines, panel...)
 	lines = append(lines, bottom...)
 	if extra := len(lines) - m.height; extra > 0 {
 		lines = lines[extra:]
@@ -516,8 +535,42 @@ func (m *dashboardModel) view() []string {
 	return lines
 }
 
+// The fewest lines the peek panel takes, its rule among them.
+const peekMin = 6
+
+// The peek panel in n lines: a dim rule naming the selection, then the
+// bottom of its agent's pane, or why there is none. The capture asks for
+// as many lines as the panel shows.
+func (m *dashboardModel) peekPanel(n int) []string {
+	if n <= 0 {
+		return nil
+	}
+	d := &m.d
+	d.peek.height = n - 1
+	title, note := d.peek.title, d.peek.note
+	rule := ruleStyle.render(strings.Repeat("─", m.width))
+	if title != "" {
+		rule = ruleStyle.render("──") + dimStyle.render(" "+title+" ") +
+			ruleStyle.render(strings.Repeat("─", max(m.width-textWidth(title)-4, 0)))
+	}
+	lines := []string{rule}
+	switch {
+	case note != "":
+		lines = append(lines, "  "+dimStyle.render(note))
+	case d.peek.err != "":
+		lines = append(lines, "  "+dimStyle.render(d.peek.err))
+	default:
+		for _, line := range d.peek.lines[max(len(d.peek.lines)-(n-1), 0):] {
+			lines = append(lines, "  "+peekLine(line, m.width-2))
+		}
+	}
+	for len(lines) < n {
+		lines = append(lines, "")
+	}
+	return lines
+}
+
 // The list under its headings, and the selected row's first and last line.
-// The selected row has a background.
 func (m *dashboardModel) body() ([]string, int, int) {
 	d := &m.d
 	var lines []string

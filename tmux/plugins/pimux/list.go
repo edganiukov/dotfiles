@@ -82,23 +82,33 @@ func makeRow(id, session, location, project string, state agentState, status, ag
 
 var managedDirectory = regexp.MustCompile(`^(.*)/\.worktrees/[^/]+(/.*)?$`)
 
+// Pi's editor sits between the bottom two rule lines, above its footer.
+// Their indexes: top is -1 with only one rule, and bottom too with none.
+func editorRules(lines []string) (top, bottom int) {
+	top, bottom = -1, -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "──") {
+			if bottom >= 0 {
+				return i, bottom
+			}
+			bottom = i
+		}
+	}
+	return top, bottom
+}
+
 // Pi's blocking prompt replaces the editor between the bottom two rule lines.
 // Its first nonblank line is the question, not the choices, hints or footer.
 func promptQuestion(screen string) string {
 	lines := strings.Split(screen, "\n")
-	rules, question := 0, ""
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := lines[i]
-		if strings.Contains(line, "──") {
-			rules++
-			if rules == 2 {
-				break
-			}
-			continue
-		}
-		if rules == 1 && strings.TrimSpace(line) != "" {
-			question = strings.TrimSpace(line)
+	top, bottom := editorRules(lines)
+	if bottom < 0 {
+		return ""
+	}
+	for _, line := range lines[top+1 : bottom] {
+		if strings.TrimSpace(line) != "" {
+			return strings.TrimSpace(line)
 		}
 	}
-	return question
+	return ""
 }

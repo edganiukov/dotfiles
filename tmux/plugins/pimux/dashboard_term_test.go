@@ -361,6 +361,7 @@ func TestDashboardInput(t *testing.T) {
 			key{name: "ctrl+j"}, key{name: "ctrl+c"}}, ""},
 		{"a ?É日", false, []any{key{"a", "a"}, key{"space", " "}, key{"?", "?"}, key{"É", "É"}, key{"日", "日"}}, ""},
 		{"\x1b[A\x1bOB\x1b[1;5A\x1b[I\x1b[O\x1b[3~", false, []any{key{name: "up"}, key{name: "down"}, focusIn{}}, ""},
+		{"\x1b[C\x1bOC", false, []any{key{name: "right"}, key{name: "right"}}, ""},
 		{"\x1b[200~a\r\nb\x1b[201~x", false, []any{key{text: "a\r\nb"}, key{"x", "x"}}, ""},
 		// An Esc may start a sequence until the wait for more times out.
 		{"x\x1b", false, []any{key{"x", "x"}}, "\x1b"},
@@ -687,5 +688,61 @@ func TestDashboardViewQueue(t *testing.T) {
 		if !strings.Contains(text, want) || x != -1 {
 			t.Errorf("missing %q, cursor %d in\n%s", want, x, text)
 		}
+	}
+}
+
+func TestDashboardViewPeek(t *testing.T) {
+	m := &dashboardModel{d: *loadedDashboard(), width: 60, height: 30}
+	press(&m.d, "right")
+	m.d.peekNext()
+	var capture []string
+	for i := range 12 {
+		capture = append(capture, fmt.Sprintf("line %d", i))
+	}
+	capture = append(capture, "\x1b[32m"+strings.Repeat("wide ", 20)+"\x1b[m", "", "────", " Allow npm test?", "────", "~/repo")
+	m.d.update(peekResult{pane: "%1", text: strings.Join(capture, "\n")})
+	// The list's 20 lines are halved: the list keeps 10, the panel takes
+	// the rest under a dim rule naming the agent, then the bottom of its
+	// pane, the question kept while it is blocked, a wide line cut with …
+	// and reset.
+	styled, plain, _ := viewLines(t, m)
+	want := []string{"    Needs input", flush("  ❯ ◆ fix-auth  /src/api   Allow npm test?", "4m", 60), "", "    Working"}
+	if got := plain[6:10]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("list:\n%s", strings.Join(plain, "\n"))
+	}
+	wide := strings.Repeat("wide ", 12)[:57] + "…"
+	panel := []string{"── fix-auth · 1.0 " + strings.Repeat("─", 42), "  line 7", "  line 8", "  line 9", "  line 10",
+		"  line 11", "  " + wide, "", "  ────", "   Allow npm test?", strings.Repeat("─", 60)}
+	if got := plain[16 : 16+len(panel)]; !reflect.DeepEqual(got, panel) || m.d.peek.height != 9 ||
+		!strings.HasPrefix(styled[16], "\x1b[38;5;240m──\x1b[m\x1b[38;5;245m fix-auth · 1.0 \x1b[m") ||
+		styled[22] != "  \x1b[32m"+wide+"\x1b[m" {
+		t.Fatalf("panel, %d lines:\n%s", m.d.peek.height, strings.Join(styled[16:16+len(panel)], "\n"))
+	}
+	// The list scrolls in the room left; a row without a pane says why.
+	press(&m.d, "down", "down", "down", "down", "down", "down", "down")
+	m.d.peekNext()
+	_, plain, _ = viewLines(t, m)
+	if !slices.Contains(plain[6:16], "  ❯ ○ shell     /repo      session") || plain[16] != "── shell "+strings.Repeat("─", 51) ||
+		plain[17] != "  no agent · enter opens its session" {
+		t.Fatalf("scrolled:\n%s", strings.Join(plain, "\n"))
+	}
+	// On a heading, the panel keeps the row it showed.
+	press(&m.d, "up", "up")
+	m.d.peekNext()
+	if _, plain, _ = viewLines(t, m); !isHeading(m.d.selected) || !slices.Contains(plain[6:16], "  ❯ Not running") ||
+		plain[16] != "── shell "+strings.Repeat("─", 51) || plain[17] != "  no agent · enter opens its session" {
+		t.Fatalf("on a heading:\n%s", strings.Join(plain, "\n"))
+	}
+	press(&m.d, "down", "down")
+	// On a short screen the panel keeps its few lines, the list none.
+	m.height = 14
+	if _, plain, _ = viewLines(t, m); plain[6] != "── shell "+strings.Repeat("─", 51) {
+		t.Fatalf("short:\n%s", strings.Join(plain, "\n"))
+	}
+	// Closed, the list has its room back.
+	m.height = 30
+	press(&m.d, "esc")
+	if _, plain, _ = viewLines(t, m); strings.Contains(strings.Join(plain, "\n"), "── shell") {
+		t.Fatalf("closed:\n%s", strings.Join(plain, "\n"))
 	}
 }

@@ -1175,3 +1175,150 @@ func TestTranscript(t *testing.T) {
 		t.Fatalf("last = %q, all %q", got, all)
 	}
 }
+
+func TestDashboardPeek(t *testing.T) {
+	d := loadedDashboard()
+	// → on an empty input opens the panel, which captures the selected
+	// agent's pane at once, one capture at a time.
+	press(d, "right")
+	if e := d.peekNext(); !d.peek.open || !reflect.DeepEqual(e, effect{kind: "peek", target: "%1", count: 20}) {
+		t.Fatalf("→ = %+v, open %v", e, d.peek.open)
+	}
+	if e := d.peekNext(); e.kind != "" {
+		t.Fatalf("while capturing = %+v", e)
+	}
+	if p := d.peek; p.pane != "%1" || p.title != "fix-auth · 1.0" || p.note != "" || !p.blocked {
+		t.Fatalf("target = %+v", p)
+	}
+	// Blocked, Pi keeps its question in the editor's place: only the footer goes.
+	d.update(peekResult{pane: "%1", text: "asked\n────\n Allow npm test?\n────\n~/repo\n"})
+	if !reflect.DeepEqual(d.peek.lines, []string{"asked", "────", " Allow npm test?"}) {
+		t.Fatalf("blocked lines = %q", d.peek.lines)
+	}
+	// With text typed, → leaves the panel be.
+	typeText(d, "x")
+	if press(d, "right"); !d.peek.open {
+		t.Fatal("→ with text closed the panel")
+	}
+	press(d, "ctrl+u")
+	// Then again every half second, while a client shows the dashboard.
+	if d.peekNext().kind != "" {
+		t.Fatal("captured again before it was due")
+	}
+	d.repeek()
+	if e := d.peekNext(); e.target != "%1" {
+		t.Fatalf("due = %+v", e)
+	}
+	d.update(peekResult{pane: "%1", text: "asked\n"})
+	d.update(d.refresh(true))
+	d.update(rowsResult{skipped: true})
+	if d.repeek(); d.peekNext().kind != "" {
+		t.Fatal("captured while hidden")
+	}
+	// A key means it shows. On a heading, the panel keeps the last agent,
+	// still captured, and still blocked.
+	press(d, "down")
+	if e := d.peekNext(); e.target != "%1" || d.peek.title != "fix-auth · 1.0" || d.peek.note != "" ||
+		!reflect.DeepEqual(d.peek.lines, []string{"asked"}) {
+		t.Fatalf("on a heading = %+v, %+v", e, d.peek)
+	}
+	d.update(peekResult{pane: "%1", text: "asked\n────\n Allow npm test?\n────\n~/repo\n"})
+	if !reflect.DeepEqual(d.peek.lines, []string{"asked", "────", " Allow npm test?"}) {
+		t.Fatalf("blocked lines on a heading = %q", d.peek.lines)
+	}
+	// It follows the selection to the next row; a capture of the last pane
+	// comes too late to show.
+	press(d, "down", "down")
+	e := d.peekNext()
+	if e.target != "%2" {
+		t.Fatalf("followed = %+v", e)
+	}
+	d.update(peekResult{pane: "%1", text: "stale\n"})
+	d.update(peekResult{pane: "%2", text: "done\n\n────\n typed\n────\n~/repo\n0.0%\n\n"})
+	if !reflect.DeepEqual(d.peek.lines, []string{"done"}) {
+		t.Fatalf("lines = %q", d.peek.lines)
+	}
+	// A pane that has gone says so.
+	d.repeek()
+	d.peekNext()
+	if d.update(peekResult{pane: "%2", err: errors.New("can't find pane")}); d.peek.err != "the pane has gone" || d.peek.lines != nil {
+		t.Fatalf("gone = %q, %q", d.peek.err, d.peek.lines)
+	}
+	// Rows without a pane say why.
+	for _, tc := range []struct{ moves, note string }{{"down down", "not running · enter resumes"},
+		{"down", "no agent · enter opens its session"}} {
+		press(d, strings.Fields(tc.moves)...)
+		if d.peekNext(); d.peek.pane != "" || d.peek.note != tc.note {
+			t.Fatalf("%s: %+v", d.selected, d.peek)
+		}
+	}
+	typeText(d, "task")
+	press(d, "enter")
+	d.selected = "new:1"
+	if d.peekNext(); d.peek.title != "new session" || d.peek.note != "queued" {
+		t.Fatalf("new session = %+v", d.peek)
+	}
+	// Esc closes the panel before it does anything else; → closes it too.
+	d.help = true
+	if press(d, "esc"); d.peek.open || !d.help {
+		t.Fatalf("esc = open %v, help %v", d.peek.open, d.help)
+	}
+	press(d, "esc", "right")
+	if press(d, "right"); d.peek.open || d.peekNext().kind != "" {
+		t.Fatal("→ did not close the panel")
+	}
+	// On a heading, → does nothing.
+	d.queue, d.selected = nil, "group:Working"
+	d.track()
+	if press(d, "right"); d.selected != "group:Working" || d.peek.open || d.peekNext().kind != "" {
+		t.Fatalf("→ on %q opened the panel", d.selected)
+	}
+}
+
+func TestPeekLines(t *testing.T) {
+	for _, tc := range []struct {
+		text    string
+		blocked bool
+		want    []string
+	}{
+		// Pi's editor, between the bottom two rules, and its footer go, and
+		// so do the blank lines above them.
+		{"one\ntwo\n\n\x1b[38;5;240m────\x1b[39m\n> typed\n\x1b[38;5;240m────\x1b[39m\n~/repo\n0.0%", false, []string{"one", "two"}},
+		// Blocked, the question in the editor's place stays.
+		{"one\n────\n Allow?\n → Yes\n────\n~/repo", true, []string{"one", "────", " Allow?", " → Yes"}},
+		// Without both rules, nothing is cut; trailing blank lines go, even
+		// with colours, and other escape sequences, as hyperlinks.
+		{"one\n────\ntwo\n  \n\x1b[31m \x1b[m\n", false, []string{"one", "────", "two"}},
+		{"\x1b[2Ksee \x1b]8;;file:///a.go\x1b\\a.go\x1b]8;;\x1b\\ and \x1b]8;;x\abell\x1b]8;;\a\x07!", false, []string{"see a.go and bell!"}},
+		{"\x1b[1mbold\x1b[m", false, []string{"\x1b[1mbold\x1b[m"}},
+		{"", false, []string{}},
+	} {
+		if got := peekLines(tc.text, tc.blocked); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("peekLines(%q, %v) = %q, want %q", tc.text, tc.blocked, got, tc.want)
+		}
+	}
+}
+
+func TestPeekLine(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		width int
+		want  string
+	}{
+		// Each line ends in a reset; one that fits is whole.
+		{"\x1b[31mred\x1b[m", 10, "\x1b[31mred\x1b[m\x1b[m"},
+		{"plain", 5, "plain\x1b[m"},
+		// Cut by the columns it takes, ending in …, never through a sequence.
+		{"\x1b[1mhello world\x1b[m", 8, "\x1b[1mhello w…\x1b[m"},
+		{"日本語", 5, "日本…\x1b[m"},
+		{"ab\x1b[38;5;167mcd\x1b[m", 3, "ab\x1b[38;5;167m…\x1b[m"},
+		{"anything", 0, ""},
+	} {
+		if got := peekLine(tc.line, tc.width); got != tc.want {
+			t.Errorf("peekLine(%q, %d) = %q, want %q", tc.line, tc.width, got, tc.want)
+		}
+		if w := textWidth(peekLine(tc.line, tc.width)); w > tc.width {
+			t.Errorf("peekLine(%q, %d) is %d wide", tc.line, tc.width, w)
+		}
+	}
+}

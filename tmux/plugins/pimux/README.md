@@ -205,6 +205,21 @@ it stays while Pi stops and starts there. Pins are kept in
 and a pin goes once its workspace has gone, as the dashboard starts and as it
 refreshes.
 
+**→** on an empty input peeks at the selected agent without switching to it;
+→ again, or Esc, closes the peek. A panel takes the lower half of the list's
+room, at least 6 lines, under a dim rule naming the agent and its window and
+pane, e.g. `── fix-auth · 1.0 ──`. The list scrolls in the rest, ↑/↓ still
+select, and the panel follows the selected row; on a heading it keeps the
+agent it showed, and → there does nothing. It shows the bottom of the
+agent's pane, as `tmux capture-pane -e` gives it, colours kept, but without
+Pi's editor and footer below its bottom two rules (while Pi is blocked, the
+question in the editor's place stays) or trailing blank lines. A line wider
+than the panel is cut with `…`. The pane is captured in the background, at
+once, then every half second while the panel is open and a client shows the
+dashboard, and never otherwise. A row without an agent's pane says why in one
+dim line, e.g. `not running · enter resumes` or `queued`. With text typed, →
+does nothing, and Esc closes the panel before anything else it does.
+
 The keys are the popup's, with these differences:
 
 - The input describes a task for a new session, as in `claude agents`. Enter

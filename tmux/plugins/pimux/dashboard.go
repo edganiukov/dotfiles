@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The dashboard (plain pimux) is a persistent agents view in its own tmux
@@ -149,6 +151,7 @@ type effect struct {
 	paths, fresh        []string    // details: workspaces to look at, main checkouts not to; rows: pinned workspaces
 	name                string      // what a queued action acts on, as the list named it then
 	log                 *transcript // a queued action's output
+	count               int         // peek: lines of history to capture
 }
 
 func (e effect) queued() bool {
@@ -247,6 +250,10 @@ type (
 		text string // the task the editor saved, or as it was
 		err  error  // the editor did not start
 	}
+	peekResult struct {
+		pane, text string // what capture-pane printed
+		err        error
+	}
 )
 
 type dashboard struct {
@@ -288,6 +295,23 @@ type dashboard struct {
 	pulls     map[string]pulls   // by main checkout
 	detailing bool               // details are being fetched
 	reload    bool               // ctrl-r: fetch them again now
+
+	peek   peekView
+	hidden bool // no client showed the dashboard at the last discovery that asked
+}
+
+// The peek panel, opened and closed by → on an empty input: the bottom of
+// the selected agent's pane, captured in the background, at once when the
+// selection moves and then every half second while the dashboard shows.
+type peekView struct {
+	open         bool
+	pane         string   // the pane shown, or "" when the row has none
+	title, note  string   // the row's name for the rule, and why it has no pane
+	blocked      bool     // its agent waits on a question
+	lines        []string // its last capture, trimmed
+	err          string   // why the last capture failed
+	due, loading bool     // a capture is wanted, or out
+	height       int      // the panel's lines for the capture, as last drawn
 }
 
 type section struct {
@@ -329,7 +353,8 @@ var dashboardKeys = [][2]string{
 	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
-	{"esc", "clear the input, leave a prompt, or go to the last session"},
+	{"→", "peek at the agent"},
+	{"esc", "close the peek, clear the input, leave a prompt, or go back"},
 	{"ctrl-c", "quit the dashboard"},
 }
 
@@ -772,6 +797,140 @@ func (d *dashboard) finished() []effect {
 	return removals
 }
 
+// What the peek panel shows for a row: its agent's pane, named, or, without
+// one, why not.
+func (d *dashboard) peekOf(r row) (pane, title, note string) {
+	j, busy := d.jobFor(r.ID)
+	switch {
+	case strings.HasPrefix(r.ID, "%"):
+		return r.ID, r.Name + " · " + r.Location, ""
+	case strings.HasPrefix(r.ID, "new:"):
+		return "", "new session", j.label()
+	case busy:
+		return "", r.Name, j.label()
+	case strings.HasPrefix(r.ID, "$"):
+		return "", r.Name, "no agent · enter opens its session"
+	}
+	return "", r.Name, "not running · enter resumes"
+}
+
+// The next capture for the peek panel: at once for a new pane, then again
+// when due, one at a time, and while no client shows the dashboard, only
+// for a key. On a heading, the panel keeps the last row it showed.
+func (d *dashboard) peekNext() effect {
+	p := &d.peek
+	if !p.open {
+		return effect{}
+	}
+	if r, ok := d.current(); ok {
+		pane, title, note := d.peekOf(r)
+		if pane != p.pane {
+			p.pane, p.lines, p.err, p.due = pane, nil, "", true
+		}
+		p.title, p.note, p.blocked = title, note, r.State == wait
+	}
+	if !p.due || p.pane == "" || p.loading || d.hidden {
+		return effect{}
+	}
+	p.due, p.loading = false, true
+	return effect{kind: "peek", target: p.pane, count: cmp.Or(p.height, 20)}
+}
+
+// Every half second while the panel is open, the pane is captured again.
+func (d *dashboard) repeek() { d.peek.due = true }
+
+// What a peek shows of a pane's capture: its lines, with only their SGR
+// escape sequences, without Pi's editor and footer at the bottom, and
+// without trailing blank lines. While Pi is blocked its question is in the
+// editor's place, so only the footer goes.
+func peekLines(text string, blocked bool) []string {
+	lines := strings.Split(text, "\n")
+	plain := make([]string, len(lines))
+	for i, line := range lines {
+		var b, p strings.Builder
+		captured(line, func(seq string) { b.WriteString(seq) }, func(r rune) { b.WriteRune(r); p.WriteRune(r) })
+		lines[i], plain[i] = b.String(), p.String()
+	}
+	if top, bottom := editorRules(plain); top >= 0 && blocked {
+		lines, plain = lines[:bottom], plain[:bottom]
+	} else if top >= 0 {
+		lines, plain = lines[:top], plain[:top]
+	}
+	for len(plain) > 0 && strings.TrimSpace(plain[len(plain)-1]) == "" {
+		lines, plain = lines[:len(lines)-1], plain[:len(plain)-1]
+	}
+	return lines
+}
+
+// A peeked line cut to a width, by the columns it takes, ending in … when
+// it does not fit. Its SGR sequences stay whole, and a reset ends it, so
+// that its colours end with it.
+func peekLine(line string, width int) string {
+	if width < 1 {
+		return ""
+	}
+	total := 0
+	captured(line, func(string) {}, func(r rune) { total += narrow.RuneWidth(r) })
+	limit := width
+	if total > width {
+		limit = width - 1
+	}
+	var b strings.Builder
+	w, full := 0, false
+	captured(line, func(seq string) {
+		if !full {
+			b.WriteString(seq)
+		}
+	}, func(r rune) {
+		full = full || w+narrow.RuneWidth(r) > limit
+		if !full {
+			b.WriteRune(r)
+			w += narrow.RuneWidth(r)
+		}
+	})
+	if total > width {
+		b.WriteString("…")
+	}
+	return b.String() + "\x1b[m"
+}
+
+// Walks a captured line: its SGR sequences, whole, and its printable
+// characters. Other escape sequences, as OSC hyperlinks, and control
+// characters are left out.
+func captured(line string, sgr func(string), char func(rune)) {
+	for i := 0; i < len(line); {
+		switch {
+		case strings.HasPrefix(line[i:], "\x1b["):
+			end := i + 2
+			for end < len(line) && (line[end] < 0x40 || line[end] > 0x7e) {
+				end++
+			}
+			if end < len(line) && line[end] == 'm' {
+				sgr(line[i : end+1])
+			}
+			i = end + 1
+		case strings.HasPrefix(line[i:], "\x1b]"):
+			// Up to BEL or ST.
+			end := len(line)
+			if at := strings.IndexAny(line[i:], "\a"); at >= 0 {
+				end = i + at + 1
+			}
+			if at := strings.Index(line[i:], "\x1b\\"); at >= 0 && i+at+2 < end {
+				end = i + at + 2
+			}
+			i = end
+		case line[i] == '\x1b':
+			i += 2
+		default:
+			r, n := utf8.DecodeRuneInString(line[i:])
+			if !unicode.IsControl(r) {
+				char(r)
+			}
+			i += n
+		}
+	}
+}
+
 // A path with the home directory as ~.
 func tilde(path string) string {
 	if home, err := os.UserHomeDir(); err == nil && within(path, home) {
@@ -831,8 +990,20 @@ func (d *dashboard) update(msg any) effect {
 	defer d.showFailure()
 	switch msg := msg.(type) {
 	case key:
-		d.status, d.notice = "", ""
+		// A key means a client shows the dashboard.
+		d.status, d.notice, d.hidden = "", "", false
 		return d.dispatch(d.key(msg))
+	case peekResult:
+		d.peek.loading = false
+		if !d.peek.open || msg.pane != d.peek.pane {
+			break
+		}
+		d.peek.lines, d.peek.err = nil, ""
+		if msg.err != nil {
+			d.peek.err = "the pane has gone"
+			break
+		}
+		d.peek.lines = peekLines(msg.text, d.peek.blocked)
 	case versionResult:
 		d.version = string(msg)
 	case editResult:
@@ -856,7 +1027,7 @@ func (d *dashboard) update(msg any) effect {
 			d.pulls[main] = p
 		}
 	case rowsResult:
-		d.loading = false
+		d.loading, d.hidden = false, msg.skipped
 		if d.stale {
 			d.stale = false
 			return d.refresh(false)
@@ -1048,8 +1219,16 @@ func (d *dashboard) key(k key) effect {
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
+	case "right":
+		// With text typed, it would move the cursor, if there were one; a
+		// heading has nothing to peek at.
+		if d.input == "" && d.filter == "" && selected {
+			d.peek = peekView{open: !d.peek.open, height: d.peek.height, loading: d.peek.loading, due: true}
+		}
 	case "esc":
 		switch {
+		case d.peek.open:
+			d.peek.open = false
 		case d.help:
 			d.help = false
 		case d.mode != promptMode:
@@ -1208,6 +1387,9 @@ func edit(s string, k key) string {
 // Answers a query; it runs off the UI's event loop, on its own copy of app.
 func (a app) query(e effect) any {
 	switch e.kind {
+	case "peek":
+		text, err := a.output("tmux", "capture-pane", "-p", "-e", "-t", e.target, "-S", fmt.Sprintf("-%d", e.count))
+		return peekResult{e.target, text, err}
 	case "rows":
 		if e.check && !a.dashboardVisible() {
 			return rowsResult{skipped: true}

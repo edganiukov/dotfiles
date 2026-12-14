@@ -2494,6 +2494,42 @@ time.sleep(600)
         self.keys(dashboard, "C-l")
         self.wait_until(lambda: "  no merged workspaces to remove" in self.screen(dashboard), "ctrl-l found more")
 
+    def test_dashboard_peeks_at_an_agent(self):
+        # Two stub agents print known lines; the first draws Pi's editor and
+        # footer below them, which the peek leaves out.
+        for name, extra in (("first", "────\\n typed in the editor\\n────\\n~/footer\\n"), ("second", "")):
+            script = self.root / f"{name}.sh"
+            script.write_text(f'printf "{name} line 1\\n{name} line 2\\n{extra}"; exec sleep 600\n')
+            pane = self.tmux("new-session", "-d", "-s", name, "-c", str(self.root), "-P", "-F", "#{pane_id}",
+                             "sh", str(script))
+            self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        dashboard = self.open_dashboard()
+        self.tmux("resize-window", "-t", dashboard, "-y", "40")
+        self.wait_until(lambda: "❯ ▢ first\n    ▢ second\n" in self.screen(dashboard), "rows did not load")
+        # On a heading, → does nothing.
+        self.keys(dashboard, "Up", "Right", "Down")
+        self.wait_until(lambda: "❯ ▢ first\n" in self.screen(dashboard), "the selection did not come back")
+        self.assertNotIn("── first", self.screen(dashboard))
+        self.keys(dashboard, "Right")
+        self.wait_until(lambda: "── first · 0.0 ─" in self.screen(dashboard)
+                        and "\n  first line 1\n  first line 2\n" in self.screen(dashboard), "→ did not peek")
+        self.assertNotIn("typed in the editor", self.screen(dashboard))
+        self.assertNotIn("~/footer", self.screen(dashboard))
+        # On a heading the panel keeps the agent; on a row it follows, and
+        # Esc closes it.
+        self.keys(dashboard, "Up")
+        self.wait_until(lambda: "  ❯ Idle\n" in self.screen(dashboard), "up did not select the heading")
+        self.assertIn("── first · 0.0 ─", self.screen(dashboard))
+        self.assertIn("\n  first line 1\n  first line 2\n", self.screen(dashboard))
+        self.keys(dashboard, "Down", "Down")
+        self.wait_until(lambda: "── second · 0.0 ─" in self.screen(dashboard)
+                        and "\n  second line 1\n  second line 2\n" in self.screen(dashboard), "↓ did not follow")
+        self.assertNotIn("first line", self.screen(dashboard))
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: "second line" not in self.screen(dashboard), "esc did not close the panel")
+        self.assertIn("❯ ▢ second\n", self.screen(dashboard))
+        self.assertIsNone(self.switched())
+
     def test_dashboard_double_ctrl_d_forces_removal(self):
         pane = self.create_task()
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
