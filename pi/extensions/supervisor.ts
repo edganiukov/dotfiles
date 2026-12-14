@@ -2,10 +2,11 @@
  * Supervisor Extension
  *
  * Every session runs as a supervisor: it talks to the user, uses its own tools
- * for lookups and quick actions, hands coding and long-running work that needs
- * judgment to a worker through `delegate`, and runs plain processes (dev
- * servers, builds, log tails, polling, cron jobs) in the background with
- * `monitor`, whose stdout lines and exit wake it as "monitor-event" messages.
+ * for lookups, quick commands and small edits, hands complicated coding and
+ * long-running work that needs judgment to a worker through `delegate`, and
+ * runs plain processes (dev servers, builds, log tails, polling, cron jobs) in
+ * the background with `monitor`, whose stdout lines and exit wake it as
+ * "monitor-event" messages.
  *
  * A worker is a separate `pi --mode rpc` process with the normal tools and none
  * of this conversation (unless forked). It runs in the background (up to
@@ -20,11 +21,10 @@
  * and reach pi through whichever instance is current (Store.host), never through the
  * stale pi and ctx of the one that started them. Quit, /new, /resume and /fork stop them.
  *
- * /supervisor-settings turns supervisor mode off (plain pi: edit and write
- * instead of delegate and monitor) and picks the supervisor and worker models
- * and thinking levels (~/.pi/agent/supervisor.json). Running workers and
- * monitors show below the editor; alt+w lists them with live transcripts and
- * log tails. `pi --no-supervisor` runs one session as plain pi.
+ * /supervisor-settings turns supervisor mode off (plain pi: no delegate or
+ * monitor) and picks the supervisor and worker models and thinking levels
+ * (~/.pi/agent/supervisor.json). Running workers and monitors show below the
+ * editor; alt+w lists them with live transcripts and log tails. `pi --no-supervisor` runs one session as plain pi.
  */
 
 import { spawn } from "node:child_process";
@@ -77,10 +77,9 @@ import { Type } from "typebox";
 const WORKER_ENV = "PI_SUPERVISOR_WORKER";
 // CLI flag: this session runs as plain pi, whatever the saved setting.
 const NO_SUPERVISOR = "no-supervisor";
-// The supervisor reads and runs quick commands; file edits go through a worker.
-const WORKER_ONLY_TOOLS = ["edit", "write"];
+// The supervisor reads, runs quick commands and makes small edits itself; complicated coding goes to a worker.
 const SUPERVISOR_ONLY_TOOLS = ["delegate", "monitor"];
-const SUPERVISOR_TOOLS = ["read", "bash", "grep", "find", "ls", ...SUPERVISOR_ONLY_TOOLS];
+const SUPERVISOR_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", ...SUPERVISOR_ONLY_TOOLS];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 // Explicit CLI choices win over the saved supervisor defaults.
 const MODEL_FLAGS = ["--model", "--models", "--thinking"];
@@ -114,7 +113,7 @@ const UNATTENDED_ENV = {
 };
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about, and do not commit, push, or change branches or the stash unless the task says so.
-Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. No file dumps or long logs. Aim for 20 lines or fewer.
+Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. Keep verification proportional to the change unless the task says otherwise. No file dumps or long logs. Aim for 20 lines or fewer.
 For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.
 If the conversation contains the supervisor's earlier discussion, treat it as background: your assignment is the latest message.`;
@@ -855,11 +854,12 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	// Supervisor mode trades edit/write for delegate/monitor; off, the session is plain pi.
+	// Supervisor mode adds delegate/monitor to the normal tools; off, the session is plain pi (with edit/write).
 	// Workers and monitors already running keep going either way.
 	function applyMode() {
 		const on = !pi.getFlag(NO_SUPERVISOR) && loadConfig().enabled !== false;
-		const [remove, add] = on ? [WORKER_ONLY_TOOLS, SUPERVISOR_TOOLS] : [SUPERVISOR_ONLY_TOOLS, WORKER_ONLY_TOOLS];
+		const remove: string[] = on ? [] : SUPERVISOR_ONLY_TOOLS;
+		const add = on ? SUPERVISOR_TOOLS : ["edit", "write"];
 		const kept = pi.getActiveTools().filter((name) => !remove.includes(name));
 		pi.setActiveTools([...new Set([...kept, ...add])]);
 	}
@@ -1294,17 +1294,19 @@ export default function (pi: ExtensionAPI) {
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Start a worker agent in the background for coding or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
+			"Start a worker agent in the background for complicated coding or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
 			"With a worker number, send more instructions to that worker instead: steer it while it runs, or resume it once finished (it keeps its context). " +
 			"Returns immediately; the worker's report arrives later as a message. " +
 			"A new worker sees none of this conversation (unless fork is set), so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent for coding or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
+			"Start a background worker agent for complicated coding or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
 		promptGuidelines: [
-			"You are the supervisor in this session: you talk with the user and use your own tools directly for lookups and quick actions; use delegate for coding (editing files, multi-step changes, builds and test runs, debugging) and for long-running work that needs judgment; run plain processes to run or watch with monitor.",
-			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); never edit files with bash, use delegate for that.",
+			"You are the supervisor in this session: you talk with the user and use your own tools directly for lookups, quick commands and small, simple edits (a few lines in one or two files); use delegate for complicated coding (multi-file or multi-step changes, debugging, build and test iterations) and for long-running work that needs judgment; run plain processes to run or watch with monitor.",
+			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); edit files with edit/write, not bash.",
 			"Clarify ambiguous requests with the user before calling delegate; for reviews or verification with delegate, describe what to check, not your conclusion.",
 			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints, and how to verify the result.",
+			"Put what you already know into the delegate task (exact files, functions, line ranges, findings) so the worker doesn't rediscover it.",
+			"Ask delegate workers for verification proportional to the change: a quick check for small or low-risk changes, full end-to-end tests only for risky behaviour.",
 			"After delegate, do not wait, poll or re-delegate: keep talking with the user or end your turn.",
 			"Start several workers (one delegate call each) only for independent parts that touch different files; never let two delegate workers edit the same files.",
 			"When a delegate report arrives, check it cheaply (e.g. git diff --stat or targeted reads of what matters, not whole files) and summarize for the user; call delegate again for fixes or follow-ups.",

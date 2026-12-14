@@ -5,7 +5,7 @@
   "collapseChangelog": true,
   "hideThinkingBlock": true,
   "defaultProvider": "openai",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "claude-opus-5-5",
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
