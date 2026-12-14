@@ -52,15 +52,16 @@ func TestDashboardDetailLine(t *testing.T) {
 		}
 		return b.String()
 	}
-	if got := text(d.detail(r, false)); got != "edit internal/auth/token.go" {
-		t.Fatalf("activity only = %q", got)
+	// Pi's latest action is the row's own, not a detail.
+	if got := d.detail(r, false); got != nil {
+		t.Fatalf("activity only = %+v", got)
 	}
 	d.update(detailsResult{
 		changes: map[string]changes{r.Path: {main: "/repo", branch: "fix", adds: 42, dels: 7, files: 3, ahead: 2}},
 		pulls:   map[string]pulls{"/repo": {branches: map[string]pull{"fix": {123, "OPEN", false, "", "✓"}}}},
 	})
 	notes := d.detail(r, false)
-	if got := text(notes); got != "edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓" {
+	if got := text(notes); got != "+42 −7 · 3 files · 2 ahead · #123 open ✓" {
 		t.Fatalf("detail = %q", got)
 	}
 	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123 open" {
@@ -68,7 +69,7 @@ func TestDashboardDetailLine(t *testing.T) {
 	}
 	// Compact, the files go, ahead is an arrow, and the open state is the colour.
 	notes = d.detail(r, true)
-	if got := text(notes); got != "edit internal/auth/token.go · +42 −7 ↑2 · #123 ✓" {
+	if got := text(notes); got != "+42 −7 ↑2 · #123 ✓" {
 		t.Fatalf("compact detail = %q", got)
 	}
 	if n := notes[len(notes)-2]; n.tone != okTone || n.text != "#123" {

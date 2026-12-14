@@ -308,52 +308,93 @@ func TestDashboardViewDetailsAndLongTasks(t *testing.T) {
 	m := &dashboardModel{d: *loadedDashboard(), width: 140, height: 24}
 	rows := dashboardRows()
 	rows[0].Path, rows[0].Activity = "/repo/.worktrees/fix-auth", "edit internal/auth/token.go"
+	rows[1].Path, rows[1].Activity = "/repo/.worktrees/docs", "bash: go test ./..."
+	rows[2].Path = "/repo/.worktrees/old"
 	m.d.update(rowsResult{rows: rows})
 	m.d.update(detailsResult{
-		changes: map[string]changes{rows[0].Path: {main: "/repo", branch: "fix-auth", adds: 42, dels: 7, files: 3, ahead: 2}},
+		changes: map[string]changes{
+			rows[0].Path: {main: "/repo", branch: "fix-auth", adds: 42, dels: 7, files: 3, ahead: 2},
+			rows[1].Path: {main: "/repo", branch: "docs", adds: 1, files: 1},
+			rows[2].Path: {main: "/repo", branch: "old", ahead: 1}},
 		pulls: map[string]pulls{"/repo": {branches: map[string]pull{
 			"fix-auth": {123, "OPEN", false, "", "✓"}, "old": {3, "MERGED", false, "", ""}}}},
 	})
+	// A line of a width: its left part, then its right part flush with the edge.
+	flush := func(left, right string, width int) string {
+		return left + strings.Repeat(" ", width-textWidth(left)-textWidth(right)) + right
+	}
+	// The column a text starts at in a line.
+	at := func(line, text string) int { return textWidth(line[:max(strings.Index(line, text), 0)]) }
 	styled, plain, _ := viewLines(t, m)
-	// The details follow the title on the row's line, dim but for the pull
-	// request's colours.
+	// The title in its column, Pi's latest action dimmed after it, then the
+	// changes and pull request against the right edge, dim but for the pull
+	// request's colours. Every row's action and details line up.
 	head := "  ❯ ◆ fix-auth 1.0  api" + strings.Repeat(" ", 14) + "4m  "
-	facts := " · +42 −7 · 3 files · 2 ahead · #123 open ✓"
-	if plain[6] != head+"Allow npm test?  edit internal/auth/token.go"+facts || plain[7] != "" ||
+	facts := "+42 −7 · 3 files · 2 ahead · #123 open ✓"
+	if plain[6] != flush(head+"Allow npm test?  edit internal/auth/token.go", facts, 140) || plain[7] != "" ||
 		!strings.Contains(styled[6], "\x1b[38;5;241mAllow npm test?\x1b[m  \x1b[38;5;245medit internal/auth/token.go\x1b[m") ||
 		!strings.Contains(styled[6], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123 open\x1b[m\x1b[38;5;142m ✓\x1b[m") {
 		t.Fatalf("details:\n%s\n%q", strings.Join(plain, "\n"), styled[6])
 	}
-	// Narrower, the details go compact, keeping the pull request's colour;
-	// then the activity and the title shrink to 12 columns; then the details
-	// wrap under the name, compact again and with the activity shrinking only
-	// when needed.
-	compact := " · +42 −7 ↑2 · #123 ✓"
+	if plain[9] != flush("    ✤ docs 2.0      site            40m  "+strings.Repeat(" ", 15)+"  bash: go test ./...", "+1 −0 · 1 file", 140) ||
+		at(plain[9], "bash") != at(plain[6], "edit") {
+		t.Fatalf("a row without a title:\n%s\n%s", plain[6], plain[9])
+	}
+	// Narrower, the action shrinks to 12 columns; then the details go compact,
+	// keeping the pull request's colour, and the action grows again; then the
+	// title column narrows to 12 columns, on every row; then the action and
+	// details wrap under the name, in full if they fit there.
+	compact := "+42 −7 ↑2 · #123 ✓"
 	for _, c := range []struct {
 		width int
 		want  []string
 	}{
-		{128, []string{head + "Allow npm test?  edit internal/auth/token.go" + facts, ""}},
-		{127, []string{head + "Allow npm test?  edit internal/auth/token.go" + compact, ""}},
-		{91, []string{head + "Allow npm test?  edit intern…" + compact, ""}},
-		{88, []string{head + "Allow npm t…  edit intern…" + compact, ""}},
-		{87, []string{head + "Allow npm test?", "      edit internal/auth/token.go" + facts, ""}},
-		{60, []string{head + "Allow npm test?", "      edit internal/auth/token.go" + compact, ""}},
-		{50, []string{head + "Allow np…", "      edit internal/auth/tok…" + compact, ""}},
+		{127, []string{flush(head+"Allow npm test?  edit internal/auth/token.go", facts, 127), ""}},
+		{120, []string{head + "Allow npm test?  edit internal/auth/…  " + facts, ""}},
+		{112, []string{head + "Allow npm test?  edit intern…  " + facts, ""}},
+		{111, []string{flush(head+"Allow npm test?  edit internal/auth/token.go", compact, 111), ""}},
+		{90, []string{head + "Allow npm test?  edit intern…  " + compact, ""}},
+		{88, []string{head + "Allow npm te…  edit intern…  " + compact, ""}},
+		{87, []string{head + "Allow npm t…  edit intern…  " + compact, ""}},
+		{86, []string{head + "Allow npm test?", flush("      edit internal/auth/token.go", facts, 86), ""}},
+		{60, []string{head + "Allow npm test?", "      edit intern…  " + facts, ""}},
+		{50, []string{head + "Allow np…", "      edit internal/auth/toke…  " + compact, ""}},
 	} {
 		m.width = c.width
 		if styled, plain, _ = viewLines(t, m); !reflect.DeepEqual(plain[6:6+len(c.want)], c.want) {
-			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[6:9], "\n"))
+			t.Errorf("at %d columns:\n%s", c.width, strings.Join(plain[6:6+len(c.want)], "\n"))
 		}
-		if c.width == 127 && !strings.Contains(styled[6], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123\x1b[m\x1b[38;5;142m ✓\x1b[m") {
+		if c.width == 111 && !strings.Contains(styled[6], "\x1b[38;5;245m · \x1b[m\x1b[38;5;142m#123\x1b[m\x1b[38;5;142m ✓\x1b[m") {
 			t.Errorf("compact pull request lost its colour: %q", styled[6])
 		}
 	}
-	// A long title or activity stops at 40 columns, however wide the window.
-	rows[0].Title, rows[0].Activity = strings.Repeat("q", 50), "bash: "+strings.Repeat("x", 50)
+	// Rows whose full details would fit go compact with the rest, a row with
+	// no action too.
+	docs := "    ✤ docs 2.0      site            40m  " + strings.Repeat(" ", 15) + "  bash: go test ./..."
+	old := "    ○ old           repo  unmerged   3d"
+	m.width = 111
+	if _, plain, _ = viewLines(t, m); plain[9] != flush(docs, "+1 −0", 111) || plain[12] != flush(old, "↑1 · #3 merged", 111) {
+		t.Fatalf("compact on every row:\n%s", strings.Join(plain[6:14], "\n"))
+	}
+	// The other rows keep their columns when one wraps. A row with no action
+	// needs no title column: its details stay on its line, without narrowing
+	// the titles of the rest.
+	m.width = 86
+	if _, plain, _ = viewLines(t, m); at(plain[10], "bash") != textWidth(head)+15+2 || plain[10] != flush(docs, "+1 −0", 86) ||
+		plain[13] != flush(old, "↑1 · #3 merged", 86) {
+		t.Fatalf("beside a wrapped row:\n%s", strings.Join(plain[6:15], "\n"))
+	}
+	// Second lines share their form too: compact on both, since one needs it.
+	m.width = 56
+	if _, plain, _ = viewLines(t, m); plain[6] != head+"Allow npm test?" || plain[7] != flush("      edit internal/auth/token.go", compact, 56) ||
+		plain[11] != flush("      bash: go test ./...", "+1 −0", 56) || plain[14] != flush(old, "↑1 · #3 merged", 56) {
+		t.Fatalf("narrow:\n%s", strings.Join(plain[6:16], "\n"))
+	}
+	// A long title stops at 40 columns; the action has no cap but the room.
+	rows[0].Title, rows[0].Activity = strings.Repeat("q", 50), "bash: "+strings.Repeat("x", 80)
 	m.d.update(rowsResult{rows: rows})
 	m.width = 200
-	if _, plain, _ = viewLines(t, m); plain[6] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 33)+"…"+facts {
+	if _, plain, _ = viewLines(t, m); plain[6] != head+strings.Repeat("q", 39)+"…  bash: "+strings.Repeat("x", 68)+"…  "+facts {
 		t.Fatalf("long title and activity:\n%s", plain[6])
 	}
 	m.width = 90

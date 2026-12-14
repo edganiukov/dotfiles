@@ -2340,6 +2340,11 @@ time.sleep(600)
         (self.root / "switch.json").unlink()
         return dashboard
 
+    def row(self, pane, start, end, width):
+        """Whether a screen line starts with start and ends with end at the window's right edge."""
+        return any(line.lstrip().startswith(start) and line.endswith(end) and len(line) == width
+                   for line in self.screen(pane).splitlines())
+
     def keys(self, pane, *keys):
         # One at a time: Escape followed at once by another key reads as Alt.
         for key in keys:
@@ -2450,15 +2455,17 @@ time.sleep(600)
              "statusCheckRollup": [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}]}]))
         dashboard = self.open_dashboard()
         # At 80 columns the details go compact; narrower, they take a second
-        # line; wider, they follow the row in full.
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 ↑1 · #7 ✓\n"
-                        in self.screen(dashboard), "details did not go compact")
+        # line; wider, they follow the row in full. The action follows the
+        # row's columns, and the changes and pull request end at the right edge.
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt  ", "  +3 −1 ↑1 · #7 ✓", 80),
+                        "details did not go compact")
         self.tmux("resize-window", "-t", dashboard, "-x", "60")
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n      edit base.txt · +3 −1 ↑1 · #7 ✓\n"
-                        in self.screen(dashboard), "details did not wrap")
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n      edit base.txt  " in self.screen(dashboard)
+                        and self.row(dashboard, "edit base.txt  ", "  +3 −1 ↑1 · #7 ✓", 60), "details did not wrap")
         self.tmux("resize-window", "-t", dashboard, "-x", "120")
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"
-                        in self.screen(dashboard), "details did not follow the row")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt  ",
+                                         "  +3 −1 · 2 files · 1 ahead · #7 open ✓ approved", 120),
+                        "details did not follow the row")
         calls = [json.loads(line) for line in (self.root / "gh.log").read_text().splitlines()]
         self.assertEqual(calls[0], {"args": ["pr", "list", "--state", "all", "--limit", "100", "--json",
                                              "number,headRefName,state,isDraft,reviewDecision,statusCheckRollup"],
@@ -2491,7 +2498,8 @@ time.sleep(600)
         (self.worktree("task") / "README").write_text("tracked\n")
         self.git("add", "README", cwd=self.worktree("task"))
         self.keys(dashboard, "C-r")
-        self.wait_until(lambda: "'quotes'    bash: make test · +1 −0 · 1 file\n" in self.screen(dashboard), "changes did not show")
+        self.wait_until(lambda: self.row(dashboard, "❯ ▢ task 0.0  repo with 'quotes'    bash: make test  ", "  +1 −0 · 1 file", 80),
+                        "changes did not show")
         time.sleep(1)
         self.assertNotIn("#", self.screen(dashboard))
         self.assertIn("? for shortcuts", self.screen(dashboard))

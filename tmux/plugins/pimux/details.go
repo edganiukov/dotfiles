@@ -166,8 +166,8 @@ func rollup(checks []check) string {
 	return result
 }
 
-// A row's details, from what is known, or nothing: in full, or compact for
-// a narrow window. Pi's latest action comes first, for the drawing to shorten.
+// A row's changes and pull request, from what is known, or nothing: in full,
+// or compact for a narrow window. Pi's latest action is the row's own.
 func (d *dashboard) detail(r row, compact bool) []note {
 	var notes []note
 	add := func(parts ...note) {
@@ -175,9 +175,6 @@ func (d *dashboard) detail(r row, compact bool) []note {
 			notes = append(notes, note{detailTone, " · "})
 		}
 		notes = append(notes, parts...)
-	}
-	if r.Activity != "" {
-		add(note{detailTone, r.Activity})
 	}
 	c := d.changes[r.Path]
 	var counts []string

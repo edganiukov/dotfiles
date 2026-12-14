@@ -117,11 +117,14 @@ prompt's keys) below it. Its cursor is drawn as a steady reverse-video cell,
 on the placeholder's first letter while nothing is typed; the terminal's own
 cursor stays hidden, so it does not blink and needs no cursor-style support.
 
-A row's details, dimmed, say what is known about it, leaving out the rest:
+A row uses the window's whole width. After its columns and title come, dimmed,
+Pi's latest action, then the details that are known, against the right edge,
+so that they line up from row to row; what is not known is left out:
 
 ```
   Working
-  ❯ ◌ fix-auth 0.0  repo  12s  edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓
+  ❯ ◌ fix-auth 0.0     repo  12s  Fix the token refresh   edit internal/auth/token.go       +42 −7 · 3 files · 2 ahead · #123 open ✓
+    ◌ refactor-db 0.0  repo  27s  Move the session store  bash: go test ./internal/db/...            +30 −13 · 1 file · #130 draft …
 ```
 
 - Pi's latest action: a tool call (`bash: <command>`, `edit <path>`, or the
@@ -138,15 +141,21 @@ A row's details, dimmed, say what is known about it, leaving out the rest:
   logged out, or outside GitHub there is none, silently. A main checkout's own
   branch shows no pull request.
 
-The title and Pi's latest action stop at 40 columns, with `…`. When a row does
-not fit, its changes and pull request first go compact, as in `+42 −7 ↑2 ·
-#123 ✓`: no files count, commits ahead as `↑`, and an open or draft pull
-request's state and approval shown only by its colour and checks. `merged`,
-`closed` and a red `changes` (for changes requested) stay. Then the action,
-then the title, shrink further, to 12 columns each, while the changes and pull
-request stay whole. Only when even that does not fit do the details move to an
-indented line under the row, in full if they fit there, else compact, cut to
-the width.
+The title stops at 40 columns, with `…`, in a column as wide as the longest,
+so the actions start in the same column on every row. The action takes the
+room between the title and the details, at least two columns clear of each,
+cut with `…`. When a row does not fit, the action shrinks first, to 12
+columns. Then the changes and pull requests go compact, as in `+42 −7 ↑2 ·
+#123 ✓`, on every row at once so that they read alike, and the actions may
+grow back into the room that frees: no files count, commits ahead as `↑`, and
+an open or draft pull request's state and approval shown only by its colour
+and checks. `merged`, `closed` and a red `changes` (for changes requested)
+stay. Then the title column narrows, to 12 columns, for every row; a row with
+no action needs no column, so its details follow its own title, which
+narrows alone. Only when even that does not fit do the action and details
+move to a line under the row's name, laid out the same way: the details
+against the right edge, in full if every such line fits so, else compact,
+and the action cut to the room left.
 
 The keys are the popup's, with these differences:
 
