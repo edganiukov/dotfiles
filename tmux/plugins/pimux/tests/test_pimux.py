@@ -732,8 +732,8 @@ print("task")
         text = self.tmux("list-panes", "-t", target, "-F", "#{pane_id}" + SEP + "#{@pimux_sidebar}")
         return [line.split(SEP)[0] for line in text.splitlines() if line.endswith(SEP + "1")]
 
-    def wait_until(self, predicate, message):
-        for _ in range(150):
+    def wait_until(self, predicate, message, tries=150):
+        for _ in range(tries):
             if predicate():
                 return
             time.sleep(0.02)
@@ -2357,7 +2357,7 @@ time.sleep(600)
         # rows, then the input line and its hint. screen() strips the blank
         # line above the header and its first indent.
         self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"
-                                          "  █▀ █  1 completed\n\n  Completed\n❯ ✤ task 0.0"), screen)
+                                          "  █▀ █  1 completed\n\n\n  Completed\n  ❯ ✤ task 0.0"), screen)
         self.assertTrue(screen.rstrip().endswith("❯ describe a task for a new session · ctrl-n name · / search\n" + "─" * 80 + "\n"
                                                  "  ? for shortcuts"), screen)
         for text in ("Needs input", "Working", "Not running"):
@@ -2382,7 +2382,7 @@ time.sleep(600)
                         "empty list did not say so")
         screen = self.screen(dashboard)
         self.assertIn("█▀ █  nothing running", screen)
-        self.assertIn("  Working\n  Agents at work\n\n  Completed\n  Finished turns wait here for you to review\n", screen)
+        self.assertIn("  Working\n    Agents at work\n\n  Completed\n    Finished turns wait here for you to review\n", screen)
         self.keys(dashboard, "/", "zz")
         self.wait_until(lambda: "No matches" in self.screen(dashboard), "search did not say it matched nothing")
         self.keys(dashboard, "Escape")
@@ -2395,19 +2395,22 @@ time.sleep(600)
         self.wait_until(lambda: "✗ Could not create bad.name" in self.screen(dashboard), "failure did not show")
         self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
         self.keys(dashboard, "Enter", "C-n", "fresh", "Enter")
-        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fresh"], "creation did not switch to it")
         self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fresh"], "cwd": str(self.worktree("fresh"))})
         self.wait_until(lambda: "✓ created fresh" in self.screen(dashboard), "no status line after creation")
         self.assertIn("❯ describe a task for a new session", self.screen(dashboard))
         self.assertFalse((self.root / "naming.json").exists())
+        # The new session waits in the list; the client stays on the dashboard.
+        self.wait_until(lambda: re.search(r"\bfresh( 0\.0)? +repo with 'quotes'", self.screen(dashboard)),
+                        "the new session is not listed")
+        self.assertIsNone(self.switched())
 
     def test_dashboard_names_a_task_and_starts_pi_on_it(self):
         (self.root / "naming-reply").write_text("Fix Login Redirect\n")
         self.git("branch", "fix-login-redirect")  # taken, so the name gets -2
         dashboard = self.open_dashboard()
         self.keys(dashboard, "the login page loops", "Enter")
-        self.wait_until(lambda: "  naming…" in self.screen(dashboard), "naming did not show")
-        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=fix-login-redirect-2"], "creation did not switch to it")
+        self.wait_until(lambda: "naming · the login page loops" in self.screen(dashboard), "naming did not show")
+        self.assertRegex(self.screen(dashboard), r"  Working\n  [❯ ] . naming… +the login page loops\n")
         self.assertEqual(self.wait_for_pi(), {"args": ["--name", "fix-login-redirect-2", "--", "the login page loops"],
                                               "cwd": str(self.worktree("fix-login-redirect-2"))})
         # Pi's default model, in one shot without tools, extensions or context.
@@ -2417,6 +2420,7 @@ time.sleep(600)
                                        "--thinking", "off", "--"])
         self.assertTrue(naming[-1].endswith(" Task: the login page loops"), naming[-1])
         self.wait_until(lambda: "✓ created fix-login-redirect-2" in self.screen(dashboard), "no status line after creation")
+        self.assertIsNone(self.switched())
 
     def test_dashboard_names_a_pasted_task_from_its_words_when_naming_fails(self):
         dashboard = self.open_dashboard()
@@ -2426,8 +2430,7 @@ time.sleep(600)
         self.tmux("paste-buffer", "-p", "-t", dashboard)
         self.wait_until(lambda: "❯ @notes.md first line↵second line" in self.screen(dashboard), "paste did not show")
         self.keys(dashboard, "Enter")
-        self.wait_until(lambda: self.switched() == ["switch-client", "-t", "=notes-md-first-line-second"],
-                        "creation did not switch to it")
+        self.wait_until(lambda: (self.root / "pi.json").exists(), "creation did not start Pi", tries=300)
         self.assertEqual(self.wait_for_pi()["args"], ["--name", "notes-md-first-line-second", "--",
                                                       " @notes.md first line\nsecond line"])
 
@@ -2451,7 +2454,7 @@ time.sleep(600)
         self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 ↑1 · #7 ✓\n"
                         in self.screen(dashboard), "details did not go compact")
         self.tmux("resize-window", "-t", dashboard, "-x", "60")
-        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n    edit base.txt · +3 −1 ↑1 · #7 ✓\n"
+        self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'\n      edit base.txt · +3 −1 ↑1 · #7 ✓\n"
                         in self.screen(dashboard), "details did not wrap")
         self.tmux("resize-window", "-t", dashboard, "-x", "120")
         self.wait_until(lambda: "❯ ▢ task 0.0  repo with 'quotes'    edit base.txt · +3 −1 · 2 files · 1 ahead · #7 open ✓ approved\n"
@@ -2492,6 +2495,76 @@ time.sleep(600)
         time.sleep(1)
         self.assertNotIn("#", self.screen(dashboard))
         self.assertIn("? for shortcuts", self.screen(dashboard))
+
+    def test_dashboard_stays_drawn_while_an_action_runs(self):
+        # A slow setup hook: the action runs in the background, under the list.
+        self.write_hook('echo "installing deps"; while [ ! -e "$1/../go" ]; do sleep 0.1; done\n')
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "C-n", "slow", "Enter")
+        self.wait_until(lambda: "creating slow · installing deps" in self.screen(dashboard), "no progress line")
+        screen = self.screen(dashboard)
+        self.assertTrue(screen.startswith("▀▀█   pimux · all projects · new sessions: git\n"), screen)
+        self.assertRegex(screen, r"  Working\n  [❯ ] [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow +creating…\n")
+        # The dashboard still takes keys: the shortcuts open and close.
+        self.keys(dashboard, "?")
+        self.wait_until(lambda: "ctrl-c  quit the dashboard" in self.screen(dashboard), "shortcuts did not open")
+        self.keys(dashboard, "Escape")
+        # Ctrl-C asks first while an action runs.
+        self.keys(dashboard, "C-c")
+        self.wait_until(lambda: "Quit the dashboard?" in self.screen(dashboard), "ctrl-c did not ask")
+        self.assertIn("  cancels creating slow\n", self.screen(dashboard))
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: "Quit the dashboard?" not in self.screen(dashboard), "escape did not cancel")
+        (self.repo.parent / "go").touch()
+        self.wait_until(lambda: "✓ created slow" in self.screen(dashboard), "creation did not finish")
+        self.assertEqual(self.wait_for_pi()["args"], ["--name", "slow"])
+        self.assertIsNone(self.switched())
+
+    def test_dashboard_queues_tasks_typed_back_to_back(self):
+        (self.root / "naming-reply").write_text("Fix Login Redirect\n")
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "first task", "Enter", "second task", "Enter")
+        # The first is named while the second waits.
+        self.wait_until(lambda: re.search(r"  Working\n  [❯ ] . naming… +first task\n  [❯ ] · queued +second task\n", self.screen(dashboard)),
+                        "the second task did not queue")
+        self.assertIn("naming · first task · +1 queued", self.screen(dashboard))
+        # One at a time, so the second is named after the first exists.
+        self.wait_until(lambda: "✓ created fix-login-redirect-2" in self.screen(dashboard), "the second was not created",
+                        tries=400)
+        sessions = self.tmux("list-sessions", "-F", "#{session_name}").split()
+        self.assertIn("fix-login-redirect", sessions)
+        self.assertIn("fix-login-redirect-2", sessions)
+        self.wait_until(lambda: self.wait_for_pi()["args"] == ["--name", "fix-login-redirect-2", "--", "second task"],
+                        "Pi did not start on the second task")
+        self.assertIsNone(self.switched())
+
+    def test_dashboard_failure_does_not_stop_the_queue(self):
+        self.write_hook('while [ ! -e "$1/../go" ]; do sleep 0.1; done\n')
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "C-n", "first", "Enter")
+        self.wait_until(lambda: "creating first" in self.screen(dashboard), "the first did not start")
+        self.keys(dashboard, "C-n", "bad.name", "Enter", "C-n", "good", "Enter")
+        self.wait_until(lambda: "+2 queued" in self.screen(dashboard), "the others did not queue")
+        (self.repo.parent / "go").touch()
+        # The refused name fails, and the next one is created behind its failure.
+        self.wait_until(lambda: "✗ Could not create bad.name" in self.screen(dashboard), "the failure did not show")
+        self.wait_until(lambda: subprocess.run([TMUX, "-S", self.socket, "has-session", "-t", "=good"],
+                                               capture_output=True).returncode == 0, "the queue stopped at the failure")
+        self.assertIn("  use letters, digits, _ or -, starting with a letter or digit\n", self.screen(dashboard))
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: re.search(r"\bgood( 0\.0)? +repo with 'quotes'", self.screen(dashboard)),
+                        "the new session is not listed")
+        self.assertNotIn("Could not", self.screen(dashboard))
+        self.assertTrue(self.worktree("first").exists())
+
+    def test_dashboard_hooks_get_no_input(self):
+        # Background actions have no stdin and no terminal to open.
+        self.write_hook('if read -r line; then echo "read $line"; else echo eof; fi > stdin\n'
+                        'if (: </dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi >> stdin\n')
+        dashboard = self.open_dashboard()
+        self.keys(dashboard, "C-n", "task", "Enter")
+        self.wait_until(lambda: "✓ created task" in self.screen(dashboard), "creation did not finish")
+        self.assertEqual((self.worktree("task") / "stdin").read_text().split(), ["eof", "no-tty"])
 
     def test_dashboard_stops_after_confirmation(self):
         pane = self.create_task()

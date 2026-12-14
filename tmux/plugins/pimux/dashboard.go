@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -114,7 +115,8 @@ const (
 	noPrompt promptKind = iota
 	stopPrompt
 	removePrompt
-	failure // a failed action, until enter or esc
+	failure    // a failed action, until enter or esc
+	quitPrompt // ctrl-c while actions wait or run
 )
 
 // A key press: a name such as "enter", "esc", "up" or "ctrl+n", and the text
@@ -130,25 +132,84 @@ const (
 	searchMode                  // /: the list's filter
 )
 
-// What the dashboard asks of pimux. Actions (jump, resume, shell, new, stop,
-// remove) run with the terminal handed to them; the rest are queries: rows,
-// scope, ask-stop, ask-remove, last (previous session), switch, autoname
-// and details.
+// What the dashboard asks of pimux. Actions that change sessions or
+// workspaces (resume, shell, new, stop, remove) queue and run one at a time
+// in the background; the rest run at once in the background: jump, and the
+// queries rows, scope, ask-stop, ask-remove, last (previous session),
+// autoname and details.
 type effect struct {
 	kind, target, scope string
 	check               bool   // rows: only if the dashboard is visible
 	prompt              string // new: Pi's first message
 	removal             removal
 	force               bool
-	paths, fresh        []string // details: workspaces to look at, main checkouts not to
+	paths, fresh        []string    // details: workspaces to look at, main checkouts not to
+	name                string      // what a queued action acts on, as the list named it then
+	log                 *transcript // a queued action's output
 }
 
-func (e effect) suspends() bool {
+func (e effect) queued() bool {
 	switch e.kind {
-	case "jump", "resume", "shell", "new", "stop", "remove":
+	case "resume", "shell", "new", "stop", "remove":
 		return true
 	}
 	return false
+}
+
+// An action in the queue. The first runs once it has started; a task's new
+// session is named first.
+type job struct {
+	n                int    // numbers a new session's row
+	action           effect // a task's new session has no target until it is named
+	started, running bool   // running: its naming or its action is out
+}
+
+// The row a job acts on: a new session has its own.
+func (j job) row() string {
+	if j.action.kind == "new" {
+		return fmt.Sprintf("new:%d", j.n)
+	}
+	return j.action.target
+}
+
+// What its row says meanwhile.
+func (j job) label() string {
+	switch {
+	case !j.started:
+		return "queued"
+	case j.action.kind == "new" && j.action.target == "":
+		return "naming…"
+	}
+	verb, _, _ := strings.Cut(actionVerbs[j.action.kind][2], " ")
+	return verb + "…"
+}
+
+// An action's output: kept for its failure, and its latest line shown while
+// it runs.
+type transcript struct {
+	mu   sync.Mutex
+	text []byte
+}
+
+func (t *transcript) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.text = append(t.text, p...)
+	return len(p), nil
+}
+
+func (t *transcript) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.text)
+}
+
+// The line last written; Git rewrites its progress after a carriage return.
+func (t *transcript) last() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	text := bytes.TrimRight(t.text, " \t\r\n")
+	return string(text[bytes.LastIndexAny(text, "\r\n")+1:])
 }
 
 // Query and action results, handed back to the dashboard.
@@ -170,10 +231,10 @@ type (
 		err     error
 	}
 	doneResult struct {
-		action                  effect
-		result                  outcome
-		err                     error
-		output, dir, navigation string
+		action      effect
+		result      outcome
+		err         error
+		output, dir string
 	}
 	nameResult struct{ prompt, name string }
 )
@@ -187,7 +248,8 @@ type dashboard struct {
 	err            error
 	answered       bool // a discovery has finished, so no rows means none
 	loading, stale bool
-	pending        effect // an action waiting for a running discovery
+	queue          []job
+	jobs           int // jobs queued so far, to number them
 
 	input    string // a task, a name, or a prompt's answer
 	mode     inputMode
@@ -197,13 +259,14 @@ type dashboard struct {
 	help     bool
 
 	prompt      promptKind
+	asked       string // the row a stop or removal prompt is about
 	stopping    pane
 	removal     removal
-	failed      []note // what a failure says
-	navigation  string // switch here once a setup warning has been read
-	status      string // what the last action did, until a key or statusUntil
+	failed      []note   // what the failure shown says
+	failures    [][]note // failures waiting to be shown
+	status      string   // what the last action did, until a key or statusUntil
 	statusUntil time.Time
-	naming      int // tasks waiting for a name
+	notice      string // why a key did nothing, until the next key
 
 	changes   map[string]changes // by workspace path
 	pulls     map[string]pulls   // by main checkout
@@ -241,14 +304,15 @@ var dashboardKeys = [][2]string{
 	{"ctrl-c", "quit the dashboard"},
 }
 
-// Each action's verb, for its failure and for the status line after it.
-var actionVerbs = map[string][2]string{
-	"new":    {"create", "created"},
-	"jump":   {"open", "opened"},
-	"resume": {"resume", "resumed"},
-	"shell":  {"open a shell in", "opened a shell in"},
-	"stop":   {"stop", "stopped"},
-	"remove": {"remove", "removed"},
+// Each action's verb, for its failure, the status line after it and the
+// progress line while it runs.
+var actionVerbs = map[string][3]string{
+	"new":    {"create", "created", "creating"},
+	"jump":   {"open", "opened", "opening"},
+	"resume": {"resume", "resumed", "resuming"},
+	"shell":  {"open a shell in", "opened a shell in", "opening a shell in"},
+	"stop":   {"stop", "stopped", "stopping"},
+	"remove": {"remove", "removed", "removing"},
 }
 
 // How dashboard_term.go colours a line above the input.
@@ -297,15 +361,75 @@ func matches(r row, query string) bool {
 	return true
 }
 
-// The rows the filter matches, in rows() order, which is also section order.
+// The rows the filter matches, in section order: a new session's row first
+// under Working, until it is created, then the discovered rows. A row an
+// action waits on or runs on says so in place of its status.
 func (d *dashboard) visible() []row {
-	var rows []row
+	var pending, all []row
+	creating := map[string]bool{}
+	for _, j := range d.queue {
+		if j.action.kind != "new" {
+			continue
+		}
+		name, _, _ := strings.Cut(j.action.target, "@")
+		r := row{ID: j.row(), Rank: 1, State: busy, Name: name, Status: j.label(), Title: j.action.prompt}
+		if name == "" {
+			r.Name, r.Status = r.Status, ""
+		} else if j.started {
+			// Its workspace appears before its session does.
+			creating[name] = true
+		}
+		pending = append(pending, r)
+	}
 	for _, r := range d.rows {
+		if j, ok := d.jobFor(r.ID); ok {
+			r.Status = j.label()
+		}
+		if !creating[r.Name] {
+			all = append(all, r)
+		}
+	}
+	// Discovery sorts its rows by section.
+	at := slices.IndexFunc(all, func(r row) bool { return r.Rank >= 1 })
+	if at < 0 {
+		at = len(all)
+	}
+	all = slices.Insert(all, at, pending...)
+	var rows []row
+	for _, r := range all {
 		if matches(r, d.filter) {
 			rows = append(rows, r)
 		}
 	}
 	return rows
+}
+
+// The job acting on a row, queued or running.
+func (d *dashboard) jobFor(id string) (job, bool) {
+	for _, j := range d.queue {
+		if j.row() == id {
+			return j, true
+		}
+	}
+	return job{}, false
+}
+
+// What the running action does, for the line above the input: its verb and
+// target, and its latest output line, or a task while it is named. Then how
+// many actions wait.
+func (d *dashboard) progress() (title, detail string, waiting int) {
+	waiting = len(d.queue)
+	if waiting == 0 || !d.queue[0].started {
+		return "", "", waiting
+	}
+	j := d.queue[0]
+	if j.action.kind == "new" && j.action.target == "" {
+		return "naming", strings.Join(strings.Fields(j.action.prompt), " "), waiting - 1
+	}
+	if j.action.log != nil {
+		detail = j.action.log.last()
+	}
+	return actionVerbs[j.action.kind][2] + " " + d.label(j.action), detail, waiting - 1
 }
 
 // The headings that have rows. While no agent runs, the first three stay to
@@ -435,10 +559,12 @@ func (d *dashboard) hint() string {
 		return "type " + d.removal.w.Name + " to remove · ctrl-d force · esc cancel"
 	case failure:
 		return "enter/esc back to list"
+	case quitPrompt:
+		return "ctrl-c quit · esc cancel"
 	}
 	switch {
-	case d.naming > 0:
-		return "naming…"
+	case d.notice != "":
+		return d.notice
 	case d.mode == nameMode:
 		return "enter create · esc back to the task"
 	}
@@ -471,6 +597,20 @@ func (d *dashboard) notes() []note {
 		return notes
 	case failure:
 		return d.failed
+	case quitPrompt:
+		var parts []string
+		title, _, waiting := d.progress()
+		if title != "" {
+			parts = append(parts, "cancels "+title)
+		}
+		if waiting > 0 {
+			parts = append(parts, fmt.Sprintf("drops %d queued", waiting))
+		}
+		notes := []note{{titleTone, "Quit the dashboard?"}}
+		if len(parts) > 0 {
+			notes = append(notes, note{detailTone, strings.Join(parts, " · ")})
+		}
+		return notes
 	}
 	return nil
 }
@@ -485,6 +625,9 @@ func tilde(path string) string {
 
 // What an action acts on, as the list names it.
 func (d *dashboard) label(e effect) string {
+	if e.name != "" {
+		return e.name
+	}
 	if e.kind == "new" {
 		name, _, _ := strings.Cut(e.target, "@")
 		return name
@@ -519,15 +662,18 @@ func (d *dashboard) tick(now time.Time) effect {
 	return d.refresh(true)
 }
 
-// Applies a key or a result, and says what to do next.
+// Applies a key or a result, and says what to do next. A failure shows once
+// no prompt is open.
 func (d *dashboard) update(msg any) effect {
+	defer d.showFailure()
 	switch msg := msg.(type) {
 	case key:
-		d.status = ""
-		return d.wait(d.key(msg))
+		d.status, d.notice = "", ""
+		return d.dispatch(d.key(msg))
 	case nameResult:
-		d.naming--
-		return d.wait(effect{kind: "new", target: msg.name, prompt: msg.prompt})
+		if len(d.queue) > 0 {
+			d.queue[0].action.target, d.queue[0].running = msg.name, false
+		}
 	case detailsResult:
 		d.detailing = false
 		if d.changes == nil {
@@ -541,10 +687,6 @@ func (d *dashboard) update(msg any) effect {
 		}
 	case rowsResult:
 		d.loading = false
-		if e := d.pending; e.kind != "" {
-			d.pending, d.stale = effect{}, false
-			return e
-		}
 		if d.stale {
 			d.stale = false
 			return d.refresh(false)
@@ -573,17 +715,19 @@ func (d *dashboard) update(msg any) effect {
 			d.fail(effect{kind: kind, target: msg.target}, msg.err, "")
 			return effect{}
 		}
+		d.holdFailure()
 		d.open(msg.kind)
-		d.stopping, d.removal = msg.pane, msg.removal
+		d.asked, d.stopping, d.removal = msg.target, msg.pane, msg.removal
 	case doneResult:
 		if msg.dir != "" {
 			d.a.dir = msg.dir
 		}
+		if msg.action.queued() && len(d.queue) > 0 {
+			d.queue = d.queue[1:]
+			d.track()
+		}
 		if msg.err != nil || msg.result == closeWithWarning {
 			d.fail(msg.action, msg.err, msg.output)
-			if msg.err == nil {
-				d.navigation = msg.navigation
-			}
 		} else {
 			d.status = "✓ " + actionVerbs[msg.action.kind][1] + " " + d.label(msg.action)
 			d.statusUntil = time.Now().Add(4 * time.Second)
@@ -593,12 +737,51 @@ func (d *dashboard) update(msg any) effect {
 	return effect{}
 }
 
-// Discovery reconciles locks, so an action waits for a running one to finish.
-func (d *dashboard) wait(e effect) effect {
-	if e.suspends() && d.loading {
-		d.pending, e = e, effect{}
+// Queues an action; anything else goes at once.
+func (d *dashboard) dispatch(e effect) effect {
+	if !e.queued() {
+		return e
 	}
-	return e
+	// Its row may go while it runs.
+	if e.kind != "new" {
+		e.name = d.label(e)
+	}
+	d.jobs++
+	d.queue = append(d.queue, job{n: d.jobs, action: e})
+	return effect{}
+}
+
+// Starts the queue's first job unless it runs: a task is named first, then
+// the action waits for a running discovery, which reconciles locks.
+func (d *dashboard) next() effect {
+	if len(d.queue) == 0 || d.queue[0].running {
+		return effect{}
+	}
+	j := &d.queue[0]
+	if j.action.kind == "new" && j.action.target == "" {
+		j.started, j.running = true, true
+		return effect{kind: "autoname", target: j.action.prompt}
+	}
+	if d.loading {
+		return effect{}
+	}
+	j.started, j.running, j.action.log = true, true, &transcript{}
+	return j.action
+}
+
+// Shows the next failure once no prompt is open; the input waits behind it.
+func (d *dashboard) showFailure() {
+	if d.prompt == noPrompt && len(d.failures) > 0 {
+		d.failed, d.failures = d.failures[0], d.failures[1:]
+		d.prompt, d.help = failure, false
+	}
+}
+
+// Puts the failure shown back first in line, for a prompt to take its place.
+func (d *dashboard) holdFailure() {
+	if d.prompt == failure {
+		d.failures = append([][]note{d.failed}, d.failures...)
+	}
 }
 
 func (d *dashboard) open(kind promptKind) {
@@ -608,7 +791,6 @@ func (d *dashboard) open(kind promptKind) {
 // Says what failed and why, or for a warning its own words, then the end of
 // the action's output.
 func (d *dashboard) fail(e effect, err error, output string) {
-	d.open(failure)
 	title, message := note{failTone, "✗ Could not " + actionVerbs[e.kind][0] + " " + d.label(e)}, ""
 	if err != nil {
 		message = err.Error()
@@ -627,23 +809,26 @@ func (d *dashboard) fail(e effect, err error, output string) {
 			tail = append(tail, note{detailTone, line})
 		}
 	}
-	d.failed = append([]note{title, {plainTone, message}}, tail[max(len(tail)-4, 0):]...)
+	d.failures = append(d.failures, append([]note{title, {plainTone, message}}, tail[max(len(tail)-4, 0):]...))
 }
 
 func (d *dashboard) key(k key) effect {
-	if k.name == "ctrl+c" {
+	// With actions waiting or running, ctrl-c asks first: quitting cancels
+	// the running one and drops the rest.
+	if k.name == "ctrl+c" && (len(d.queue) == 0 || d.prompt == quitPrompt) {
 		return effect{kind: "quit"}
+	}
+	if k.name == "ctrl+c" {
+		d.holdFailure()
+		d.open(quitPrompt)
+		return effect{}
 	}
 	switch d.prompt {
 	case noPrompt:
 		return d.listKey(k)
 	case failure:
 		if k.name == "enter" || k.name == "esc" {
-			d.open(noPrompt)
-			if target := d.navigation; target != "" {
-				d.navigation = ""
-				return effect{kind: "switch", target: target}
-			}
+			d.prompt = noPrompt
 		}
 		return effect{}
 	}
@@ -653,7 +838,7 @@ func (d *dashboard) key(k key) effect {
 	case "ctrl+d":
 		if d.prompt == removePrompt {
 			d.open(noPrompt)
-			return effect{kind: "remove", removal: d.removal, force: true}
+			return effect{kind: "remove", target: d.asked, removal: d.removal, force: true}
 		}
 	case "enter":
 		kind, input := d.prompt, d.input
@@ -662,7 +847,7 @@ func (d *dashboard) key(k key) effect {
 		case kind == stopPrompt && (input == "y" || input == "Y"):
 			return effect{kind: "stop", target: d.stopping.ID}
 		case kind == removePrompt && input == d.removal.w.Name:
-			return effect{kind: "remove", removal: d.removal}
+			return effect{kind: "remove", target: d.asked, removal: d.removal}
 		}
 	default:
 		d.input = edit(d.input, k)
@@ -696,15 +881,18 @@ func (d *dashboard) listKey(k key) effect {
 			d.setMode(promptMode)
 			return effect{kind: "new", target: name}
 		case d.mode == promptMode && strings.TrimSpace(d.input) != "":
-			// It is named in the background, then created.
+			// It is named in the queue, then created.
 			task := d.input
 			d.input = ""
-			d.naming++
-			return effect{kind: "autoname", target: task}
+			return effect{kind: "new", prompt: task}
 		}
 		fallthrough
 	case "ctrl+o", "ctrl+x", "ctrl+d":
 		if !selected {
+			return effect{}
+		}
+		if j, busy := d.jobFor(r.ID); busy {
+			d.notice = "busy: " + j.label()
 			return effect{}
 		}
 		kind := map[string]string{"ctrl+o": "shell", "ctrl+x": "ask-stop", "ctrl+d": "ask-remove"}[k.name]
@@ -803,19 +991,21 @@ func (a app) query(e effect) any {
 		return a.details(e.paths, e.fresh)
 	case "last":
 		a.lastSession()
-	case "switch":
-		_, _ = a.output("tmux", "switch-client", "-t", e.target)
+	case "jump":
+		return a.perform(e)
 	}
 	return nil
 }
 
-// Runs an action with the terminal handed to it, as the popup does: its
-// output streams to the pane and stderr is kept for the failure screen.
-// Navigation waits until a setup warning has been read.
+// Runs an action in the background, on its own copy of app, with no input:
+// its output goes to its transcript, for the progress line and a failure.
+// The client switches to what it opens, but a new session waits in the
+// list rather than taking the client from the dashboard.
 func (a app) perform(e effect) doneResult {
-	a.clear()
-	var captured bytes.Buffer
-	a.errOut = io.MultiWriter(a.errOut, &captured)
+	if e.log == nil {
+		e.log = &transcript{}
+	}
+	a.out, a.errOut = e.log, e.log
 	a.navigation = ""
 	result, err := backToList, error(nil)
 	switch e.kind {
@@ -828,13 +1018,13 @@ func (a app) perform(e effect) doneResult {
 	default:
 		result, err = a.action(e.kind, e.target)
 	}
-	if err == nil && result != closeWithWarning && a.navigation != "" {
+	if err == nil && a.navigation != "" && e.kind != "new" {
 		err = a.run("tmux", "switch-client", "-t", a.navigation)
 	}
 	if err != nil {
 		fmt.Fprintln(a.errOut, "pimux:", err)
 	}
-	return doneResult{e, result, err, captured.String(), a.dir, a.navigation}
+	return doneResult{e, result, err, e.log.String(), a.dir}
 }
 
 // How Pi's default model is asked to name a session for its task.

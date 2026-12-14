@@ -140,7 +140,21 @@ func (a *app) command(name string, args ...string) *exec.Cmd {
 	// A child may leave inherited pipes open. Cancellation must still allow
 	// the popup to exit and its deferred snapshot cleanup to run.
 	cmd.WaitDelay = time.Second
+	if a.dashboard {
+		// The dashboard keeps its terminal: in a session of their own,
+		// commands cannot open it as /dev/tty.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	}
 	return cmd
+}
+
+// What commands read: the terminal, but in the dashboard, where actions run
+// in the background, nothing, so a command asking for input gets end of file.
+func (a *app) stdin() io.Reader {
+	if a.dashboard {
+		return nil
+	}
+	return os.Stdin
 }
 
 // Queries keep stdout separate from diagnostics. Callers can deliberately
@@ -161,7 +175,7 @@ func (a *app) output(name string, args ...string) (string, error) {
 // Mutating commands stream their output, including Git's progress on stderr.
 func (a *app) run(name string, args ...string) error {
 	cmd := a.command(name, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, a.out, a.errOut
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin(), a.out, a.errOut
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
@@ -1179,7 +1193,7 @@ func (a *app) newClone(name, commit string) (string, error) {
 	cmd := a.command("clove", "-C", a.dir, "new", "--json", "--no-cd", "--no-fetch", "--base", commit,
 		"--", name)
 	var stdout bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, &stdout, a.errOut
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.stdin(), &stdout, a.errOut
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("clove: %w", err)
 	}
@@ -1220,7 +1234,7 @@ func (a *app) addWorktree(w workspace, base, commit, tool string) (outcome, erro
 	hook := filepath.Join(w.Main, ".pi", "worktree-setup")
 	if info, err := os.Stat(hook); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
 		runHook := func(cmd *exec.Cmd) error {
-			cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = w.Path, os.Stdin, a.out, a.errOut
+			cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = w.Path, a.stdin(), a.out, a.errOut
 			cmd.Env = append(cmd.Env, "PWD="+w.Path)
 			return cmd.Run()
 		}

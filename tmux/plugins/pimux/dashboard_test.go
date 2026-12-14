@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -172,15 +173,17 @@ func TestDashboardKeepsSelectionAcrossRefresh(t *testing.T) {
 }
 
 func TestDashboardKeys(t *testing.T) {
+	// Jumps and queries go at once; actions that change sessions or
+	// workspaces queue, keeping the row's name.
 	for _, tc := range []struct {
 		moves []string
 		key   string
 		want  effect
 	}{
 		{nil, "enter", effect{kind: "jump", target: "%1"}},
-		{[]string{"down", "down"}, "enter", effect{kind: "resume", target: "/repo/.worktrees/old"}},
+		{[]string{"down", "down"}, "enter", effect{kind: "resume", target: "/repo/.worktrees/old", name: "old"}},
 		{[]string{"down", "down", "down"}, "enter", effect{kind: "jump", target: "$4"}},
-		{nil, "ctrl+o", effect{kind: "shell", target: "%1"}},
+		{nil, "ctrl+o", effect{kind: "shell", target: "%1", name: "fix-auth"}},
 		{nil, "ctrl+x", effect{kind: "ask-stop", target: "%1"}},
 		{[]string{"down"}, "ctrl+d", effect{kind: "ask-remove", target: "%2"}},
 		{nil, "ctrl+p", effect{kind: "scope"}},
@@ -191,7 +194,11 @@ func TestDashboardKeys(t *testing.T) {
 	} {
 		d := loadedDashboard()
 		press(d, tc.moves...)
-		if got := press(d, tc.key); !reflect.DeepEqual(got, tc.want) {
+		got := press(d, tc.key)
+		if tc.want.queued() && len(d.queue) == 1 && got.kind == "" {
+			got = d.queue[0].action
+		}
+		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%v %s = %+v, want %+v", tc.moves, tc.key, got, tc.want)
 		}
 	}
@@ -205,8 +212,8 @@ func TestDashboardKeys(t *testing.T) {
 	}
 	press(d, "ctrl+n")
 	typeText(d, "fix")
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix"}) {
-		t.Fatalf("a name with no match = %+v", e)
+	if press(d, "enter"); len(d.queue) != 1 || !reflect.DeepEqual(d.queue[0].action, effect{kind: "new", target: "fix"}) {
+		t.Fatalf("a name with no match = %+v", d.queue)
 	}
 }
 
@@ -265,20 +272,25 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 		len(d.visible()) != 4 || d.selected != "%2" {
 		t.Fatalf("task = %q, mode %d, %d rows, selected %q", text, d.mode, len(d.visible()), d.selected)
 	}
-	// Enter names it in the background, then creates it.
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "autoname", target: "fix the login/first\nsecond\nthird"}) ||
-		d.input != "" || d.hint() != "naming…" {
-		t.Fatalf("enter with a task = %+v, hint %q", e, d.hint())
+	// Enter queues it, to be named in the background, then created.
+	task := "fix the login/first\nsecond\nthird"
+	if e := press(d, "enter"); e.kind != "" || d.input != "" || len(d.queue) != 1 ||
+		!reflect.DeepEqual(d.queue[0].action, effect{kind: "new", prompt: task}) {
+		t.Fatalf("enter with a task = %+v, queue %+v", e, d.queue)
 	}
-	if e := d.update(nameResult{"fix the login", "fix-login"}); !reflect.DeepEqual(e, effect{kind: "new", target: "fix-login", prompt: "fix the login"}) ||
-		d.hint() != "? for shortcuts" {
-		t.Fatalf("named = %+v, hint %q", e, d.hint())
+	if e := d.next(); !reflect.DeepEqual(e, effect{kind: "autoname", target: task}) {
+		t.Fatalf("naming = %+v", e)
 	}
 	// A name found during a discovery waits for it, as actions do.
 	d.update(d.refresh(true))
-	if e := d.update(nameResult{"x", "x"}); e.kind != "" || d.pending.kind != "new" {
-		t.Fatalf("named during discovery = %+v", e)
+	if d.update(nameResult{task, "fix-login"}); d.next().kind != "" || d.queue[0].action.target != "fix-login" {
+		t.Fatalf("named during discovery = %+v", d.queue[0])
 	}
+	d.update(rowsResult{rows: dashboardRows()})
+	if e := d.next(); e.kind != "new" || e.target != "fix-login" || e.prompt != task || e.log == nil {
+		t.Fatalf("named = %+v", e)
+	}
+	d.update(doneResult{action: d.queue[0].action})
 	d.update(rowsResult{rows: dashboardRows()})
 	// With nothing typed, or only spaces, enter opens the selected row.
 	typeText(d, "  ")
@@ -295,9 +307,11 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 		t.Fatalf("enter with no name = %+v", e)
 	}
 	typeText(d, "fix@origin/main")
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "new", target: "fix@origin/main"}) || d.mode != promptMode || d.input != "" {
-		t.Fatalf("enter with a name = %+v, mode %d", e, d.mode)
+	if press(d, "enter"); len(d.queue) != 1 || !reflect.DeepEqual(d.queue[0].action, effect{kind: "new", target: "fix@origin/main"}) ||
+		d.mode != promptMode || d.input != "" {
+		t.Fatalf("enter with a name = %+v, mode %d", d.queue, d.mode)
 	}
+	d.queue = nil
 	press(d, "ctrl+n")
 	typeText(d, "x")
 	if e := press(d, "esc"); e.kind != "" || d.mode != promptMode || d.input != "" {
@@ -312,8 +326,8 @@ func TestDashboardTaskNameAndSearch(t *testing.T) {
 	if text, _ := d.inputLine(); text != "/old" || len(d.visible()) != 1 || d.selected != "/repo/.worktrees/old" {
 		t.Fatalf("search %q: %d rows, selected %q", text, len(d.visible()), d.selected)
 	}
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "resume", target: "/repo/.worktrees/old"}) {
-		t.Fatalf("enter in a search = %+v", e)
+	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" || d.queue[0].action.target != "/repo/.worktrees/old" {
+		t.Fatalf("enter in a search = %+v", d.queue)
 	}
 	if e := press(d, "esc"); e.kind != "" || d.mode != promptMode || d.filter != "" || len(d.visible()) != 4 || d.selected != "/repo/.worktrees/old" {
 		t.Fatalf("esc in a search = %+v, mode %d, filter %q", e, d.mode, d.filter)
@@ -394,8 +408,8 @@ func TestDashboardStopPrompt(t *testing.T) {
 	}
 	d.update(askResult{kind: stopPrompt, target: "%1", pane: p})
 	typeText(d, "y")
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "stop", target: "%1"}) {
-		t.Fatalf("confirmed = %+v", e)
+	if press(d, "enter"); len(d.queue) != 1 || !reflect.DeepEqual(d.queue[0].action, effect{kind: "stop", target: "%1", name: "fix-auth"}) {
+		t.Fatalf("confirmed = %+v", d.queue)
 	}
 	// A refused stop shows its error like a failed action.
 	d.update(askResult{kind: stopPrompt, target: "$4", err: errors.New("Pi is not running")})
@@ -438,8 +452,8 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	}
 	d = open(safe)
 	typeText(d, "old")
-	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "remove", removal: safe}) {
-		t.Fatalf("typed name = %+v", e)
+	if press(d, "enter"); len(d.queue) != 1 || !reflect.DeepEqual(d.queue[0].action, effect{kind: "remove", target: w.Path, removal: safe, name: "old"}) {
+		t.Fatalf("typed name = %+v", d.queue)
 	}
 	// Ctrl-D, then Ctrl-D again in the prompt, forces at once.
 	d = loadedDashboard()
@@ -449,8 +463,9 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	}
 	d.update(askResult{kind: removePrompt, target: w.Path, removal: r})
 	typeText(d, "o")
-	if e := press(d, "ctrl+d"); !reflect.DeepEqual(e, effect{kind: "remove", removal: r, force: true}) || d.prompt != noPrompt {
-		t.Fatalf("second ctrl-d = %+v", e)
+	if press(d, "ctrl+d"); len(d.queue) != 1 || d.prompt != noPrompt ||
+		!reflect.DeepEqual(d.queue[0].action, effect{kind: "remove", target: w.Path, removal: r, force: true, name: "old"}) {
+		t.Fatalf("second ctrl-d = %+v", d.queue)
 	}
 	// Ctrl-D in other prompts is not a removal.
 	d.update(askResult{kind: stopPrompt, target: "%1"})
@@ -491,10 +506,10 @@ func TestDashboardActionResults(t *testing.T) {
 	output := "Preparing worktree\rHEAD is now at 1234\nline 2\npimux: excluded .worktrees/\nline 3\nline 4\n" +
 		"fatal: bad\npimux: git: exit status 128\n"
 	d.update(doneResult{action: effect{kind: "new", target: "fix@main"}, result: backToList,
-		err: errors.New("git: exit status 128"), output: output, navigation: "=x"})
+		err: errors.New("git: exit status 128"), output: output})
 	want := []note{{failTone, "✗ Could not create fix"}, {plainTone, "git: exit status 128"},
 		{detailTone, "line 2"}, {detailTone, "line 3"}, {detailTone, "line 4"}, {detailTone, "fatal: bad"}}
-	if d.prompt != failure || !reflect.DeepEqual(d.notes(), want) || d.hint() != "enter/esc back to list" || d.navigation != "" {
+	if d.prompt != failure || !reflect.DeepEqual(d.notes(), want) || d.hint() != "enter/esc back to list" {
 		t.Fatalf("failure = %+v", d.notes())
 	}
 	if e := press(d, "ctrl+n"); e.kind != "" || d.prompt != failure {
@@ -503,16 +518,16 @@ func TestDashboardActionResults(t *testing.T) {
 	if e := press(d, "enter"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("enter after failure = %+v", e)
 	}
-	// A setup warning, in its own words, is read before switching to the new session.
+	// A setup warning shows in its own words; the new session waits in the list.
 	d.update(rowsResult{rows: dashboardRows()})
 	d.update(doneResult{action: effect{kind: "new", target: "fix"}, result: closeWithWarning,
-		output: "hook says hi\npimux: worktree setup hook failed; continuing with /repo/.worktrees/fix\n", navigation: "=fix"})
+		output: "hook says hi\npimux: worktree setup hook failed; continuing with /repo/.worktrees/fix\n"})
 	want = []note{{cautionTone, "⚠ created fix with a warning"}, {plainTone, "worktree setup hook failed; continuing with /repo/.worktrees/fix"},
 		{detailTone, "hook says hi"}}
 	if !reflect.DeepEqual(d.notes(), want) || d.status != "" {
 		t.Fatalf("warning = %+v, status %q", d.notes(), d.status)
 	}
-	if e := press(d, "esc"); !reflect.DeepEqual(e, effect{kind: "switch", target: "=fix"}) || d.prompt != noPrompt {
+	if e := press(d, "esc"); e.kind != "" || d.prompt != noPrompt {
 		t.Fatalf("esc after warning = %+v", e)
 	}
 }
@@ -535,20 +550,25 @@ func TestDashboardRefreshes(t *testing.T) {
 	if e := d.update(rowsResult{skipped: true}); e.kind != "" || d.loading {
 		t.Fatalf("hidden = %+v", e)
 	}
-	// An action waits for a running discovery, which reconciles locks.
+	// An action waits for a running discovery, which reconciles locks; a jump
+	// does not.
 	d.update(d.refresh(false))
 	if e := d.update(rowsResult{rows: dashboardRows()}); e.kind != "" || len(d.rows) != 4 {
 		t.Fatalf("rows = %d", len(d.rows))
 	}
 	d.update(d.refresh(true))
-	if e := press(d, "enter"); e.kind != "" {
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "jump", target: "%1"}) {
+		t.Fatalf("jump during discovery = %+v", e)
+	}
+	press(d, "ctrl+o")
+	if e := d.next(); e.kind != "" || len(d.queue) != 1 {
 		t.Fatalf("action during discovery = %+v", e)
 	}
-	if e := d.update(rowsResult{rows: dashboardRows()}); !reflect.DeepEqual(e, effect{kind: "jump", target: "%1"}) {
-		t.Fatalf("after discovery = %+v", e)
+	if d.update(rowsResult{rows: dashboardRows()}); d.next().kind != "shell" {
+		t.Fatalf("after discovery = %+v", d.queue)
 	}
-	if !(effect{kind: "remove"}).suspends() || (effect{kind: "ask-remove"}).suspends() {
-		t.Fatal("suspends")
+	if !(effect{kind: "remove"}).queued() || (effect{kind: "ask-remove"}).queued() || (effect{kind: "jump"}).queued() {
+		t.Fatal("queued")
 	}
 }
 
@@ -585,5 +605,164 @@ func TestDashboardLineEditing(t *testing.T) {
 		if got := edit(tc.before, tc.k); got != tc.want {
 			t.Errorf("edit(%q, %+v) = %q, want %q", tc.before, tc.k, got, tc.want)
 		}
+	}
+}
+
+func TestDashboardQueue(t *testing.T) {
+	d := loadedDashboard()
+	w := workspace{Path: "/repo/.worktrees/old", Main: "/repo", Name: "old"}
+	// Two tasks typed back to back, then a removal, queue in order: a new
+	// session's row leads Working, and a row an action waits on says so.
+	typeText(d, "fix the login")
+	press(d, "enter")
+	typeText(d, "write the docs")
+	press(d, "enter")
+	d.update(askResult{kind: removePrompt, target: w.Path, removal: removal{w: w}})
+	typeText(d, "old")
+	press(d, "enter")
+	if got := sectionText(d.sections()); got != "Needs input=%1|Working=new:1,new:2|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("sections = %q", got)
+	}
+	status := func(id string) string {
+		for _, r := range d.visible() {
+			if r.ID == id {
+				return r.Name + "|" + r.Status + "|" + r.Title
+			}
+		}
+		return "missing"
+	}
+	if got := status("new:1") + " " + status(w.Path); got != "queued||fix the login old|queued|" {
+		t.Fatalf("queued rows = %q", got)
+	}
+	// One at a time: the first task is named, then created.
+	if e := d.next(); !reflect.DeepEqual(e, effect{kind: "autoname", target: "fix the login"}) || status("new:1") != "naming…||fix the login" {
+		t.Fatalf("naming = %+v, %q", e, status("new:1"))
+	}
+	if e := d.next(); e.kind != "" {
+		t.Fatalf("while naming = %+v", e)
+	}
+	d.update(nameResult{"fix the login", "fix-login"})
+	created := d.next()
+	if created.kind != "new" || created.target != "fix-login" || created.log == nil || d.next().kind != "" ||
+		status("new:1") != "fix-login|creating…|fix the login" {
+		t.Fatalf("creating = %+v, %q", created, status("new:1"))
+	}
+	// The progress line: what runs, its latest output line, and what waits.
+	created.log.Write([]byte("Preparing worktree (new branch 'fix-login')\nUpdating files:  50% (1/2)\rUpdating files: 100% (2/2)\r"))
+	if title, detail, waiting := d.progress(); title != "creating fix-login" || detail != "Updating files: 100% (2/2)" || waiting != 2 {
+		t.Fatalf("progress = %q, %q, %d", title, detail, waiting)
+	}
+	// Its workspace appears before its session: the new session's row stands for it.
+	d.update(d.refresh(true))
+	d.update(rowsResult{rows: append(dashboardRows(), makeRow("/repo/.worktrees/fix-login", "fix-login", "-", "repo", "stopped", "changes", "1s", "", 0))})
+	if got := sectionText(d.sections()); got != "Needs input=%1|Working=new:1,new:2|Completed=%2|Not running=/repo/.worktrees/old,$4" {
+		t.Fatalf("sections while creating = %q", got)
+	}
+	// A failure shows, with the input kept behind it, and the queue goes on.
+	typeText(d, "next task")
+	d.update(doneResult{action: created, err: errors.New("could not create tmux session: fix-login: exit status 1")})
+	if d.prompt != failure || d.notes()[0].text != "✗ Could not create fix-login" || len(d.queue) != 2 {
+		t.Fatalf("first failure = %+v, queue %d", d.notes(), len(d.queue))
+	}
+	if e := d.next(); !reflect.DeepEqual(e, effect{kind: "autoname", target: "write the docs"}) {
+		t.Fatalf("after a failure = %+v", e)
+	}
+	d.update(nameResult{"write the docs", "write-docs"})
+	if e := d.next(); e.kind != "" {
+		t.Fatalf("an action during discovery = %+v", e)
+	}
+	d.update(rowsResult{rows: dashboardRows()})
+	created = d.next()
+	// A second failure waits for the first to be read.
+	d.update(doneResult{action: created, err: errors.New("branch already exists: write-docs")})
+	if d.notes()[0].text != "✗ Could not create fix-login" || len(d.failures) != 1 {
+		t.Fatalf("second failure = %+v", d.notes())
+	}
+	press(d, "x", "enter")
+	if d.prompt != failure || d.notes()[0].text != "✗ Could not create write-docs" {
+		t.Fatalf("after the first = %+v", d.notes())
+	}
+	if press(d, "esc"); d.prompt != noPrompt || d.input != "next task" {
+		t.Fatalf("after both = %d, input %q", d.prompt, d.input)
+	}
+	press(d, "ctrl+u")
+	d.update(rowsResult{rows: dashboardRows()})
+	removing := d.next()
+	if removing.kind != "remove" || removing.target != w.Path || removing.name != "old" || status(w.Path) != "old|removing…|" {
+		t.Fatalf("removal = %+v, %q", removing, status(w.Path))
+	}
+	// Keys on a busy row do nothing, and say so until the next key.
+	d.selected = w.Path
+	for _, name := range []string{"enter", "ctrl+o", "ctrl+x", "ctrl+d"} {
+		if e := press(d, name); e.kind != "" || d.hint() != "busy: removing…" || len(d.queue) != 1 {
+			t.Fatalf("%s on a busy row = %+v, hint %q", name, e, d.hint())
+		}
+	}
+	if press(d, "up"); d.hint() != "? for shortcuts" {
+		t.Fatalf("hint after a key = %q", d.hint())
+	}
+	// Ctrl-C asks first while an action waits or runs; esc keeps the dashboard.
+	want := []note{{titleTone, "Quit the dashboard?"}, {detailTone, "cancels removing old"}}
+	if e := press(d, "ctrl+c"); e.kind != "" || d.prompt != quitPrompt || !reflect.DeepEqual(d.notes(), want) ||
+		d.hint() != "ctrl-c quit · esc cancel" {
+		t.Fatalf("ctrl-c = %+v, %+v", e, d.notes())
+	}
+	if e := press(d, "esc"); e.kind != "" || d.prompt != noPrompt {
+		t.Fatalf("esc = %+v", e)
+	}
+	if e := press(d, "ctrl+c", "ctrl+c"); e.kind != "quit" {
+		t.Fatalf("ctrl-c twice = %+v", e)
+	}
+	d.open(noPrompt)
+	// Once it is done, ctrl-c quits at once.
+	d.update(doneResult{action: removing})
+	if len(d.queue) != 0 || d.status != "✓ removed old" {
+		t.Fatalf("removed = %d, %q", len(d.queue), d.status)
+	}
+	if e := press(d, "ctrl+c"); e.kind != "quit" {
+		t.Fatalf("ctrl-c with nothing queued = %+v", e)
+	}
+}
+
+func TestDashboardQueueKeepsFailuresAndPrompts(t *testing.T) {
+	d := loadedDashboard()
+	press(d, "ctrl+o")
+	d.next()
+	// A failure shown when a prompt opens, or ctrl-c asks, waits behind it.
+	d.update(doneResult{action: effect{kind: "shell", target: "%1"}, err: errors.New("one")})
+	d.update(askResult{kind: stopPrompt, target: "%1", pane: pane{ID: "%1", Session: "fix-auth"}})
+	if d.prompt != stopPrompt || len(d.failures) != 1 {
+		t.Fatalf("prompt over a failure = %d, %d waiting", d.prompt, len(d.failures))
+	}
+	if press(d, "esc"); d.prompt != failure || d.notes()[1].text != "one" {
+		t.Fatalf("after the prompt = %+v", d.notes())
+	}
+	d.dispatch(effect{kind: "shell", target: "%2"})
+	if press(d, "ctrl+c"); d.prompt != quitPrompt {
+		t.Fatalf("ctrl-c over a failure = %d", d.prompt)
+	}
+	if press(d, "esc"); d.prompt != failure || d.notes()[1].text != "one" {
+		t.Fatalf("after ctrl-c = %+v", d.notes())
+	}
+	// A refused stop or removal shows its failure like an action's.
+	press(d, "enter")
+	d.update(askResult{kind: removePrompt, target: "$4", err: errors.New("Pi is not running")})
+	if d.prompt != failure || d.notes()[0].text != "✗ Could not remove shell" {
+		t.Fatalf("refused = %+v", d.notes())
+	}
+}
+
+func TestTranscript(t *testing.T) {
+	var log transcript
+	if log.last() != "" {
+		t.Fatalf("empty = %q", log.last())
+	}
+	fmt.Fprint(&log, "Preparing worktree\nReceiving objects:  45%\rReceiving objects: 100%, done.\n\n")
+	if got := log.last(); got != "Receiving objects: 100%, done." {
+		t.Fatalf("last = %q", got)
+	}
+	fmt.Fprint(&log, "npm ci\n")
+	if got, all := log.last(), log.String(); got != "npm ci" || !strings.HasPrefix(all, "Preparing worktree\n") {
+		t.Fatalf("last = %q, all %q", got, all)
 	}
 }

@@ -102,9 +102,10 @@ dashboard if needed and attaches to it. An unrelated session already named
 
 A header, a line down and indented like the headings, carries Pi's logo, the
 scope, the `@pimux-worktree` tool new sessions use, and the state counts (or
-`nothing running`). Rows sit below it under
-headings: **Needs input** (waiting), **Working** (busy), **Completed** (done),
-**Idle** and **Not running** (stopped workspaces and shell-only sessions).
+`nothing running`), with two blank lines below it. Rows sit under headings,
+two columns further in, with the selected row's `❯` in the heading's column:
+**Needs input** (waiting), **Working** (busy), **Completed** (done), **Idle**
+and **Not running** (stopped workspaces and shell-only sessions).
 Once any agent runs, a heading appears only when it has rows. While none does,
 as in `claude agents`, Needs input, Working and Completed stay, each with a dim
 line saying what lands there, followed by Not running if it has rows. A search
@@ -112,13 +113,15 @@ that matches nothing says `No matches` instead. Each row shows the state
 icon, name and window.pane, project, the cleanup status of a stopped row, the
 age and, dimmed, the question or Pi's own session title, then its details. The
 input line sits at the bottom between two rules, with `? for shortcuts` (or a
-prompt's keys) below it.
+prompt's keys) below it. Its cursor is drawn as a steady reverse-video cell,
+on the placeholder's first letter while nothing is typed; the terminal's own
+cursor stays hidden, so it does not blink and needs no cursor-style support.
 
 A row's details, dimmed, say what is known about it, leaving out the rest:
 
 ```
   Working
-❯ ◌ fix-auth 0.0  repo  12s  edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓
+  ❯ ◌ fix-auth 0.0  repo  12s  edit internal/auth/token.go · +42 −7 · 3 files · 2 ahead · #123 open ✓
 ```
 
 - Pi's latest action: a tool call (`bash: <command>`, `edit <path>`, or the
@@ -148,9 +151,9 @@ the width.
 The keys are the popup's, with these differences:
 
 - The input describes a task for a new session, as in `claude agents`. Enter
-  names the session in the background (`naming…`), then creates it like Ctrl-N
-  and a name in the popup, from `HEAD`, and starts `pi --name <name> -- <task>`
-  so the task is Pi's first message. A task starting with `@` is still text,
+  queues it: it is named (`naming…`), then created like Ctrl-N and a name in
+  the popup, from `HEAD`, and `pi --name <name> -- <task>` starts so the task
+  is Pi's first message. A task starting with `@` is still text,
   not a file. A pasted task keeps its newlines, shown as `↵`.
 - The name comes from Pi's default model, asked once with `pi --print
   --no-session --no-tools --no-extensions --no-skills --no-prompt-templates
@@ -168,9 +171,10 @@ The keys are the popup's, with these differences:
 - `/` on an empty input searches instead (fuzzy, like fzf): the input shows `/`
   and the list narrows as you type. Enter opens the selected match; Esc, or
   Backspace on an empty search, ends the search.
-- Enter, Ctrl-O and creation switch the client to their target, and the
-  dashboard returns to its list. Stop and remove return to it too. Row keys do
-  nothing when no row is selected.
+- Enter and Ctrl-O switch the client to their target once it is open. A new
+  session waits in the list instead, so several tasks can be typed in a row.
+  Row keys do nothing when no row is selected, or on a row with an action
+  queued or running (`busy: removing…` says so below the input).
 - The stop and remove prompts take over the input line, with a short block
   above it: a bold title naming the action and target, a dim line with the path
   (`~` for home) and branch, the reason safe removal is refused in yellow, and
@@ -183,16 +187,40 @@ The keys are the popup's, with these differences:
 - Esc clears a typed task, leaves a name, a search or a prompt; with nothing
   to clear it goes back to the previous session. Ctrl-C quits the dashboard
   and ends its session; its clients move to the most recently used other
-  session rather than detaching.
+  session rather than detaching. With actions queued or running it asks
+  first (`Quit the dashboard?`, Ctrl-C again to quit): quitting cancels the
+  running action as a signal does in the popup, waits for its cleanup, and
+  drops the rest.
 
-Actions run with the dashboard suspended, so their output, Git progress, setup
-hooks and worktrunk prompts use the pane just as in the popup. A failed action
-leaves a block above the input until Enter or Esc: a red title naming what
-failed, the error, and dimmed the last few lines of its output. A setup hook
-warning shows the same way in yellow, and the client switches to the new
-session only then. A successful action leaves a green line such as
-`✓ removed fix-auth` in place of the hint, until a key or for a few seconds.
-The dashboard refreshes every second
+Actions run in the background while the dashboard stays on screen and keeps
+taking keys. Creation, resume, shell, stop and remove queue and run one at a
+time; a jump to a running session is a quick tmux call and goes at once. The
+stop and remove prompts come first, and the safety checks run again when the
+action runs. A new session has its own row under Working until it exists:
+`⠹ naming…` with the start of its task, then `⠹ fix-auth  creating…`. A row
+being stopped or removed turns a spinner and dims, with `stopping…` or
+`removing…`, and anything waiting says `queued`. Above the input a line follows
+the running action and its latest output line, e.g. `⠹ creating fix-auth ·
+Preparing worktree (new branch 'fix-auth') · +1 queued`.
+
+```
+  Working
+  ❯ ⠴ fix-auth    creating…
+    · docs-fix    queued
+
+  ⠴ creating fix-auth · installing deps (npm ci) · +1 queued
+```
+
+Actions get no input: stdin is `/dev/null` and, in a session of their own,
+they cannot open the terminal. A setup hook that reads input gets end of
+file, and a worktrunk approval prompt cannot be answered, so grant worktrunk's
+approvals beforehand (in a shell). A failed action leaves a block above the
+input until Enter or Esc: a red title naming what failed, the error, and
+dimmed the last few lines of its output. A setup hook warning shows the same
+way in yellow. The queue goes on meanwhile, and further failures show one
+after another, each once the last is read; a task being typed waits behind
+them. A successful action leaves a green line such as `✓ removed fix-auth` in
+place of the hint, until a key or for a few seconds. The dashboard refreshes every second
 while a client shows it, and not at all otherwise. It refreshes at once when
 shown again: tmux reports the focus change with `focus-events on`, and
 otherwise it notices within a second. New sessions and Ctrl-P use the main
@@ -257,8 +285,10 @@ npm ci
 A failing hook does not remove the worktree or branch, since the code itself
 is intact; the error stays on screen and the session still opens so you can
 fix it there. Only the main worktree's hook is used, so it cannot be changed by
-whatever `HEAD` happens to be checked out. Hooks retain stdin and stream their
-output; executable text hooks without a shebang still run with Bash.
+whatever `HEAD` happens to be checked out. In the popup, hooks retain stdin and
+stream their output; from the dashboard they get no stdin, and their output
+shows on its progress line and in a failure. Executable text hooks without a
+shebang still run with Bash.
 
 ### Worktree tool
 
@@ -275,7 +305,8 @@ wt switch --create --base <commit> --path <main-repo>/.worktrees/<name> --no-cd 
 
 The workspace keeps pimux's path rather than worktrunk's path template
 (`--path` is experimental in worktrunk). worktrunk runs its own hooks instead
-of `.pi/worktree-setup`, and its approval prompts appear in the popup.
+of `.pi/worktree-setup`, and its approval prompts appear in the popup. The
+dashboard cannot answer them, so approve in a shell first.
 Removal runs `wt remove --foreground --no-delete-branch <name>` then
 `git branch -d`, after the same safety checks as for `git worktree`, including
 the refusal of ignored files.
@@ -528,14 +559,16 @@ acting rather than by a daemon. fzf still owns the popup's and the sidebar's
 selection and prompts, and the TypeScript Pi extension publishes state and
 registers its worktree lifecycle. The dashboard draws its own with plain escape
 sequences, but asks the same questions and runs the same action code as the
-popup. `dashboard.go` holds its state, keys, tmux lifecycle, actions and task
-naming without any terminal library, and `details.go` the rows' details
-and their background Git and `gh` work; `dashboard_term.go` only takes the terminal (raw mode, the
-alternate screen, focus reports and bracketed paste), runs the event loop,
-decodes keys, redraws the lines that changed, and hands the terminal to actions.
+popup. `dashboard.go` holds its state, keys, action queue, tmux lifecycle,
+actions and task naming without any terminal library, and `details.go` the
+rows' details and their background Git and `gh` work; `dashboard_term.go` only
+takes the terminal (raw mode, the alternate screen, focus reports and
+bracketed paste), runs the event loop and actions in the background, decodes
+keys, and redraws the lines that changed, with its spinners and drawn cursor.
 
-Action output streams directly while stderr is copied in memory for the error
-screen. Signal cancellation terminates foreground commands and releases popup
+In the popup, action output streams directly while stderr is copied in memory
+for the error screen; the dashboard keeps an action's output in memory.
+Signal cancellation terminates foreground commands and releases popup
 snapshots, without `tee` processes or temporary error logs.
 
 ## Tests

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"os"
 	"os/signal"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -19,28 +21,43 @@ import (
 )
 
 // The dashboard's terminal layer: raw mode and the alternate screen, the
-// event loop, key decoding, drawing, and handing the terminal to actions.
+// event loop, key decoding, drawing, and running actions in the background.
 // The dashboard itself is in dashboard.go.
 
 func (a *app) runDashboard() error {
 	a.dashboard = true
 	m := &dashboardModel{d: dashboard{a: *a, tool: a.option("@pimux-worktree", "git")}, results: make(chan any)}
+	ctx, cancel := context.WithCancel(a.ctx)
+	m.d.a.ctx = ctx
 	if err := m.take(); err != nil {
+		cancel()
 		return err
 	}
 	defer m.release()
+	// Quitting cancels a running action, as a signal does in the popup, and
+	// lets its cleanup finish before the terminal is given back.
+	defer m.working.Wait()
+	defer cancel()
 	resized := make(chan os.Signal, 1)
 	signal.Notify(resized, syscall.SIGWINCH)
 	defer signal.Stop(resized)
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	spin := time.NewTicker(100 * time.Millisecond)
+	defer spin.Stop()
 	e := m.d.refresh(false)
 	for {
-		if quit, err := m.do(e); quit || err != nil {
-			return err
+		if m.do(e) {
+			return nil
 		}
+		m.do(m.d.next())
 		os.Stdout.WriteString(m.frame())
 		e = effect{}
+		// The spinners turn while actions wait or run.
+		var spinning <-chan time.Time
+		if len(m.d.queue) > 0 {
+			spinning = spin.C
+		}
 		select {
 		case <-a.ctx.Done():
 			return nil
@@ -60,6 +77,8 @@ func (a *app) runDashboard() error {
 			e = m.d.update(result)
 		case now := <-tick.C:
 			e = m.d.tick(now)
+		case <-spinning:
+			m.spin++
 		}
 	}
 }
@@ -68,45 +87,46 @@ type dashboardModel struct {
 	d             dashboard
 	width, height int
 	offset        int // the first list line shown
+	spin          int // the spinners' frame
 
 	raw     *term.State // the terminal's own mode, while the dashboard has it
 	shown   []string    // the lines on screen
-	cursor  [2]int
-	input   chan any // keys, pastes and focus reports
+	input   chan any    // keys, pastes and focus reports
 	stop    chan struct{}
 	results chan any
+	working sync.WaitGroup // the running action
 }
 
-// Queries run in the background on a copy of the app; actions get the
-// terminal. It reports whether to quit.
-func (m *dashboardModel) do(e effect) (bool, error) {
+// Actions and queries run in the background on a copy of the app, and
+// hand back their results. It reports whether to quit.
+func (m *dashboardModel) do(e effect) bool {
 	a := m.d.a
 	switch {
 	case e.kind == "quit":
-		return true, nil
-	case e.suspends():
-		// The action uses the process's own stdio, as in the popup.
-		m.release()
-		result := a.perform(e)
-		if err := m.take(); err != nil {
-			return true, err
-		}
-		return m.do(m.d.update(result))
+		return true
+	case e.queued():
+		m.working.Add(1)
+		go func() {
+			result := a.perform(e)
+			m.working.Done()
+			m.results <- result
+		}()
 	case e.kind != "":
 		go func() { m.results <- a.query(e) }()
 	}
-	return false, nil
+	return false
 }
 
-// Takes the terminal: raw mode, the alternate screen with bracketed paste,
-// focus reports and a blinking block cursor, and a reader for its input.
+// Takes the terminal: raw mode, the alternate screen with bracketed paste
+// and focus reports, its cursor hidden for the one drawn on the input line,
+// and a reader for its input.
 func (m *dashboardModel) take() error {
 	raw, err := term.MakeRaw(0)
 	if err != nil {
 		return err
 	}
 	m.raw = raw
-	os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[1 q")
+	os.Stdout.WriteString("\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[?25l")
 	m.resize()
 	m.input, m.stop = make(chan any), make(chan struct{})
 	go readInput(m.input, m.stop)
@@ -121,7 +141,7 @@ func (m *dashboardModel) release() {
 	close(m.stop)
 	for range m.input {
 	}
-	os.Stdout.WriteString("\x1b[0 q\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l")
+	os.Stdout.WriteString("\x1b[?1004l\x1b[?2004l\x1b[?25h\x1b[?1049l")
 	_ = term.Restore(0, m.raw)
 	m.raw = nil
 }
@@ -133,10 +153,10 @@ func (m *dashboardModel) resize() {
 }
 
 // The output that brings the screen up to date. Only changed lines are
-// redrawn, in one synchronized update.
+// redrawn, in one synchronized update, with the terminal's cursor hidden.
 func (m *dashboardModel) frame() string {
-	lines, x, y := m.view()
-	if slices.Equal(lines, m.shown) && m.cursor == [2]int{x, y} {
+	lines := m.view()
+	if slices.Equal(lines, m.shown) {
 		return ""
 	}
 	var b strings.Builder
@@ -146,11 +166,8 @@ func (m *dashboardModel) frame() string {
 			fmt.Fprintf(&b, "\x1b[%d;1H\x1b[m\x1b[2K%s", i+1, line)
 		}
 	}
-	if y >= 0 {
-		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", y+1, x+1)
-	}
 	b.WriteString("\x1b[?2026l")
-	m.shown, m.cursor = lines, [2]int{x, y}
+	m.shown = lines
 	return b.String()
 }
 
@@ -300,7 +317,13 @@ const (
 	cautionStyle style = "38;5;214"
 	okStyle      style = "38;5;142"
 	mergedStyle  style = "38;5;175" // the palette's purple, for a merged pull request
+	cursorStyle  style = "7"        // reverse video, for the input's drawn cursor
 )
+
+// The frames of a busy row's and the progress line's spinner.
+var spinner = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func (m *dashboardModel) spinner() string { return cautionStyle.render(spinner[m.spin%len(spinner)]) }
 
 // The colours of dashboard.go's notes: above the input line and in rows' details.
 var tones = [...]style{titleTone: boldStyle, detailTone: dimStyle, plainTone: plainStyle,
@@ -316,20 +339,36 @@ var logo = func() [2]string {
 	}
 }()
 
-// The screen's lines, and where the cursor goes: y is -1 to hide it.
-func (m *dashboardModel) view() (lines []string, x, y int) {
+// The screen's lines. The terminal's cursor stays hidden, for a steady one
+// drawn in reverse video on the input line: on the ghost text's first
+// character while nothing is typed, and none while a failure shows.
+func (m *dashboardModel) view() []string {
 	if m.width <= 0 || m.height <= 0 {
-		return nil, 0, -1
+		return nil
 	}
 	d := &m.d
-	// The header stands off the screen's edge, in line with the headings.
+	// The header stands off the screen's edge, in line with the headings,
+	// with two blank lines below it.
 	top := []string{
 		"",
 		"  " + logo[0] + "  " + boldStyle.render("pimux") + dimStyle.render(" · "+d.scopeLabel()+" · new sessions: "+d.tool),
 		"  " + logo[1] + "  " + dimStyle.render(d.summary()),
 		"",
+		"",
 	}
 	var bottom []string
+	// The running action, its latest output line and how many wait, above
+	// any prompt.
+	if title, detail, waiting := d.progress(); title != "" {
+		line, tail := m.spinner()+" "+title, ""
+		if waiting > 0 {
+			tail = fmt.Sprintf(" · +%d queued", waiting)
+		}
+		if room := m.width - 2 - textWidth(line) - 3 - textWidth(tail); detail != "" && room > 1 {
+			line += dimStyle.render(" · " + cut(detail, room))
+		}
+		bottom = append(bottom, "  "+line+dimStyle.render(tail))
+	}
 	for _, n := range d.notes() {
 		for _, line := range strings.Split(wrap(n.text, m.width-2), "\n") {
 			bottom = append(bottom, "  "+tones[n.tone].render(line))
@@ -338,19 +377,22 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 	input, ghost := d.inputLine()
 	input = lastPart(input, m.width-3)
 	line := boldStyle.render("❯") + " " + input
-	if ghost != "" {
-		line += dimStyle.render(ghost)
+	switch {
+	case ghost != "":
+		first, size := utf8.DecodeRuneInString(ghost)
+		line += (dimStyle + ";" + cursorStyle).render(string(first)) + dimStyle.render(ghost[size:])
+	case d.prompt != failure:
+		line += cursorStyle.render(" ")
 	}
 	rule := ruleStyle.render(strings.Repeat("─", m.width))
 	bottom = append(bottom, rule, line, rule)
-	cursor := len(bottom) - 2
 	// The shortcuts take the hint's place below the input, as in claude agents.
 	switch {
 	case d.help && d.prompt == noPrompt:
 		for _, k := range dashboardKeys {
 			bottom = append(bottom, "  "+boldStyle.render(fmt.Sprintf("%-7s", k[0]))+" "+dimStyle.render(k[1]))
 		}
-	case d.status != "":
+	case d.status != "" && d.prompt == noPrompt:
 		bottom = append(bottom, "  "+okStyle.render(d.status))
 	default:
 		bottom = append(bottom, "  "+dimStyle.render(d.hint()))
@@ -364,22 +406,18 @@ func (m *dashboardModel) view() (lines []string, x, y int) {
 	off = min(off, max(first-2, 0))
 	off = max(off, last-height+1)
 	m.offset = off
-	lines = append(top, body[min(off, len(body)):min(off+height, len(body))]...)
+	lines := append(top, body[min(off, len(body)):min(off+height, len(body))]...)
 	for len(lines) < len(top)+height {
 		lines = append(lines, "")
 	}
-	cursor += len(lines)
 	lines = append(lines, bottom...)
 	if extra := len(lines) - m.height; extra > 0 {
-		lines, cursor = lines[extra:], cursor-extra
+		lines = lines[extra:]
 	}
 	for i := range lines {
 		lines[i] = clip(lines[i], m.width)
 	}
-	if d.prompt == failure || cursor < 0 {
-		return lines, 0, -1
-	}
-	return lines, min(2+textWidth(input), m.width-1), cursor
+	return lines
 }
 
 // The list under its headings, and the selected row's first and last line.
@@ -400,16 +438,24 @@ func (m *dashboardModel) body() ([]string, int, int) {
 	if text := d.empty(); text != "" {
 		lines = append(lines, "  "+dimStyle.render(text))
 	}
+	// Rows and descriptions sit two columns in from their heading.
 	for _, s := range sections {
 		lines = append(lines, "  "+headingStyle.render(s.title))
 		if s.note != "" {
-			lines = append(lines, "  "+dimStyle.render(s.note))
+			lines = append(lines, "    "+dimStyle.render(s.note))
 		}
 		for _, r := range s.rows {
 			if r.ID == d.selected {
 				first = len(lines)
 			}
-			lines = append(lines, c.render(r, r.ID == d.selected, m.width, d.detail(r, false), d.detail(r, true))...)
+			// An action's row turns a spinner while it runs, a dot while it waits.
+			mark := ""
+			if j, busy := d.jobFor(r.ID); busy && j.started {
+				mark = m.spinner()
+			} else if busy {
+				mark = dimStyle.render("·")
+			}
+			lines = append(lines, c.render(r, r.ID == d.selected, mark, m.width, d.detail(r, false), d.detail(r, true))...)
 			if r.ID == d.selected {
 				last = len(lines) - 1
 			}
@@ -443,12 +489,17 @@ const textMax, textMin = 40, 12
 // A row's columns, its title, then its details: Pi's latest action, its
 // changes and its pull request. To fit, the details go compact, then the
 // action, then the title, shrink; the rest stays whole. When even that does
-// not fit, the details take an indented second line.
-func (c columns) render(r row, selected bool, width int, full, compact []note) []string {
+// not fit, the details take a second line, under the name. A row an action
+// waits on or runs on has the action's mark for its icon, and is dimmed.
+// Rows are nested under their heading, the selected one marked in its column.
+func (c columns) render(r row, selected bool, mark string, width int, full, compact []note) []string {
 	_, icon, _ := stateDisplay(r.State)
-	marker, name, rest := "  ", plainStyle, dimStyle
+	marker, name, rest := "    ", plainStyle, dimStyle
 	if selected {
-		marker, name, rest = boldStyle.render("❯")+" ", headingStyle, plainStyle
+		marker, name, rest = "  "+boldStyle.render("❯")+" ", headingStyle, plainStyle
+	}
+	if mark != "" {
+		icon, name, rest = mark, dimStyle, dimStyle
 	}
 	line := marker + icon + " " + name.render(pad(truncate(rowName(r), c.name), c.name)) +
 		"  " + rest.render(pad(truncate(r.Project, c.project), c.project))
@@ -495,12 +546,12 @@ func (c columns) render(r row, selected bool, width int, full, compact []note) [
 	}
 	// On their own line too, the details go compact before the action shrinks.
 	activityWidth = min(textWidth(r.Activity), textMax)
-	details := full
-	if 4+textWidth(detailed(full, activityWidth)) > width {
+	details, indent := full, strings.Repeat(" ", 6)
+	if len(indent)+textWidth(detailed(full, activityWidth)) > width {
 		details = compact
 	}
-	shrink(4+textWidth(detailed(details, activityWidth))-width, &activityWidth)
-	return []string{line, "    " + detailed(details, activityWidth)}
+	shrink(len(indent)+textWidth(detailed(details, activityWidth))-width, &activityWidth)
+	return []string{line, indent + detailed(details, activityWidth)}
 }
 
 // Narrows widths in turn, none below textMin, to save over columns, and
