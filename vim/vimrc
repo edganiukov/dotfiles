@@ -67,6 +67,9 @@ set shiftround
 set splitright
 set splitbelow
 
+set ttimeout
+set ttimeoutlen=100
+
 set shortmess+=c
 set laststatus=2
 

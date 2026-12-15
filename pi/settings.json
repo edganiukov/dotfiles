@@ -37,6 +37,14 @@
   "radiusIntroShown": true,
   "enabledModels": [
     "anthropic/claude-fable-5-2",
+<<<<<<< Updated upstream
     "anthropic/claude-opus-5-5"
   ]
 }
+=======
+    "anthropic/claude-opus-5-5",
+    "google-vertex/gemini-4-neon"
+  ],
+  "hideThinkingBlock": false
+}
+>>>>>>> Stashed changes
