@@ -8,6 +8,7 @@ etc:
 	sudo install -Dm644 $(CWD)/etc/tlp.d/10-battery.conf /etc/tlp.d/10-battery.conf
 	sudo install -Dm644 $(CWD)/etc/systemd/logind.conf.d/10-lid.conf /etc/systemd/logind.conf.d/10-lid.conf
 	sudo install -Dm644 $(CWD)/etc/systemd/sleep.conf.d/10-suspend-then-hibernate.conf /etc/systemd/sleep.conf.d/10-suspend-then-hibernate.conf
+	sudo install -Dm644 $(CWD)/etc/udev/rules.d/70-studio-display.rules /etc/udev/rules.d/70-studio-display.rules
 	# Turns off Firefox's Nova redesign; the macos target does the same with defaults.
 	sudo install -Dm644 $(CWD)/etc/firefox/policies/policies.json /etc/firefox/policies/policies.json
 

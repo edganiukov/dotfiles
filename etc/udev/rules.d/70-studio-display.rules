@@ -1,0 +1,2 @@
+# Apple Studio Display (1114) / Studio Display XDR (1116): let the seat user control brightness via asdbctl.
+KERNEL=="hidraw*", ATTRS{idVendor}=="05ac", ATTRS{idProduct}=="1114|1116", TAG+="uaccess"
