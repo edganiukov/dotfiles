@@ -806,12 +806,17 @@ func (d *dashboard) notes() []note {
 		if r.stopPane != "" {
 			title = "Stop Pi and remove " + r.w.Name
 		}
-		notes := []note{{titleTone, title}, {detailTone, tilde(r.w.Path) + " · branch " + r.w.Name}}
+		branch := cmp.Or(r.w.Branch, r.w.Name)
+		detail := tilde(r.w.Path) + " · branch " + branch
+		if r.w.keepBranches() {
+			detail += " · all branches kept"
+		}
+		notes := []note{{titleTone, title}, {detailTone, detail}}
 		if r.refused != nil {
 			notes = append(notes, note{cautionTone, "✗ safe removal refused: " + r.refused.Error()})
 		}
 		// A squash merge looks unmerged to Git; the pull request says it is not.
-		if p, ok := d.pulls[r.w.Main].branches[r.w.Name]; ok && p.state == "MERGED" {
+		if p, ok := d.pulls[r.w.Main].branches[branch]; ok && p.state == "MERGED" {
 			notes = append(notes, note{okTone, fmt.Sprintf("✓ PR #%d merged", p.number)})
 		}
 		if len(r.force) > 0 {
@@ -857,7 +862,8 @@ func (d *dashboard) finished() []effect {
 		if r.State != "stopped" || r.ID != r.Path {
 			continue
 		}
-		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Branch}}}
+		w := workspace{Path: r.Path, Main: r.Root, Name: r.Branch, Branch: r.Branch}
+		e := effect{kind: "remove", target: r.ID, removal: removal{w: w}}
 		p, ok := d.pulls[r.Root].branches[r.Branch]
 		switch {
 		case r.Status == "merged":

@@ -41,12 +41,16 @@ empty editor to return to it. The list uses Pi’s session name when available.
 
 **Pressing `Ctrl-D` again forces removal** and can discard local changes and unmerged commits.
 
+If a mounted Clove clone has switched branches, `Ctrl-D` removes only the clone
+after pimux verifies its name and path. Type the clone name to confirm.
+**All branches are kept**, even on forced removal. `Ctrl-L` skips these clones.
+
 When Pi starts in tmux, the extension saves its session name, ID and directory in
 `$XDG_STATE_HOME/pimux/sessions.json` (by default `~/.local/state/pimux/sessions.json`).
 This includes manually started sessions, even outside Git. The dashboard and picker
 track renames on refresh. Enter resumes the recorded Pi session, or uses
 `pi --continue` when no ID is available. Directories outside the managed layout
-and workspaces on a different branch can be resumed but not removed.
+and ordinary worktrees on a different branch can be resumed but not removed.
 
 For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
 

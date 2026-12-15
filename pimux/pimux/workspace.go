@@ -161,9 +161,13 @@ func (w workspace) hasManagedPath() bool {
 	return validName.MatchString(w.Name) && (w.Clone || w.Path == managedPath(w.Main, w.Name))
 }
 
+// After a switch the clone name identifies no branch we can safely delete.
+func (w workspace) keepBranches() bool {
+	return w.Clone && w.Branch != "" && w.Branch != w.Name
+}
+
 // Discovery and resume follow the worktree, not its current branch. Without
 // state, require the original naming convention or a locked local clove clone.
-// Removal still requires the matching branch, checked afresh by workspaceInfo.
 func managedTree(main string, tree worktree, saved workspace) (workspace, bool) {
 	w := workspace{Path: tree.Path, Main: main, Name: filepath.Base(tree.Path), Branch: tree.Branch}
 	if name, ok := cloneName(main, tree); ok {

@@ -258,17 +258,24 @@ func (a *app) workspaceInfo(path string) (workspace, error) {
 		return workspace{}, err
 	}
 	w := workspace{Path: root, Main: main, Name: filepath.Base(root)}
-	if tree, err := a.workspaceLock(w); err == nil {
-		if name, ok := cloneName(main, tree); ok {
-			w.Name, w.Clone = name, true
-		}
+	tree, err := a.workspaceLock(w)
+	if err != nil {
+		return workspace{}, err
+	}
+	w.Branch = tree.Branch
+	if name, ok := cloneName(main, tree); ok {
+		w.Name, w.Clone = name, true
 	}
 	if !w.hasManagedPath() {
 		return workspace{}, fmt.Errorf("not a managed workspace: %s", root)
 	}
-	branch, err := a.git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
-	if err != nil || branch != w.Name {
+	if w.Branch == "" || (!w.Clone && w.Branch != w.Name) {
 		return workspace{}, fmt.Errorf("workspace branch has changed; manage it manually: %s", root)
+	}
+	if w.Clone {
+		if err := a.verifyClone(w); err != nil {
+			return workspace{}, err
+		}
 	}
 	return w, nil
 }
@@ -489,9 +496,8 @@ func (a *app) protectPane(id string, active bool) error {
 	return a.setWorkspaceLock(w, workspaceInUse(w.Path, panes, ""))
 }
 
-// Says in one word why Ctrl-D would refuse this stopped workspace, so the
-// list shows which branches are finished with. It asks the same questions as
-// checkRemovable, in the same order, and "merged" means all of them passed.
+// Only matching branches are candidates for Ctrl-L. A switched clone
+// requires individual confirmation, even when its current branch is merged.
 func (a *app) removability(w workspace, panes []pane) string {
 	if w.Branch != w.Name {
 		return "changed"
@@ -553,6 +559,9 @@ func (a *app) checkWorkspace(w workspace, except, pull string) error {
 	if changes != "" {
 		return fmt.Errorf("workspace has uncommitted, untracked or ignored files")
 	}
+	if w.keepBranches() {
+		return nil
+	}
 	if pull != "" {
 		if tip, err := a.git(w.Main, "rev-parse", "--verify", "--quiet", "refs/heads/"+w.Name); err != nil || tip != pull {
 			return fmt.Errorf("workspace branch has moved since its pull request was merged")
@@ -572,7 +581,11 @@ func (a *app) checkLock(w workspace) error {
 	if err != nil {
 		return err
 	}
-	if tree.Locked && tree.LockReason != a.lockReason() && !w.Clone {
+	if w.Clone {
+		if _, ok := cloneName(w.Main, tree); !ok || tree.Branch != w.Branch {
+			return fmt.Errorf("workspace has changed; select it again")
+		}
+	} else if tree.Locked && tree.LockReason != a.lockReason() {
 		return fmt.Errorf("workspace is locked: %s", tree.LockReason)
 	}
 	return nil
@@ -623,11 +636,14 @@ func (a *app) forceLine(w workspace, target string, state agentState) ([]string,
 	if changes != "" {
 		files = strings.Count(changes, "\n") + 1
 	}
-	unmerged, err := a.git(w.Main, "rev-list", "--count", "HEAD..refs/heads/"+w.Name)
-	if err != nil {
-		return nil, err
+	commits := 0
+	if !w.keepBranches() {
+		unmerged, err := a.git(w.Main, "rev-list", "--count", "HEAD..refs/heads/"+w.Name)
+		if err != nil {
+			return nil, err
+		}
+		commits, _ = strconv.Atoi(unmerged)
 	}
-	commits, _ := strconv.Atoi(unmerged)
 	return forceSummary(strings.HasPrefix(target, "%"), state, others, commits, files), nil
 }
 
@@ -847,7 +863,11 @@ func (a *app) remove(target string) error {
 	if r.stopPane != "" {
 		question = "Stop Pi in " + r.label + ", then remove "
 	}
-	question += r.w.Path + " and branch " + r.w.Name + "?"
+	if r.w.keepBranches() {
+		question += "clone " + r.w.Name + " at " + r.w.Path + "?\nOn branch " + r.w.Branch + "; all branches kept."
+	} else {
+		question += r.w.Path + " and branch " + r.w.Name + "?"
+	}
 	footer := "type the name | ctrl-d force | esc back"
 	if r.refused != nil {
 		question += "\nSafe removal is refused: " + r.refused.Error() + "."
@@ -914,7 +934,7 @@ func (a *app) removeConfirmed(target string, r removal, forced bool) (err error)
 	if err != nil {
 		return err
 	}
-	if w.Path != r.w.Path || w.Main != r.w.Main || w.Name != r.w.Name {
+	if w.Path != r.w.Path || w.Main != r.w.Main || w.Name != r.w.Name || w.Branch != r.w.Branch {
 		return fmt.Errorf("workspace has changed; select it again")
 	}
 	var panes []string
@@ -1049,6 +1069,33 @@ func (a *app) cloveManaged() bool {
 	return err == nil && json.Unmarshal([]byte(text), &check) == nil && check.Managed
 }
 
+// clove rm takes a name, not a path. Verify that mapping both before the
+// prompt and on confirmation. Git, not clove's record, supplies the branch.
+func (a *app) verifyClone(w workspace) error {
+	text, err := a.output("clove", "-C", w.Main, "list", "--fast", "--json")
+	if err != nil {
+		return fmt.Errorf("could not verify clove clone %s: %w", w.Name, err)
+	}
+	var clones []struct {
+		Name, Path string
+		Mounted    bool
+	}
+	if err := json.Unmarshal([]byte(text), &clones); err != nil {
+		return fmt.Errorf("could not read clove list: %w", err)
+	}
+	matches, mounted := 0, false
+	for _, c := range clones {
+		if c.Name == w.Name || c.Path == w.Path {
+			matches++
+			mounted = c.Name == w.Name && c.Path == w.Path && c.Mounted
+		}
+	}
+	if matches != 1 || !mounted {
+		return fmt.Errorf("could not verify a unique mounted clove clone %s at %s", w.Name, w.Path)
+	}
+	return nil
+}
+
 // The base is already a local commit, so clove has nothing to fetch.
 func (a *app) newClone(name, commit string) (string, error) {
 	cmd := a.command("clove", "-C", a.dir, "new", "--json", "--no-cd", "--no-fetch", "--base", commit,
@@ -1120,7 +1167,7 @@ func (a *app) addWorktree(w workspace, base, commit, tool string) (outcome, erro
 // whose pull request was merged, which Git sees as unmerged, goes with -D, its worktree still
 // without force.
 func (a *app) deleteWorkspace(w workspace, force, pulled bool) error {
-	if err := a.removeWorktree(w, force); err != nil {
+	if err := a.removeWorktree(w, force); err != nil || w.keepBranches() {
 		return err
 	}
 	if force || pulled {

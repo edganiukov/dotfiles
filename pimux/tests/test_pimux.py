@@ -155,18 +155,29 @@ if args[:2] == ["hook", "check"]:
     sys.exit(0)
 common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True)
 main = Path(common.strip()).parent
+registry = root / "clove.json"
+clones = json.loads(registry.read_text()) if registry.exists() else []
+if args == ["list", "--fast", "--json"]:
+    print(json.dumps(clones))
+    sys.exit(0)
 name = args[-1]
-path = Path(os.environ.get("CLOVE_ROOT", root / "clones")) / name / main.name
 if args[0] == "new":
+    path = Path(os.environ.get("CLOVE_ROOT", root / "clones")) / name / main.name
     base = args[args.index("--base") + 1]
     subprocess.check_call(["git", "-C", str(main), "worktree", "add", "-q", "-b", name, str(path), base])
     subprocess.check_call(["git", "-C", str(main), "worktree", "lock", "--reason",
                            f"clove clone: remove it with `clove rm {name}` (git can't unmount or delete its disk image)", str(path)])
-    print(json.dumps({"name": name, "path": str(path), "branch": name}))
+    clone = {"name": name, "path": str(path), "branch": name, "mounted": True, "id": "clone-" + name}
+    registry.write_text(json.dumps([*clones, clone]))
+    print(json.dumps(clone))
 elif args[0] == "rm":
+    clone, = [c for c in clones if c["name"] == name]
+    path = clone["path"]
     force = ["--force"] if "--force" in args else []
-    subprocess.check_call(["git", "-C", str(main), "worktree", "unlock", str(path)])
-    subprocess.check_call(["git", "-C", str(main), "worktree", "remove", *force, str(path)])
+    subprocess.check_call(["git", "-C", str(main), "worktree", "unlock", path])
+    subprocess.check_call(["git", "-C", str(main), "worktree", "remove", *force, path])
+    clones.remove(clone)
+    registry.write_text(json.dumps(clones))
 ''')
         self.executable("fzf", '''#!/usr/bin/env python3
 import json, os, sys
@@ -1784,16 +1795,81 @@ sys.exit(130)
         pane, clone = self.switched_clone()
         self.tmux("kill-pane", "-t", pane)
         self.registry.write_text("{}")
+        self.git("branch", "-m", "task", "original")  # No branch named after the clone.
+        calls = self.clove_calls()
         self.assertEqual(self.listed_ids(), [str(clone)])
         self.assertIn("task", self.rows_text()[0])
-        for key in ("", "ctrl-d"):
-            result = self.action("remove", clone, "task", PROMPT_KEY=key)
-            self.assertIn("branch has changed", result.stderr)
+        self.assertIn("changed", self.rows_text()[0])
+        self.assertEqual(self.clove_calls(), calls)
+        result = self.action("remove", clone, "prefix/different-description")  # Not the clone name.
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertIn("Type task to confirm", self.prompts()[-1])
         self.assertIn("locked clove clone:", self.git("worktree", "list", "--porcelain"))
         result = self.run_script("pimux-list.sh", PICK=str(clone))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "task"], "cwd": str(clone)})
         self.assertEqual(self.listed_ids(), [self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")])
+
+    def test_picker_removes_switched_clone_but_keeps_both_unmerged_branches(self):
+        pane, clone = self.switched_clone()
+        self.tmux("kill-pane", "-t", pane)
+        self.commit("one", cwd=clone)
+        self.git("branch", "-f", "task", "prefix/different-description")
+        self.commit("two", cwd=clone)
+        self.git("tag", "prefix/different-description", "main")  # Git may shorten the branch to heads/...
+        refs = self.git("show-ref")
+        result = self.run_script("pimux-list.sh", "task", PICK=str(clone), KEY="ctrl-d", KEY_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(clone.exists())
+        prompt = self.prompts()[-1]
+        self.assertIn("branch prefix/different-description", prompt)
+        self.assertIn("all branches kept", prompt)
+        self.assertIn("Type task to confirm", prompt)
+        self.assertNotIn("and branch task", prompt)
+        self.assertNotIn("unmerged", prompt)
+        check = ["-C", str(self.repo), "list", "--fast", "--json"]
+        self.assertEqual(self.clove_calls()[-3:], [check, check, ["-C", str(self.repo), "rm", "--keep-branch", "--", "task"]])
+        self.assertEqual(self.git("show-ref"), refs)
+        self.assertEqual(self.registered(), {})
+
+    def test_switched_clone_requires_unique_mounted_clove_identity_and_attached_head(self):
+        pane, clone = self.switched_clone()
+        registry = self.root / "clove.json"
+        entry, = json.loads(registry.read_text())
+        prompts = self.prompts()
+        for entries in ([], [dict(entry, mounted=False)], [dict(entry, name="other")],
+                        [dict(entry, path=str(self.root))], [entry, entry], [entry, dict(entry, name="alias")]):
+            with self.subTest(entries=entries):
+                registry.write_text(json.dumps(entries))
+                result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("clove clone", result.stderr.lower())
+        registry.write_text(json.dumps([entry]))
+        self.git("switch", "-q", "--detach", cwd=clone)
+        result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.prompts(), prompts)
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@agent_name"), "pi")
+        self.assertFalse(any("rm" in call for call in self.clove_calls()))
+
+    def test_force_rechecks_switched_clone_and_branch_before_stopping_pi(self):
+        pane, clone = self.switched_clone()
+        for change in (f"git -C {shlex.quote(str(clone))} switch -qc another",
+                       f"git -C {shlex.quote(str(clone))} switch -q task",
+                       'echo "[]" > "$TEST_DIR/clove.json"'):
+            with self.subTest(change=change):
+                self.git("switch", "-q", "prefix/different-description", cwd=clone)
+                self.executable("fzf", f"""#!/bin/sh
+set -e
+{change}
+printf '\\nctrl-d\\n'
+""")
+                calls = len(self.clove_calls())
+                result = self.action("remove", pane)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.clove_calls()[calls:], [["-C", str(self.repo), "list", "--fast", "--json"]] * 2)
+                self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@agent_name"), "pi")
+                self.assertTrue(clone.exists())
 
     def test_worktrunk_creates_and_removes_workspaces(self):
         self.tmux("set-option", "-g", "@pimux-worktree", "worktrunk")
@@ -2904,6 +2980,20 @@ time.sleep(600)
         dashboard = self.open_dashboard()
         self.wait_until(lambda: "    Pinned\n  ❯ ▢ task\n\n    Needs input\n" in self.screen(dashboard), "the pin was lost")
 
+    def test_dashboard_ctrl_l_never_removes_a_clone_switched_after_the_prompt(self):
+        pane, clone = self.switched_clone()
+        self.tmux("kill-pane", "-t", pane)
+        self.git("switch", "-q", "task", cwd=clone)
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "○ task" in self.screen(dashboard), "clone missing")
+        self.keys(dashboard, "C-l")
+        self.wait_until(lambda: "Remove 1 merged: task" in self.screen(dashboard), "ctrl-l did not ask")
+        self.git("switch", "-q", "prefix/different-description", cwd=clone)
+        self.keys(dashboard, "y", "Enter")
+        self.wait_until(lambda: "Could not remove task" in self.screen(dashboard), "switched clone not protected")
+        self.assertTrue(clone.exists())
+        self.assertFalse(any("rm" in call for call in self.clove_calls()))
+
     def test_dashboard_ctrl_l_removes_every_finished_workspace(self):
         now = int(time.time())
         self.stopped_task()  # merged: safe removal takes it
@@ -3124,6 +3214,32 @@ while data := os.read(0, 4096):
         self.assertIn("✓ removed task", self.screen(dashboard))
         self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
         self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").split(), ["origin", "pimux"])
+
+    def test_dashboard_forces_dirty_switched_clone_removal_without_discarding_commits(self):
+        pane, clone = self.switched_clone()
+        self.make_unsafe(clone)
+        refs = self.git("show-ref", "--heads")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        result = self.action("remove", pane, "task")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("files", result.stderr)
+        self.assertTrue((clone / "untracked").exists())
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "◌ task" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "⚠ force:" in self.screen(dashboard), "force line did not appear")
+        prompt = " ".join(self.screen(dashboard).split())
+        self.assertIn("branch prefix/different-description", prompt)
+        self.assertIn("all branches kept", prompt)
+        self.assertIn("stops Pi (busy) · discards 2 changed files", prompt)
+        self.assertNotIn("unmerged", prompt)
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "✓ removed task" in self.screen(dashboard), "clone not removed")
+        self.assertFalse(clone.exists())
+        self.assertNotIn(pane, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.assertEqual(self.clove_calls()[-1], ["-C", str(self.repo), "rm", "--force", "--keep-branch", "--", "task"])
+        self.assertEqual(self.git("show-ref", "--heads"), refs)
 
     def test_dashboard_rapid_double_ctrl_d_forces_only_the_selected_workspace(self):
         pane = self.create_task()

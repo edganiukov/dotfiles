@@ -874,7 +874,7 @@ func TestDashboardCleanUp(t *testing.T) {
 	removal := func(name, pull string) effect {
 		path := "/repo/.worktrees/" + name
 		return effect{kind: "remove", target: path, name: name,
-			removal: removal{w: workspace{Path: path, Main: "/repo", Name: name}, pull: pull}}
+			removal: removal{w: workspace{Path: path, Main: "/repo", Name: name, Branch: name}, pull: pull}}
 	}
 	queued := []effect{d.queue[1].action, d.queue[2].action}
 	if len(d.queue) != 3 || !reflect.DeepEqual(queued, []effect{removal("done", ""), removal("squashed", "squashed-tip")}) {
