@@ -45,14 +45,14 @@ function sessionLabel(ctx: ExtensionContext): string | undefined {
 	return id ? id.slice(0, 8) : undefined;
 }
 
-// A failed lock must be visible without disabling labels, keys or cleanup.
+// A failed save or lock must be visible without disabling labels, keys or cleanup.
 async function publishIdentity(ctx: ExtensionContext, name?: string) {
 	try {
-		await publishName(name, name ? sessionLabel(ctx) : undefined);
+		await publishName(name, name ? sessionLabel(ctx) : undefined, name ? ctx.sessionManager.getSessionId() : undefined);
 	} catch (error) {
 		let reason = error instanceof Error ? error.message.trim() : String(error);
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") reason += "; check PATH and run pimux init";
-		const message = `pimux: could not ${name ? "protect" : "release"} worktree: ${reason}`;
+		const message = `pimux: ${name ? "session startup" : "worktree release"}: ${reason}`;
 		if (ctx.hasUI) ctx.ui.notify(message, "warning");
 		else console.error(message);
 	}

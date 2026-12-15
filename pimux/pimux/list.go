@@ -19,7 +19,7 @@ type row struct {
 	State                                       agentState
 	Name, Location, Project, Status, Age, Title string
 	Path, Activity, Root                        string
-	Session                                     string // tmux name, or the Git branch for a stopped worktree
+	Session, Branch                             string // tmux session and stopped worktree ref, respectively
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.

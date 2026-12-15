@@ -70,6 +70,8 @@ fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         @pimux_binary) echo "$HOME/moved-pimux" ;;
+        @agent_session_id)
+            if [ "$2" = ";" ]; then echo cleared; else echo "$2"; fi >> "$HOME/ids" ;;
         @agent_session)
             if [ "$2" = ";" ]; then echo cleared; else echo "$2"; fi >> "$HOME/labels" ;;
     esac
@@ -88,7 +90,7 @@ import extension from "./pi/index.ts";
 let keys;
 const handlers = {}, warnings = [];
 extension({on: (name, fn) => handlers[name] = fn, events: {on() {}}});
-const ctx = {mode: "tui", hasUI: true, sessionManager: {getSessionName: () => "first\nsecond\x1fthird\0"},
+const ctx = {mode: "tui", hasUI: true, sessionManager: {getSessionId: () => "session-id", getSessionName: () => "first\nsecond\x1fthird\0"},
     ui: {notify: message => warnings.push(message), getEditorText: () => "",
          onTerminalInput(fn) { keys = fn; return () => keys = undefined; }}};
 await handlers.session_start({}, ctx);
@@ -103,4 +105,5 @@ for (const warning of warnings) assert.match(warning, /worktree lock error/);
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual((self.home / "labels").read_text().splitlines(), ["first second third", "cleared"])
+        self.assertEqual((self.home / "ids").read_text().splitlines(), ["session-id", "cleared"])
         self.assertCountEqual((self.home / "calls").read_text().splitlines(), ["protect %3", "back", "release %3"])

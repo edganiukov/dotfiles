@@ -419,7 +419,7 @@ func matches(r row, query string) bool {
 	if r.Status != "" {
 		label = r.Status
 	}
-	text := strings.Join([]string{r.Name, r.Session, r.Location, r.Project, label, r.Age, r.Title}, " ")
+	text := strings.Join([]string{r.Name, r.Session, r.Branch, r.Location, r.Project, label, r.Age, r.Title}, " ")
 	for _, term := range strings.Fields(query) {
 		haystack := text
 		if strings.ToLower(term) == term {
@@ -857,8 +857,8 @@ func (d *dashboard) finished() []effect {
 		if r.State != "stopped" || r.ID != r.Path {
 			continue
 		}
-		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Session}}}
-		p, ok := d.pulls[r.Root].branches[r.Session]
+		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Branch}}}
+		p, ok := d.pulls[r.Root].branches[r.Branch]
 		switch {
 		case r.Status == "merged":
 		case r.Status == "unmerged" && ok && p.state == "MERGED" && p.head != "" && p.head == d.changes[r.Path].tip:

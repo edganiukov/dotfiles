@@ -44,10 +44,13 @@ func TestManagedTree(t *testing.T) {
 		{worktree{Path: main + "/.worktrees/task", Branch: "other"}, false, false},
 		{worktree{Path: clone, Branch: "task", Locked: true, LockReason: lock}, true, true},
 		{worktree{Path: clone, Branch: "other", Locked: true, LockReason: lock}, true, false},
+		{worktree{Path: main + "/.worktrees/task/mono", Branch: "users/other", Locked: true, LockReason: lock}, true, true},
+		{worktree{Path: main + "/.worktrees/task/mono", Branch: "users/other", Locked: true, LockReason: "mine"}, false, false},
+		{worktree{Path: main + "/.worktrees/bad.name/mono", Branch: "users/other", Locked: true, LockReason: lock}, true, false},
 		{worktree{Path: clone, Branch: "task", Locked: true, LockReason: "pimux: /tmp/tmux-1/default"}, false, false},
 		{worktree{Path: "/src/other.clove/task/other", Branch: "task", Locked: true, LockReason: lock}, false, false},
 	} {
-		w, ok := managedTree(main, tc.tree)
+		w, ok := managedTree(main, tc.tree, workspace{})
 		if ok != tc.expected || w.Clone != tc.isClone {
 			t.Errorf("managedTree(%+v) = %+v, %v", tc.tree, w, ok)
 		}
@@ -112,13 +115,13 @@ func TestForceSummary(t *testing.T) {
 }
 
 func TestParsePane(t *testing.T) {
-	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", "", "edit a.go"}, sep))
+	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", "", "edit a.go", "a123"}, sep))
 	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" || p.Workspace != "/repo/.worktrees/task" ||
-		p.Activity != "edit a.go" || p.Native {
+		p.Activity != "edit a.go" || p.PiID != "a123" || p.Native {
 		t.Fatalf("pane = %#v, err = %v", p, err)
 	}
 	// The dashboard's pane is marked @pimux_native.
-	if p, err := parsePane(strings.Join([]string{"%5", "$2", "pimux", "0.0", "/repo", "", "", "", "0", "", "", "1", ""}, sep)); err != nil || !p.Native || p.Pi {
+	if p, err := parsePane(strings.Join([]string{"%5", "$2", "pimux", "0.0", "/repo", "", "", "", "0", "", "", "1", "", ""}, sep)); err != nil || !p.Native || p.Pi {
 		t.Fatalf("dashboard pane = %#v, err = %v", p, err)
 	}
 	p.Title = "Refactor auth"
@@ -303,6 +306,22 @@ func TestRegistryRoundTrip(t *testing.T) {
 		if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
 			t.Fatalf("overwrote bad registry: %q, %v", data, err)
 		}
+	}
+}
+
+func TestRefreshCannotUndoConcurrentStop(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	w := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", PiName: "before"}
+	before := map[string]workspace{w.Path: w}
+	w.PiName = "at stop"
+	if err := updateRegistry([]workspace{w}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileRegistry(before, []workspace{before[w.Path]}, []string{w.Path}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := loadRegistry(); err != nil || saved[w.Path] != w {
+		t.Fatalf("registry = %#v, %v", saved, err)
 	}
 }
 

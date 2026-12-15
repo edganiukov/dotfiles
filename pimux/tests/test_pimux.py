@@ -61,8 +61,10 @@ class AgentsTest(unittest.TestCase):
         # Git looks for repositories no higher than the temporary root, and no
         # GIT_DIR or the like points it elsewhere.
         self.git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        # Git ignores a ceiling equal to its starting directory. Include
+        # the parent too for commands started at self.root (e.g. inside a checkout).
         self.git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                            GIT_CEILING_DIRECTORIES=str(self.root))
+                            GIT_CEILING_DIRECTORIES=os.pathsep.join((str(self.root), str(self.root.parent))))
         # tmux without -S never reaches the user's server either.
         self.env = dict(self.git_env, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
                         TMPDIR=str(self.root), TMUX_TMPDIR=str(self.root), TEST_DIR=str(self.root),
@@ -154,12 +156,12 @@ if args[:2] == ["hook", "check"]:
 common = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True)
 main = Path(common.strip()).parent
 name = args[-1]
-path = root / "clones" / name / main.name
+path = Path(os.environ.get("CLOVE_ROOT", root / "clones")) / name / main.name
 if args[0] == "new":
     base = args[args.index("--base") + 1]
     subprocess.check_call(["git", "-C", str(main), "worktree", "add", "-q", "-b", name, str(path), base])
     subprocess.check_call(["git", "-C", str(main), "worktree", "lock", "--reason",
-                           f"clove clone: remove it with `clove rm {name}`", str(path)])
+                           f"clove clone: remove it with `clove rm {name}` (git can't unmount or delete its disk image)", str(path)])
     print(json.dumps({"name": name, "path": str(path), "branch": name}))
 elif args[0] == "rm":
     force = ["--force"] if "--force" in args else []
@@ -723,6 +725,74 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.assert_git_removal_blocked(self.worktree("task"))
         self.assertEqual(self.listed_ids(), [self.tmux("display-message", "-p", "-t", pane, "#{session_id}")])
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node.js")
+    def test_embedded_extension_saves_manual_pi_on_session_start_without_a_list(self):
+        if subprocess.check_output(["node", "-p", "process.features.typescript"], text=True).strip() not in ("strip", "transform"):
+            self.skipTest("requires Node.js with TypeScript support")
+        result = self.pimux("init")  # extract the binary's extension into the isolated HOME
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pane = self.tmux("new-session", "-d", "-s", "review", "-P", "-F", "#{pane_id}", "-c", str(self.repo), "sleep", "600")
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        script = '''
+import extension from "./.pi/agent/extensions/pimux/index.ts";
+const handlers = {};
+extension({on: (event, fn) => handlers[event] = fn, events: {on() {}}});
+await handlers.session_start({}, {sessionManager: {getSessionName: () => "Main review", getSessionId: () => "pi-main"}});
+'''
+        for attempt in range(2):
+            result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=self.root,
+                                    env=dict(self.env, TMUX_PANE=pane), capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(self.registered(), {str(self.repo): {
+                "path": str(self.repo), "main": str(self.repo), "branch": "main", "manual": True, "name": "", "clone": False,
+                "tmux_name": "review", "tmux_id": session, "pi_name": "Main review", "pi_id": "pi-main"}})
+            if attempt == 0:
+                modified = self.registry.stat().st_mtime_ns
+        self.assertEqual(self.registry.stat().st_mtime_ns, modified)
+        self.assertEqual(self.tmux("show-option", "-qv", "-t", session, "@pimux_workspace"), "")
+        self.tmux("kill-pane", "-t", pane)
+        self.assertEqual(self.listed_ids(), [str(self.repo)])
+        self.assertEqual(self.action("resume", self.repo).returncode, 0)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--session", "pi-main", "--name", "Main review"], "cwd": str(self.repo)})
+
+    def test_protect_outside_git_remembers_only_pi_and_release_keeps_the_session(self):
+        self.assertEqual(self.pimux("protect", "%0").returncode, 0)
+        self.assertEqual(self.registered(), {})  # an ordinary shell
+        pane = self.tmux("new-session", "-d", "-s", "notes", "-P", "-F", "#{pane_id}", "-c", str(self.root), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session_id", "pi-notes")
+        self.assertEqual(self.pimux("protect", pane).returncode, 0)
+        self.assertEqual(self.registered()[str(self.root)]["pi_id"], "pi-notes")
+        self.tmux("set-option", "-pu", "-t", pane, "@agent_name")
+        self.assertEqual(self.pimux("release", pane).returncode, 0)
+        self.assertEqual(self.listed_ids(), [str(self.root)])
+
+    def test_startup_protects_despite_a_broken_registry(self):
+        workspace = self.root / "manual"
+        self.git("worktree", "add", "-qb", "manual", str(workspace))
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(workspace), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text("{broken")
+        result = self.pimux("protect", pane)
+        self.assertIn("sessions.json", result.stderr)
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@pimux_agent_workspace"), str(workspace))
+        self.assert_git_removal_blocked(workspace)
+
+    def test_startup_saves_despite_a_failed_worktree_lock(self):
+        workspace = self.root / "manual"
+        self.git("worktree", "add", "-qb", "manual", str(workspace))
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(workspace), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session_id", "pi-manual")
+        self.executable("git", f'''#!/bin/sh
+if [ "$3 $4" = "worktree lock" ]; then echo 'lock failed' >&2; exit 1; fi
+exec {shlex.quote(shutil.which("git"))} "$@"
+''')
+        result = self.pimux("protect", pane)
+        self.assertIn("lock failed", result.stderr)
+        self.assertEqual(self.registered()[str(workspace)]["pi_id"], "pi-manual")
+
     def test_manually_started_pi_protects_an_unmanaged_linked_worktree(self):
         workspace = self.root / "manual"
         self.git("worktree", "add", "-qb", "manual", str(workspace))
@@ -733,10 +803,11 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@pimux_agent_workspace"), str(workspace))
         self.assert_git_removal_blocked(workspace)
-        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registered()[str(workspace)]["main"], str(self.repo))
         self.tmux("kill-pane", "-t", pane)
-        self.assertEqual(self.listed_ids(), [])
+        self.assertEqual(self.listed_ids(), [str(workspace)])
         self.git("worktree", "remove", str(workspace))
+        self.assertEqual(self.listed_ids(), [])
 
     def test_manual_pi_release_keeps_other_users_protected_and_is_idempotent(self):
         workspace = self.root / "manual"
@@ -1189,11 +1260,35 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
     def registered(self):
         return json.loads(self.registry.read_text()) if self.registry.exists() else {}
 
+    def test_startup_wins_over_the_launchers_earlier_pane_snapshot(self):
+        # Pause the launcher after it read the pane, until protect has saved
+        # Pi's identity. It must not overwrite that record with its defaults.
+        (self.bin / "tmux").rename(self.bin / "tmux-base")
+        self.executable("tmux", '''#!/bin/sh
+set -e
+if [ "$1" = set-option ] && [ "$4" = @pimux_workspace ]; then
+    snapshot=$(tmux-base "$@")
+    pane=$(tmux-base display-message -p -t "$3" '#{pane_id}')
+    tmux-base set-option -p -t "$pane" @agent_name pi
+    tmux-base set-option -p -t "$pane" @agent_session 'Started Pi'
+    tmux-base set-option -p -t "$pane" @agent_session_id pi-started
+    pimux protect "$pane"
+    printf '%s\\n' "$snapshot"
+else
+    exec tmux-base "$@"
+fi
+''')
+        self.create_task()
+        entry = self.registered()[str(self.worktree("task"))]
+        self.assertEqual((entry["pi_name"], entry["pi_id"]), ("Started Pi", "pi-started"))
+
     def test_registry_lists_stopped_workspaces_after_tmux_forgets_the_project(self):
         pane = self.create_task()
         workspace = self.worktree("task")
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
         self.assertEqual(self.registered(), {str(workspace): {
-            "path": str(workspace), "main": str(self.repo), "name": "task", "clone": False}})
+            "path": str(workspace), "main": str(self.repo), "name": "task", "clone": False,
+            "branch": "task", "tmux_name": "task", "tmux_id": session, "pi_name": "task"}})
         # A running Pi still has only its live row.
         self.assertEqual(self.listed_ids(cwd=self.root), [pane])
         # As after a tmux restart: nothing open in tmux reaches the repository.
@@ -1224,7 +1319,7 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertFalse(workspace.exists())
         self.assertEqual(self.registered(), {})
 
-    def test_registry_prunes_manually_removed_and_renamed_workspaces(self):
+    def test_registry_prunes_removed_workspaces_but_tracks_branch_renames(self):
         workspace = self.stopped_task()
         self.git("worktree", "add", "-qb", "other", str(self.worktree("other")))
         self.tmux("new-session", "-d", "-s", "other", "-c", str(self.worktree("other")),
@@ -1236,8 +1331,51 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(sorted(self.registered()), sorted([str(workspace), str(self.worktree("other"))]))
         self.git("worktree", "remove", str(workspace))
         self.git("branch", "-m", "other", "renamed", cwd=self.worktree("other"))
-        self.listed_ids(cwd=self.root)
-        self.assertEqual(self.registered(), {})
+        self.assertEqual(self.listed_ids(cwd=self.root), [pane])
+        self.assertEqual(list(self.registered()), [str(self.worktree("other"))])
+        self.assertEqual(self.registered()[str(self.worktree("other"))]["branch"], "renamed")
+
+    def test_registry_tracks_renames_and_resumes_exact_pi_without_trusting_old_tmux_ids(self):
+        pane = self.create_task()
+        path = str(self.worktree("task"))
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        # A pre-upgrade registry has no live IDs or separate tmux and branch names.
+        self.registry.write_text(json.dumps({path: {"path": path, "main": str(self.repo), "name": "task", "clone": False}}))
+        self.tmux("rename-session", "-t", session, "review")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "task")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session_id", "12345678-abcd-4321-a123-0123456789ab")
+        self.assertEqual(self.listed_ids(), [pane])
+        entry = self.registered()[path]
+        self.assertEqual((entry["tmux_name"], entry["tmux_id"], entry["pi_name"]), ("review", session, "task"))
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "First review")
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registered()[path]["pi_name"], "First review")
+        modified = self.registry.stat().st_mtime_ns
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registry.stat().st_mtime_ns, modified)
+        # Rename again after discovery. Confirmation reads the pane one last time.
+        self.tmux("rename-session", "-t", session, "final-review")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Final review")
+        self.assertEqual(self.action("stop", pane, "y").returncode, 130)
+        self.assertEqual(self.listed_ids(), [path])
+        entry = self.registered()[path]
+        self.assertEqual((entry["tmux_name"], entry["tmux_id"], entry["pi_name"]), ("final-review", session, "Final review"))
+        self.assertEqual((entry["name"], entry["branch"], entry["pi_id"]), ("task", "task", "12345678-abcd-4321-a123-0123456789ab"))
+        (self.root / "pi.json").unlink()
+        # As after a server restart, the last known id belongs to somebody else.
+        entry["tmux_id"] = self.tmux("display-message", "-p", "-t", "%0", "#{session_id}")
+        self.registry.write_text(json.dumps({path: entry}))
+        self.tmux("new-session", "-d", "-s", "final-review", "-c", str(self.root), "sleep", "600")
+        result = self.action("resume", path)
+        self.assertIn("another directory", result.stderr)
+        self.assertFalse((self.root / "pi.json").exists())
+        self.tmux("kill-session", "-t", "=final-review")
+        result = self.action("resume", path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--session", entry["pi_id"], "--name", "Final review"], "cwd": path})
+        resumed = self.tmux("display-message", "-p", "-t", "=final-review:", "#{session_id}")
+        self.assertEqual(self.registered()[path]["tmux_id"], resumed)
+        self.assertEqual(self.listed_ids(), [self.tmux("list-panes", "-t", resumed, "-F", "#{pane_id}")])
 
     def test_running_workspace_is_not_listed_twice(self):
         pane = self.create_task()
@@ -1407,7 +1545,7 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(len(self.tmux("list-panes", "-s", "-t", "=task").splitlines()), 1)
         self.assertEqual(marker.read_text(), "unfinished")
         self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
-        self.assertIn(self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}"), self.listed_ids())
+        self.assertEqual(self.listed_ids(), [self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}")])
         self.assertIn("Refactor auth", self.rows_text()[0])
 
     def prompts(self):
@@ -1475,6 +1613,88 @@ sys.exit(130)
         # The list was shown again after the stop, then Esc closed it.
         self.assertEqual((self.root / "picker-count").read_text(), "2")
 
+    def test_stop_remembers_switched_git_workspace_and_does_not_make_it_removable(self):
+        pane = self.create_task()
+        workspace = self.worktree("task")
+        self.git("switch", "-qc", "prefix/different-description", cwd=workspace)
+        self.registry.write_text("{}")  # A live association identifies a previously pruned worktree.
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registered()[str(workspace)]["branch"], "prefix/different-description")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Review fixes")
+        result = self.action("stop", pane, "y")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.listed_ids(), [str(workspace)])
+        self.assertIn("Review fixes", self.rows_text()[0])
+        self.assertNotIn("merged", self.rows_text()[0])
+        result = self.action("remove", workspace, PROMPT_KEY="ctrl-d")
+        self.assertIn("branch has changed", result.stderr)
+        (self.root / "pi.json").unlink()
+        result = self.action("resume", workspace)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "Review fixes"], "cwd": str(workspace)})
+        self.assertEqual(self.listed_ids(), [self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")])
+
+    def test_explicit_stop_remembers_manual_pi_but_not_other_panes_or_nested_worktrees(self):
+        task = self.create_task()
+        (self.root / "pi.json").unlink()
+        self.git("worktree", "add", "-qb", "manual", str(self.root / "elsewhere"))
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:", "-c", str(self.repo), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Main review")
+        result = self.action("stop", pane, "y")
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.listed_ids(), [task, str(self.repo)])
+        self.assertIn("Main review", self.rows_text()[1])
+        result = self.action("remove", self.repo, PROMPT_KEY="ctrl-d")
+        self.assertIn("not a managed workspace", result.stderr)
+        result = self.action("resume", self.repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "Main review"], "cwd": str(self.repo)})
+        self.assertEqual(len(self.listed_ids()), 2)
+        self.assertEqual(self.tmux("show-option", "-qv", "-t", "=origin:", "@pimux_workspace"), "")
+
+    def test_manual_stop_and_resume_leave_a_user_locked_worktree_alone(self):
+        path = self.root / "manual"
+        self.git("worktree", "add", "-qb", "users/topic", str(path))
+        self.git("worktree", "lock", "--reason", "personal", str(path))
+        pane = self.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "manual", "-c", str(path), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.tmux("set-option", "-p", "-t", pane, "@pimux_agent_workspace", str(path))
+        self.assertEqual(self.action("stop", pane, "y").returncode, 130)
+        self.assertEqual(self.listed_ids(), [str(path)])
+        self.assertIn("not a managed workspace", self.action("remove", path, PROMPT_KEY="ctrl-d").stderr)
+        self.assertEqual(self.action("resume", path).returncode, 0)
+        self.assertEqual(self.wait_for_pi()["cwd"], str(path))
+        self.assertIn("locked personal", self.git("worktree", "list", "--porcelain"))
+
+    def test_stop_outside_git_is_explicit_and_pruned_when_directory_goes_away(self):
+        directory = self.root / "notes"
+        directory.mkdir()
+        pane = self.tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "notes", "-c", str(directory), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registered(), {})
+        self.action("stop", pane, "y")
+        self.assertEqual(self.listed_ids(), [str(directory)])
+        scope = self.root / "scope"
+        scope.write_text(str(self.repo))
+        self.assertEqual(self.run_script("pimux-list.sh", args=("--rows",), PIMUX_SCOPE_FILE=str(scope)).stdout, "")
+        result = self.action("resume", directory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "notes"], "cwd": str(directory)})
+        self.tmux("kill-session", "-t", "=notes")
+        directory.rmdir()
+        self.assertEqual(self.listed_ids(), [])
+        self.assertEqual(self.registered(), {})
+
+    def test_stop_leaves_pi_running_if_the_registry_cannot_be_saved(self):
+        pane = self.create_task()
+        self.registry.write_text("{broken")
+        result = self.action("stop", pane, "y")
+        self.assertIn("sessions.json", result.stderr)
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registry.read_text(), "{broken")
+
     def test_stop_rejects_non_pi_panes(self):
         result = self.action("stop", "%0", "y")
         self.assertNotEqual(result.returncode, 0)
@@ -1532,6 +1752,48 @@ sys.exit(130)
                       self.clove_calls())
         self.assertFalse((clone / "hook-ran").exists())  # clove runs the repo's setup steps
         self.assertFalse((self.repo / ".worktrees").exists())
+
+    def switched_clone(self):
+        self.tmux("set-option", "-g", "@pimux-worktree", "clove")
+        result = self.run_script("pimux-new.sh", "task", CLOVE_MANAGED="1", CLOVE_ROOT=str(self.repo / ".worktrees"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clone = self.worktree("task") / self.repo.name
+        self.assertEqual(self.wait_for_pi()["cwd"], str(clone))
+        (self.root / "pi.json").unlink()
+        pane = self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")
+        self.tmux("set-option", "-p", "-t", pane, "@pimux_agent_workspace", str(clone))
+        self.git("switch", "-qc", "prefix/different-description", cwd=clone)
+        return pane, clone
+
+    def test_protect_records_clove_identity_before_discovery(self):
+        pane, clone = self.switched_clone()
+        self.registry.write_text("{}")
+        self.tmux("rename-session", "-t", "=task", "review")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Review clone")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session_id", "pi-clone")
+        self.assertEqual(self.pimux("protect", pane).returncode, 0)
+        self.assertEqual(self.registered()[str(clone)], {
+            "path": str(clone), "main": str(self.repo), "branch": "prefix/different-description", "name": "task", "clone": True,
+            "tmux_name": "review", "tmux_id": self.tmux("display-message", "-p", "-t", pane, "#{session_id}"),
+            "pi_name": "Review clone", "pi_id": "pi-clone"})
+        self.tmux("kill-pane", "-t", pane)
+        self.assertEqual(self.action("resume", clone).returncode, 0)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--session", "pi-clone", "--name", "Review clone"], "cwd": str(clone)})
+
+    def test_recovers_stopped_clove_clone_by_clone_name_without_registry(self):
+        pane, clone = self.switched_clone()
+        self.tmux("kill-pane", "-t", pane)
+        self.registry.write_text("{}")
+        self.assertEqual(self.listed_ids(), [str(clone)])
+        self.assertIn("task", self.rows_text()[0])
+        for key in ("", "ctrl-d"):
+            result = self.action("remove", clone, "task", PROMPT_KEY=key)
+            self.assertIn("branch has changed", result.stderr)
+        self.assertIn("locked clove clone:", self.git("worktree", "list", "--porcelain"))
+        result = self.run_script("pimux-list.sh", PICK=str(clone))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "task"], "cwd": str(clone)})
+        self.assertEqual(self.listed_ids(), [self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")])
 
     def test_worktrunk_creates_and_removes_workspaces(self):
         self.tmux("set-option", "-g", "@pimux-worktree", "worktrunk")
@@ -2585,6 +2847,30 @@ time.sleep(600)
         # Publish the resumed name like Pi's extension would, in the original tmux session name.
         self.tmux("set-option", "-p", "-t", "=task:", "@agent_session", resumed["args"][-1])
         self.until_refreshed(dashboard, lambda: "▢ Refactor auth" in self.screen(dashboard), "resumed row missing")
+
+    def test_dashboard_stops_and_resumes_switched_clone_as_last_link_to_project(self):
+        pane, clone = self.switched_clone()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Refactor auth")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.tmux("respawn-pane", "-k", "-t", "%0", "-c", str(self.root), "sleep", "600")
+        self.registry.write_text("{}")
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "◌ Refactor auth" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "/", "auth", "C-x")
+        self.wait_until(lambda: "Stop Pi in task" in self.screen(dashboard), "stop confirmation did not open")
+        self.keys(dashboard, "y", "Enter")
+        self.wait_until(lambda: "○ Refactor auth" in self.screen(dashboard), "stopped clone missing")
+        self.assertIn("Not running", self.screen(dashboard))
+        self.assertEqual(self.listed_ids(cwd=self.root), [str(clone)])
+        self.assertEqual(self.registered()[str(clone)]["name"], "task")
+        self.assertEqual(self.registered()[str(clone)]["branch"], "prefix/different-description")
+        self.assertEqual(self.registered()[str(clone)]["pi_name"], "Refactor auth")
+        self.keys(dashboard, "C-l")
+        self.wait_until(lambda: "no merged workspaces" in self.screen(dashboard), "clone considered removable")
+        self.keys(dashboard, "Enter")
+        self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "Refactor auth"], "cwd": str(clone)})
+        self.assertEqual(self.git("branch", "--show-current", cwd=clone), "prefix/different-description")
+        self.assertEqual(self.listed_ids(), [self.tmux("list-panes", "-t", "=task", "-F", "#{pane_id}")])
 
     def test_dashboard_groups_by_directory_folds_and_keeps_pins(self):
         self.create_task()

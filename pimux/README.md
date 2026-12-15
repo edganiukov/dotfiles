@@ -41,6 +41,13 @@ empty editor to return to it. The list uses Pi’s session name when available.
 
 **Pressing `Ctrl-D` again forces removal** and can discard local changes and unmerged commits.
 
+When Pi starts in tmux, the extension saves its session name, ID and directory in
+`$XDG_STATE_HOME/pimux/sessions.json` (by default `~/.local/state/pimux/sessions.json`).
+This includes manually started sessions, even outside Git. The dashboard and picker
+track renames on refresh. Enter resumes the recorded Pi session, or uses
+`pi --continue` when no ID is available. Directories outside the managed layout
+and workspaces on a different branch can be resumed but not removed.
+
 For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
 
 ## Setup and updates

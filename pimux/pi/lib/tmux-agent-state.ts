@@ -64,16 +64,19 @@ function sessionOption(target: string, label?: string) {
 		: ["set-option", "-pu", "-t", target, "@agent_session"];
 }
 
-/** Publish the agent identity and register/release its worktree protection. */
-export async function publishName(name?: string, label?: string) {
+/** Publish identity before protect saves the session and locks its worktree. */
+export async function publishName(name?: string, label?: string, id?: string) {
 	if (!pane) return;
 
 	const args = name
 		? ["set-option", "-p", "-t", pane, "@agent_name", name]
 		: ["set-option", "-pu", "-t", pane, "@agent_name"];
 
-	// protect and release parse the pane record, so replace any stale label first.
-	const { stdout } = await run("tmux", [...args, ";", ...sessionOption(pane, label),
+	const identity = id
+		? ["set-option", "-p", "-t", pane, "@agent_session_id", id]
+		: ["set-option", "-pu", "-t", pane, "@agent_session_id"];
+	// protect and release parse the pane record, so replace any stale identity first.
+	const { stdout } = await run("tmux", [...args, ";", ...sessionOption(pane, label), ";", ...identity,
 		";", "show-option", "-gqv", "@pimux_binary"]);
 	pimux = stdout.trimEnd() || "pimux";
 	await runPimux(name === "pi" ? "protect" : "release", pane);

@@ -9,10 +9,8 @@ import (
 	"syscall"
 )
 
-// The registry remembers pimux-managed workspaces across tmux restarts and
-// reboots, so the list still scans projects no longer open in tmux. Git stays
-// the authority on what a workspace is; entries say where to look and
-// remember Pi's name when it differs from the branch.
+// Last known session and workspace identities survive tmux restarts. Git
+// still decides whether a worktree exists and whether it can be removed.
 func registryPath() (string, error) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(dir) {
@@ -46,7 +44,11 @@ func loadRegistry() (map[string]workspace, error) {
 		return nil, fmt.Errorf("%s: expected a workspace registry, got null", path)
 	}
 	for key, w := range registry {
-		if key != w.Path || !filepath.IsAbs(key) || !filepath.IsAbs(w.Main) || !validName.MatchString(w.Name) {
+		valid := validName.MatchString(w.Name)
+		if w.Manual {
+			valid = w.TmuxName != ""
+		}
+		if key != w.Path || !filepath.IsAbs(key) || !filepath.IsAbs(w.Main) || !valid {
 			return nil, fmt.Errorf("%s: invalid workspace entry %q", path, key)
 		}
 	}
@@ -89,6 +91,11 @@ func writeAtomic(path string, data []byte) error {
 // file.
 // Nothing is written unless an entry actually changes.
 func updateRegistry(add []workspace, drop []string) error {
+	return reconcileRegistry(nil, add, drop)
+}
+
+// A background discovery must not undo a newer rename, stop or removal.
+func reconcileRegistry(before map[string]workspace, add []workspace, drop []string) error {
 	path, err := registryPath()
 	if err != nil {
 		return err
@@ -110,13 +117,13 @@ func updateRegistry(add []workspace, drop []string) error {
 	}
 	changed := false
 	for _, w := range add {
-		if registry[w.Path] != w {
+		if registry[w.Path] != w && (before == nil || registry[w.Path] == before[w.Path]) {
 			registry[w.Path] = w
 			changed = true
 		}
 	}
 	for _, path := range drop {
-		if _, ok := registry[path]; ok {
+		if current, ok := registry[path]; ok && (before == nil || current == before[path]) {
 			delete(registry, path)
 			changed = true
 		}
@@ -127,13 +134,12 @@ func updateRegistry(add []workspace, drop []string) error {
 	return saveRegistry(registry)
 }
 
-// An entry is stale once its worktree is gone, or once Git, having listed its
-// repository, no longer reports it as a managed tree (removed manually, or its
-// branch renamed). A repository Git could not list keeps its entries.
+// A manual directory need not be a Git worktree. A registered worktree
+// must still be listed if Git could scan its repository.
 func staleEntries(registry map[string]workspace, scanned, managed map[string]bool) []string {
 	var stale []string
 	for path, w := range registry {
-		if _, err := os.Stat(path); os.IsNotExist(err) || (scanned[w.Main] && !managed[path]) {
+		if _, err := os.Stat(path); os.IsNotExist(err) || (!w.Manual && scanned[w.Main] && !managed[path]) {
 			stale = append(stale, path)
 		}
 	}

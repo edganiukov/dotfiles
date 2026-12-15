@@ -263,7 +263,7 @@ func (a *app) workspaceInfo(path string) (workspace, error) {
 			w.Name, w.Clone = name, true
 		}
 	}
-	if !validName.MatchString(w.Name) || (!w.Clone && w.Path != managedPath(w.Main, w.Name)) {
+	if !w.hasManagedPath() {
 		return workspace{}, fmt.Errorf("not a managed workspace: %s", root)
 	}
 	branch, err := a.git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -271,6 +271,58 @@ func (a *app) workspaceInfo(path string) (workspace, error) {
 		return workspace{}, fmt.Errorf("workspace branch has changed; manage it manually: %s", root)
 	}
 	return w, nil
+}
+
+// The checkout actually containing path, not an unmounted clone still
+// listed by its parent. Outside Git a session is its own project.
+func (a *app) worktreeAt(path string) (string, worktree, error) {
+	if info, err := os.Stat(path); err != nil || !info.IsDir() || !filepath.IsAbs(path) {
+		return "", worktree{}, fmt.Errorf("session directory not found: %s", path)
+	}
+	root, err := a.git(path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return path, worktree{}, nil
+	}
+	trees, err := a.worktrees(root)
+	if err != nil {
+		return "", worktree{}, err
+	}
+	for _, tree := range trees {
+		if tree.Path == root {
+			return trees[0].Path, tree, nil
+		}
+	}
+	return "", worktree{}, fmt.Errorf("worktree not found: %s", root)
+}
+
+// Only a live Pi can register an otherwise unmanaged directory. Opening
+// a saved session does not grant permission to delete its workspace.
+func sessionWorkspace(path, main string, tree worktree, live bool) (workspace, error) {
+	registered, err := loadRegistry()
+	if err != nil {
+		return workspace{}, err
+	}
+	w, known := managedTree(main, tree, registered[tree.Path])
+	if known || (live && w.hasManagedPath()) {
+		return w, nil
+	}
+	saved := registered[path]
+	if !saved.Manual {
+		if !live || saved.Path != "" {
+			return workspace{}, fmt.Errorf("not a known session: %s", path)
+		}
+		saved = workspace{Path: path, Manual: true}
+	}
+	saved.Main, saved.Branch = main, tree.Branch
+	return saved, nil
+}
+
+func (a *app) savedSession(path string) (workspace, error) {
+	main, tree, err := a.worktreeAt(path)
+	if err != nil {
+		return workspace{}, err
+	}
+	return sessionWorkspace(path, main, tree, false)
 }
 
 func (a *app) sessionInfo(id string) (pane, error) {
@@ -286,11 +338,23 @@ func (a *app) sessionInfo(id string) (pane, error) {
 	return pane{}, fmt.Errorf("pimux session no longer exists: %s", id)
 }
 
-func (a *app) recordSession(w workspace, session string) error {
-	if err := a.run("tmux", "set-option", "-t", session, "@pimux_workspace", w.Path); err != nil {
+// The launcher may have read the pane before Pi published its identity.
+// Never overwrite a startup snapshot saved since we launched the pane.
+func (a *app) recordSession(w workspace, session string, before map[string]workspace) error {
+	args := []string{"display-message", "-p", "-t", session, paneFormat}
+	if !w.Manual {
+		args = append([]string{"set-option", "-t", session, "@pimux_workspace", w.Path, ";"}, args...)
+	}
+	text, err := a.output("tmux", args...)
+	if err != nil {
 		return err
 	}
-	return updateRegistry([]workspace{w}, nil)
+	p, err := parsePane(text)
+	if err != nil {
+		return err
+	}
+	w.observe(p)
+	return reconcileRegistry(before, []workspace{w}, nil)
 }
 
 // Reuse an associated session even after its shells cd away or it is renamed.
@@ -299,13 +363,21 @@ func (a *app) workspaceSession(w workspace) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	name := w.sessionName()
+	if strings.ContainsAny(name, ":.\r\n") || strings.HasSuffix(name, ";") {
+		return "", fmt.Errorf("invalid tmux session name: %q", name)
+	}
 	for _, p := range panes {
-		if p.Workspace == w.Path || (p.Workspace == "" && p.Session == w.Name && within(p.Path, w.Path)) {
+		if w.Manual {
+			if p.Workspace == "" && p.Session == name && p.Path == w.Path {
+				return p.SessionID, nil
+			}
+		} else if p.Workspace == w.Path || w.canAdopt(p) {
 			return p.SessionID, nil
 		}
 	}
-	if _, err := a.output("tmux", "has-session", "-t", "="+w.Name); err == nil {
-		return "", fmt.Errorf("tmux session already exists in another directory: %s", w.Name)
+	if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
+		return "", fmt.Errorf("tmux session already exists in another directory: %s", name)
 	}
 	return "", nil
 }
@@ -353,8 +425,33 @@ func (a *app) setWorkspaceLock(w workspace, active bool) error {
 	return err
 }
 
-// Manually started Pi panes protect linked worktrees without making their
-// otherwise unrelated tmux session a persistent pimux session.
+// Startup and confirmed stop both snapshot the live Pi. At startup, reuse
+// the same Git lookup to protect a linked worktree, even if saving fails.
+func (a *app) savePane(p pane, protect bool) error {
+	main, tree, err := a.worktreeAt(p.Path)
+	if err != nil {
+		return err
+	}
+	var lockErr error
+	if protect && tree.Path != "" && tree.Path != main {
+		lockErr = a.setWorkspaceLock(workspace{Path: tree.Path, Main: main}, true)
+		if lockErr == nil {
+			lockErr = a.run("tmux", "set-option", "-p", "-t", p.ID, "@pimux_agent_workspace", tree.Path)
+		}
+	}
+	w, err := sessionWorkspace(p.Path, main, tree, true)
+	if err == nil {
+		w.observe(p)
+		err = updateRegistry([]workspace{w}, nil)
+	}
+	if err != nil {
+		err = fmt.Errorf("could not save Pi session: %w", err)
+	}
+	return errors.Join(err, lockErr)
+}
+
+// The Pi extension calls protect after publishing its identity. Release
+// clears protection only, leaving the session available for resume.
 func (a *app) protectPane(id string, active bool) error {
 	text, err := a.output("tmux", "display-message", "-p", "-t", id, paneFormat)
 	if err != nil {
@@ -364,13 +461,13 @@ func (a *app) protectPane(id string, active bool) error {
 	if err != nil || p.ID != id {
 		return fmt.Errorf("pane no longer exists: %s", id)
 	}
-	path := p.AgentWorkspace
 	if active {
-		path, err = a.git(p.Path, "rev-parse", "--show-toplevel")
-		if err != nil {
-			return nil // Pi outside Git has nothing to lock.
+		if !p.Pi || p.Native {
+			return nil
 		}
+		return a.savePane(p, true)
 	}
+	path := p.AgentWorkspace
 	if path == "" {
 		return nil
 	}
@@ -382,12 +479,6 @@ func (a *app) protectPane(id string, active bool) error {
 		return nil // Git cannot lock the main worktree.
 	}
 	w := workspace{Path: path, Main: main, Name: filepath.Base(path)}
-	if active {
-		if err := a.setWorkspaceLock(w, true); err != nil {
-			return err
-		}
-		return a.run("tmux", "set-option", "-p", "-t", id, "@pimux_agent_workspace", path)
-	}
 	if err := a.run("tmux", "set-option", "-pu", "-t", id, "@pimux_agent_workspace"); err != nil {
 		return err
 	}
@@ -402,6 +493,9 @@ func (a *app) protectPane(id string, active bool) error {
 // list shows which branches are finished with. It asks the same questions as
 // checkRemovable, in the same order, and "merged" means all of them passed.
 func (a *app) removability(w workspace, panes []pane) string {
+	if w.Branch != w.Name {
+		return "changed"
+	}
 	if workspaceInUse(w.Path, panes, "") {
 		return "in use"
 	}
@@ -544,7 +638,7 @@ func (a *app) moveOut(panes []string, dir string) error {
 	var args []string
 	for _, id := range panes {
 		args = append(args, "respawn-pane", "-k", "-t", id, "-c", dir, "--", shell, ";")
-		for _, option := range []string{"@agent_name", "@agent_state", "@agent_session", "@agent_since", "@agent_activity", "@pimux_agent_workspace"} {
+		for _, option := range []string{"@agent_name", "@agent_state", "@agent_session", "@agent_session_id", "@agent_since", "@agent_activity", "@pimux_agent_workspace"} {
 			args = append(args, "set-option", "-pu", "-t", id, option, ";")
 		}
 	}
@@ -618,7 +712,13 @@ func (a *app) stopTarget(target string) (pane, error) {
 }
 
 func (a *app) stopConfirmed(target string) error {
-	if _, err := a.paneInfo(target); err != nil {
+	p, err := a.paneInfo(target)
+	if err != nil {
+		return err
+	}
+	// This pane may be the last link to its repository. Capture renames
+	// since the last refresh, and leave Pi running if persistence fails.
+	if err := a.savePane(p, false); err != nil {
 		return err
 	}
 	return a.run("tmux", "kill-pane", "-t", target)
@@ -626,21 +726,24 @@ func (a *app) stopConfirmed(target string) error {
 
 func (a *app) openSession(w workspace, session string, resume bool) error {
 	var command []string
-	if w.Main != "" {
-		// Don't start Pi under a fallback name or leave a new session
-		// running if its registry cannot be read.
-		registered, err := loadRegistry()
-		if err != nil {
-			return err
+	if resume {
+		command = []string{"pi", "--continue"}
+		if w.PiID != "" {
+			// Pi also accepts a file path here; only pass a session ID.
+			if !validPiID.MatchString(w.PiID) {
+				return fmt.Errorf("invalid Pi session ID: %q", w.PiID)
+			}
+			command = []string{"pi", "--session", w.PiID}
 		}
-		w.PiName = registered[w.Path].PiName
-		if resume {
-			command = []string{"pi", "--continue", "--name", cmp.Or(w.PiName, w.Name)}
-		}
+		w.PiName = cmp.Or(w.PiName, w.sessionName())
+		command = append(command, "--name", w.PiName)
+	}
+	if w.Main != "" && !w.Manual {
 		if err := a.setWorkspaceLock(w, true); err != nil {
 			return err
 		}
 	}
+	before, _ := loadRegistry()
 	if session != "" {
 		args := []string{"new-window", "-d", "-P", "-F", "#{window_id}", "-t", session + ":", "-c", w.Path}
 		if len(command) > 0 {
@@ -654,17 +757,17 @@ func (a *app) openSession(w workspace, session string, resume bool) error {
 			return err
 		}
 	} else {
-		args := []string{"new-session", "-d", "-s", w.Name, "-c", w.Path}
+		args := []string{"new-session", "-d", "-s", w.sessionName(), "-c", w.Path}
 		if len(command) > 0 {
 			args = append(append(args, "--"), command...)
 		}
 		if err := a.run("tmux", args...); err != nil {
 			return err
 		}
-		session = "=" + w.Name
+		session = "=" + w.sessionName()
 	}
 	if w.Main != "" {
-		if err := a.recordSession(w, session+":"); err != nil {
+		if err := a.recordSession(w, session+":", before); err != nil {
 			return err
 		}
 	}
@@ -672,7 +775,7 @@ func (a *app) openSession(w workspace, session string, resume bool) error {
 }
 
 func (a *app) resume(target string) error {
-	w, err := a.workspaceInfo(target)
+	w, err := a.savedSession(target)
 	if err != nil {
 		return err
 	}
@@ -681,7 +784,7 @@ func (a *app) resume(target string) error {
 		return err
 	}
 	for _, p := range panes {
-		if p.Pi && within(p.Path, w.Path) {
+		if w.hasAgent(p) {
 			return a.jump(p.ID)
 		}
 	}
@@ -714,7 +817,7 @@ func (a *app) shell(target string) error {
 		}
 		return a.openSession(workspace{Path: path}, p.SessionID, false)
 	}
-	w, err := a.workspaceInfo(target)
+	w, err := a.savedSession(target)
 	if err != nil {
 		return err
 	}
@@ -1093,11 +1196,11 @@ func (a *app) createSession(query, prompt string) (outcome, error) {
 	if err != nil {
 		return backToList, err
 	}
-	w := workspace{Path: managedPath(main, name), Main: main, Name: name}
+	w := workspace{Path: managedPath(main, name), Main: main, Name: name, PiName: name}
 	w.Clone = tool == "clove" && a.cloveManaged()
 	result := closePopup
 	if w.Clone {
-		// clove makes the clone outside the repository and runs the repo's setup steps itself.
+		// clove chooses the clone path and runs the repo's setup steps itself.
 		if w.Path, err = a.newClone(name, commit); err != nil {
 			return backToList, err
 		}
@@ -1115,6 +1218,7 @@ func (a *app) createSession(query, prompt string) (outcome, error) {
 		}
 		command = append(command, "--", prompt)
 	}
+	before, _ := loadRegistry()
 	if err := a.run("tmux", command...); err != nil {
 		// A setup hook may have opened another Pi or shell in the workspace.
 		// Fail closed rather than rolling its worktree out from under it.
@@ -1125,7 +1229,8 @@ func (a *app) createSession(query, prompt string) (outcome, error) {
 		}
 		return backToList, fmt.Errorf("could not create tmux session: %s: %w", name, err)
 	}
-	if err := a.recordSession(w, "="+name+":"); err != nil {
+	w.Branch, _ = a.git(w.Path, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err := a.recordSession(w, "="+name+":", before); err != nil {
 		return closeWithWarning, err
 	}
 	// Run from a plain shell rather than a pane, there is no client to move.
@@ -1195,6 +1300,9 @@ func (a *app) rows() (string, error) {
 
 // Discovers and sorts the rows in scope (a main worktree, or "" for all).
 func (a *app) agentRows(scope string) ([]row, error) {
+	// Take the registry snapshot before reading the panes, so a concurrent
+	// stop's final observation always wins over this refresh.
+	registered, _ := loadRegistry()
 	panes, err := a.panes()
 	if err != nil {
 		return nil, err
@@ -1212,11 +1320,11 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		}
 		return main
 	}
-	piSessions := make(map[string]bool)
+	piSessions, associated := make(map[string]bool), make(map[string]bool)
 	for _, p := range panes {
 		dirs[p.Path] = true
 		if p.Workspace != "" {
-			dirs[p.Workspace] = true
+			dirs[p.Workspace], associated[p.Workspace] = true, true
 		}
 		if p.AgentWorkspace != "" {
 			dirs[p.AgentWorkspace] = true
@@ -1248,7 +1356,6 @@ func (a *app) agentRows(scope string) ([]row, error) {
 	}
 	// Git remains the authority on workspaces. The registry adds repositories
 	// no longer open in tmux; a broken registry must not hide the list.
-	registered, _ := loadRegistry()
 	mains := make(map[string]bool) // false: reached only through the registry
 	if scope != "" {
 		mains[scope] = true
@@ -1274,8 +1381,9 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		}
 		scanned[main] = true
 		for _, tree := range trees {
-			w, ok := managedTree(main, tree)
-			if !ok {
+			saved := registered[tree.Path]
+			w, ok := managedTree(main, tree, saved)
+			if !ok && !(associated[tree.Path] && w.hasManagedPath()) {
 				// Protect existing manual Pi panes too, and reconcile owned
 				// locks without listing unmanaged worktrees as stopped rows.
 				protected := tree.Locked && tree.LockReason == a.lockReason()
@@ -1297,11 +1405,10 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			if info, err := os.Stat(tree.Path); err != nil || !info.IsDir() {
 				continue
 			}
-			w.PiName = registered[w.Path].PiName
 			// Adopt sessions made before session-level associations existed.
 			for _, p := range panes {
-				if p.Workspace == "" && p.Session == w.Name && within(p.Path, w.Path) {
-					if err := a.recordSession(w, p.SessionID); err != nil {
+				if w.canAdopt(p) {
+					if err := a.run("tmux", "set-option", "-t", p.SessionID, "@pimux_workspace", w.Path); err != nil {
 						return nil, err
 					}
 					for i := range panes {
@@ -1314,41 +1421,48 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			if err := a.setWorkspaceLock(w, workspaceInUse(w.Path, panes, "")); err != nil {
 				return nil, err
 			}
-			active := false
-			for _, p := range panes {
-				if p.Workspace == w.Path || (p.Pi && (within(p.Path, w.Path) || p.AgentWorkspace == w.Path)) {
-					active = true
-					if p.Pi && p.Title != "" && p.inWorkspace(w.Path) {
-						w.PiName = p.Title
-						if w.PiName == w.Name {
-							w.PiName = ""
-						}
-						break
-					}
-				}
+			active := w.active(panes)
+			if saved != w && (active || saved.Path != "" || w.Clone) {
+				record = append(record, w)
 			}
 			if active {
-				// Registers sessions started before the registry existed.
-				if registered[w.Path] != w {
-					record = append(record, w)
-				}
 				continue
 			}
 			// A stopped workspace has no live state to age, so date it by its
 			// last commit: that is how stale the branch itself is.
-			committed, _ := a.git(main, "log", "-1", "--format=%ct", "refs/heads/"+tree.Branch)
-			r := makeRow(tree.Path, cmp.Or(w.PiName, w.Name), "-", filepath.Base(main), "stopped",
+			committed, _ := a.git(w.Path, "log", "-1", "--format=%ct", "HEAD")
+			r := makeRow(tree.Path, cmp.Or(w.PiName, w.sessionName()), "-", filepath.Base(main), "stopped",
 				a.removability(w, panes), stateAge(committed, now), "")
-			r.Session, r.Path, r.Root = w.Name, tree.Path, main
+			r.Session, r.Branch, r.Path, r.Root = w.sessionName(), w.Branch, tree.Path, main
 			if since, err := strconv.ParseInt(committed, 10, 64); err == nil && since > 0 {
 				r.Since = since
 			}
 			rows = append(rows, r)
 		}
 	}
+	// Manual sessions come only from Pi startup or confirmed stop, never
+	// from scanning a checkout, a worktree or a shell's cwd.
+	for path, w := range registered {
+		if !w.Manual || managed[path] || (scope != "" && w.Main != scope) {
+			continue
+		}
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			continue
+		}
+		w.Branch, _ = a.git(path, "symbolic-ref", "--quiet", "--short", "HEAD")
+		active := w.active(panes)
+		if w != registered[path] {
+			record = append(record, w)
+		}
+		if !active {
+			r := makeRow(path, cmp.Or(w.PiName, w.TmuxName), "-", a.project(path), "stopped", "manual", "", "")
+			r.Session, r.Branch, r.Path, r.Root = w.TmuxName, w.Branch, path, w.Main
+			rows = append(rows, r)
+		}
+	}
 	if stale := staleEntries(registered, scanned, managed); len(record) > 0 || len(stale) > 0 {
 		// Listing still works from Git alone if the registry cannot be written.
-		_ = updateRegistry(record, stale)
+		_ = reconcileRegistry(registered, record, stale)
 	}
 	// A shell-only managed session has a stable session target, not a stopped
 	// workspace target: Enter switches to it without starting a second Pi.
@@ -1361,7 +1475,11 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		if scope != "" && mainOf(p.Workspace) != scope {
 			continue
 		}
-		name := cmp.Or(registered[p.Workspace].PiName, p.Session)
+		saved := registered[p.Workspace]
+		name := p.Session
+		if saved.PiName != "" && saved.PiName != saved.Name {
+			name = saved.PiName
+		}
 		r := makeRow(p.SessionID, name, "-", a.project(p.Workspace), "stopped", "session", "", "")
 		r.Session, r.Path, r.Root = p.Session, p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
 		rows = append(rows, r)

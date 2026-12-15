@@ -824,7 +824,7 @@ func TestDashboardPendingRemoval(t *testing.T) {
 func TestDashboardCleanUp(t *testing.T) {
 	stopped := func(name, status string) row {
 		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "")
-		r.Session, r.Path, r.Root = name, r.ID, "/repo"
+		r.Session, r.Branch, r.Path, r.Root = "renamed-"+name, name, r.ID, "/repo"
 		r.Name = "custom Pi name"
 		return r
 	}
