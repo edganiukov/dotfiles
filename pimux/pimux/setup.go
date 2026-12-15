@@ -33,23 +33,28 @@ func (a *app) initTmux(force bool) error {
 	if !force && previous == stamp {
 		return nil
 	}
-	if previous != "" {
-		if err := a.run("tmux", "set-option", "-gu", "@pimux_init"); err != nil {
-			return err
-		}
+	// Pi needs the current executable even if a format or binding fails.
+	if err := a.run("tmux", "set-option", "-gu", "@pimux_init", ";",
+		"set-option", "-g", "@pimux_binary", a.exe); err != nil {
+		return err
 	}
 	if err := a.configureTmux(); err != nil {
 		return err
 	}
-	return a.run("tmux", "set-option", "-g", "@pimux_binary", a.exe, ";",
-		"set-option", "-g", "@pimux_init", stamp)
+	return a.run("tmux", "set-option", "-g", "@pimux_init", stamp)
 }
 
 // Keep the exact previous fragment, not the whole format. A config reload
 // may restore the marker, or the user may edit the text around our fragment.
 func (a *app) interpolate(name, replacement string, options ...string) error {
 	marker := "#{" + name + "}"
-	previous := a.option("@"+name+"_fragment", "")
+	fragment := "@" + name + "_fragment"
+	previous, err := a.output("tmux", "show-option", "-gqv", fragment)
+	if err != nil {
+		return err
+	}
+	// A failed query must not consume a marker without recording its replacement.
+	var args []string
 	for _, option := range options {
 		value, err := a.output("tmux", "show-option", "-gqv", option)
 		if err != nil {
@@ -68,12 +73,10 @@ func (a *app) interpolate(name, replacement string, options ...string) error {
 			next = replacement + value
 		}
 		if next != value {
-			if err := a.run("tmux", "set-option", "-g", option, next); err != nil {
-				return err
-			}
+			args = append(args, "set-option", "-g", option, next, ";")
 		}
 	}
-	return a.run("tmux", "set-option", "-g", "@"+name+"_fragment", replacement)
+	return a.run("tmux", append(args, "set-option", "-g", fragment, replacement)...)
 }
 
 // Respect a user's existing binding on a default key. An explicit @pimux

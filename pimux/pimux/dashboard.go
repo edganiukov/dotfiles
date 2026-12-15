@@ -150,6 +150,7 @@ type effect struct {
 	check               bool   // rows: only if the dashboard is visible
 	prompt              string // new: Pi's first message
 	removal             removal
+	request             *promptRequest
 	force               bool
 	paths, fresh        []string    // details: workspaces to look at, main checkouts not to; rows: pinned workspaces
 	name                string      // what a queued action acts on, as the list named it then
@@ -221,6 +222,13 @@ func (t *transcript) last() string {
 	return string(text[bytes.LastIndexAny(text, "\r\n")+1:])
 }
 
+// Each lookup carries its own token back, even if a cancelled lookup and
+// its replacement concern the same pane. Only the dashboard reads or sets force.
+type promptRequest struct {
+	key, target, path string
+	force             bool
+}
+
 // Query and action results, handed back to the dashboard.
 type (
 	rowsResult struct {
@@ -235,6 +243,7 @@ type (
 		err  error
 	}
 	askResult struct {
+		request *promptRequest
 		kind    promptKind
 		target  string
 		pane    pane // the Pi a stop ends
@@ -288,6 +297,7 @@ type dashboard struct {
 	folded      map[string]bool // groups and directories folded to their heading, by its ID
 	pins        map[string]bool // pinned sessions, by workspace path
 
+	pending     *promptRequest
 	prompt      promptKind
 	asked       string // the row a stop or removal prompt is about
 	stopping    pane
@@ -409,7 +419,7 @@ func matches(r row, query string) bool {
 	if r.Status != "" {
 		label = r.Status
 	}
-	text := strings.Join([]string{r.Name, r.Location, r.Project, label, r.Age, r.Title}, " ")
+	text := strings.Join([]string{r.Name, r.Session, r.Location, r.Project, label, r.Age, r.Title}, " ")
 	for _, term := range strings.Fields(query) {
 		haystack := text
 		if strings.ToLower(term) == term {
@@ -463,7 +473,7 @@ func (d *dashboard) listed() []row {
 		if j, ok := d.jobFor(r.ID); ok {
 			r.Status = j.label()
 		}
-		if !creating[r.Name] {
+		if !creating[r.Session] {
 			all = append(all, r)
 		}
 	}
@@ -776,6 +786,8 @@ func (d *dashboard) hint() string {
 	switch {
 	case d.notice != "":
 		return d.notice
+	case d.pending != nil:
+		return "checking… · esc cancel"
 	case d.mode == nameMode:
 		return "enter create · esc back to the task"
 	}
@@ -845,8 +857,8 @@ func (d *dashboard) finished() []effect {
 		if r.State != "stopped" || r.ID != r.Path {
 			continue
 		}
-		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Name}}}
-		p, ok := d.pulls[r.Root].branches[r.Name]
+		e := effect{kind: "remove", target: r.ID, removal: removal{w: workspace{Path: r.Path, Main: r.Root, Name: r.Session}}}
+		p, ok := d.pulls[r.Root].branches[r.Session]
 		switch {
 		case r.Status == "merged":
 		case r.Status == "unmerged" && ok && p.state == "MERGED" && p.head != "" && p.head == d.changes[r.Path].tip:
@@ -1066,6 +1078,20 @@ func (d *dashboard) update(msg any) effect {
 	case key:
 		// A key means a client shows the dashboard.
 		d.status, d.notice, d.hidden = "", "", false
+		if q := d.pending; q != nil {
+			if d.prompt == noPrompt && msg.name == q.key && d.selected == q.target {
+				q.force = msg.name == "ctrl+d"
+				return effect{}
+			}
+			// An answer typed before the question appears must not start a task.
+			if d.prompt == noPrompt && (msg.name == "enter" || msg.text != "") {
+				return effect{}
+			}
+			d.pending = nil
+			if d.prompt == noPrompt && msg.name == "esc" {
+				return effect{}
+			}
+		}
 		return d.dispatch(d.key(msg))
 	case peekResult:
 		d.peek.loading = false
@@ -1144,6 +1170,20 @@ func (d *dashboard) update(msg any) effect {
 			return d.refresh(false)
 		}
 	case askResult:
+		q := msg.request
+		if q != d.pending {
+			return effect{}
+		}
+		d.pending = nil
+		if q != nil {
+			r, ok := d.current()
+			if !ok || r.ID != q.target || msg.target != q.target || r.Path != q.path {
+				return effect{}
+			}
+			if msg.err == nil && msg.kind == removePrompt && !within(q.path, msg.removal.w.Path) {
+				msg.err = fmt.Errorf("workspace has changed; select it again")
+			}
+		}
 		if msg.err != nil {
 			kind := "stop"
 			if msg.kind == removePrompt {
@@ -1155,6 +1195,11 @@ func (d *dashboard) update(msg any) effect {
 		d.holdFailure()
 		d.open(msg.kind)
 		d.asked, d.stopping, d.removal = msg.target, msg.pane, msg.removal
+		// A pane in a subdirectory may resolve to a parent workspace.
+		// Require its explicit prompt unless the listed path matched exactly.
+		if q != nil && q.force && q.path == msg.removal.w.Path {
+			return d.dispatch(d.key(key{name: "ctrl+d"}))
+		}
 	case doneResult:
 		if msg.dir != "" {
 			d.a.dir = msg.dir
@@ -1376,6 +1421,10 @@ func (d *dashboard) listKey(k key) effect {
 				kind = "jump"
 			}
 		}
+		if k.name == "ctrl+d" || k.name == "ctrl+x" {
+			d.pending = &promptRequest{key: k.name, target: r.ID, path: r.Path}
+			return effect{kind: kind, target: r.ID, request: d.pending}
+		}
 		return effect{kind: kind, target: r.ID}
 	case "shift+enter":
 		if d.mode == promptMode {
@@ -1538,10 +1587,10 @@ func (a app) query(e effect) any {
 		return scopeResult{main, err}
 	case "ask-stop":
 		p, err := a.stopTarget(e.target)
-		return askResult{kind: stopPrompt, target: e.target, pane: p, err: err}
+		return askResult{request: e.request, kind: stopPrompt, target: e.target, pane: p, err: err}
 	case "ask-remove":
 		r, err := a.prepareRemoval(e.target)
-		return askResult{kind: removePrompt, target: e.target, removal: r, err: err}
+		return askResult{request: e.request, kind: removePrompt, target: e.target, removal: r, err: err}
 	case "autoname":
 		return nameResult{e.target, a.autoName(e.target)}
 	case "details":
@@ -1594,7 +1643,7 @@ func (a app) perform(e effect) doneResult {
 	case "stop":
 		err = a.stopConfirmed(e.target)
 	case "remove":
-		err = a.removeConfirmed(e.removal, e.force)
+		err = a.removeConfirmed(e.target, e.removal, e.force)
 	default:
 		result, err = a.action(e.kind, e.target)
 	}

@@ -1268,12 +1268,21 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertIn("merged", row)
         self.assertTrue(row.startswith("\x1b[38;5;245m○\x1b[0m "), row)
 
-    def test_row_shows_pi_session_name_only_when_it_differs(self):
+    def test_row_prefers_pi_session_name_to_tmux(self):
         pane = self.create_task()
+        self.tmux("rename-session", "-t", "=task", "renamed")
+        self.assertIn("renamed", self.rows_text()[0])
         self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Refactor auth")
         [row] = self.rows_text()
-        self.assertIn("Refactor auth", row)
-        self.assertEqual(row.count("task"), 1)
+        self.assertTrue(row.startswith("\x1b[38;5;142m▢\x1b[0m Refactor auth "), row)
+        self.assertEqual(row.count("Refactor auth"), 1)
+        self.assertNotIn("renamed", row)
+        modified = self.registry.stat().st_mtime_ns
+        self.assertEqual(self.listed_ids(), [pane])
+        self.assertEqual(self.registry.stat().st_mtime_ns, modified)
+        self.tmux("kill-pane", "-t", pane)
+        self.assertIn("Refactor auth", self.rows_text()[0])
+        self.assertEqual(self.registered()[str(self.worktree("task"))]["name"], "task")
 
     def test_row_shows_how_long_the_state_has_held(self):
         pane = self.create_task()
@@ -1311,19 +1320,19 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
         self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Refactor auth")
         time.sleep(0.3)
-        # Blocked: the last conversation line (the question) wins over the name.
+        # The question goes alongside the name, not in its place.
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "wait")
         [row] = self.rows_text()
         self.assertIn("Allow git push to origin?", row)
-        self.assertNotIn("Refactor auth", row)
+        self.assertEqual(row.count("Refactor auth"), 1)
         # Never the key hints, the choices, the conversation above, or the footer.
         for noise in ("navigate", "Yes", "push the branch", "430k", "~/repo"):
             self.assertNotIn(noise, row)
-        # Not blocked: back to the session name.
+        # Not blocked: the question goes away.
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
         [row] = self.rows_text()
         self.assertIn("Refactor auth", row)
-        self.assertNotIn("Allow?", row)
+        self.assertNotIn("Allow git push", row)
 
     def test_action_output_streams_to_the_screen(self):
         # git's "Preparing worktree" progress goes to stderr; it must reach the
@@ -1339,6 +1348,18 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.wait_for_pi(), {"args": ["--continue", "--name", "task"], "cwd": str(workspace)})
         self.assertEqual(self.git("worktree", "list", "--porcelain").count("worktree "), 2)
+
+    def test_invalid_registry_neither_hides_rows_nor_starts_pi_with_the_wrong_name(self):
+        workspace = self.stopped_task()
+        for invalid in ("null", "{broken"):
+            with self.subTest(registry=invalid):
+                self.registry.write_text(invalid)
+                self.assertEqual(self.listed_ids(), [str(workspace)])
+                result = self.action("resume", workspace)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("sessions.json", result.stderr)
+                self.assertEqual(self.registry.read_text(), invalid)
+                self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}"), "origin")
 
     def test_resume_running_workspace_jumps_without_duplicate(self):
         pane = self.create_task()
@@ -1378,6 +1399,7 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
     def test_stop_preserves_shell_window_and_workspace(self):
         pane = self.create_task()
         self.action("shell", pane)
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Refactor auth")
         marker = self.worktree("task") / "keep"
         marker.write_text("unfinished")
         result = self.run_script("pimux-list.sh", "y", PICK=pane, KEY="ctrl-x")
@@ -1386,6 +1408,7 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertEqual(marker.read_text(), "unfinished")
         self.assertIn("task", self.git("branch", "--format=%(refname:short)"))
         self.assertIn(self.tmux("display-message", "-p", "-t", "=task:", "#{session_id}"), self.listed_ids())
+        self.assertIn("Refactor auth", self.rows_text()[0])
 
     def prompts(self):
         path = self.root / "prompts"
@@ -1946,6 +1969,45 @@ os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
                 self.assertIn(str(workspace), self.registered())
                 self.assert_git_removal_blocked(workspace)
 
+    def test_force_refuses_a_pane_in_another_workspace(self):
+        pane = self.create_task()
+        other = self.worktree("other")
+        self.git("worktree", "add", "-qb", "other", str(other))
+        self.tmux("respawn-pane", "-k", "-t", pane, "-c", str(other), "sleep", "600")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        prompts = self.prompts()
+        result = self.action("remove", pane, PROMPT_KEY="ctrl-d")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("moved", result.stderr)
+        self.assertEqual(self.prompts(), prompts)
+        self.assertTrue(other.exists())
+        self.assertTrue(self.worktree("task").exists())
+
+    def test_force_rechecks_the_pi_pane_after_confirmation(self):
+        pane = self.create_task()
+        self.executable("fzf", f'''#!/usr/bin/env bash
+tmux respawn-pane -k -t {pane} -c "$TEST_DIR" -- sleep 600
+tmux set-option -p -t {pane} @agent_name pi
+printf '\\nctrl-d\\n'
+''')
+        result = self.action("remove", pane)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("moved", result.stderr)
+        self.assertIn(pane, self.listed_ids())
+        self.assertTrue(self.worktree("task").exists())
+        self.assert_git_removal_blocked(self.worktree("task"))
+
+    def test_force_rechecks_the_associated_session_after_confirmation(self):
+        session, _ = self.leave_task_as_shell()
+        self.executable("fzf", f'''#!/usr/bin/env bash
+tmux set-option -t '{session}' @pimux_workspace "$TEST_DIR"
+printf '\\nctrl-d\\n'
+''')
+        result = self.action("remove", session)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("moved", result.stderr)
+        self.assertTrue(self.worktree("task").exists())
+
     def test_force_never_clears_a_lock_pimux_does_not_own(self):
         pane = self.create_task()
         workspace = self.worktree("task")
@@ -2491,17 +2553,38 @@ time.sleep(600)
 
     def test_dashboard_stops_after_confirmation(self):
         pane = self.create_task()
+        workspace = self.worktree("task")
+        marker = workspace / "unfinished"
+        marker.write_text("keep")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "Refactor auth")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_activity", "bash: make test")
         dashboard = self.open_dashboard()
-        self.wait_until(lambda: "▢ task" in self.screen(dashboard), "rows did not load")
+        self.wait_until(lambda: "◌ Refactor auth  $ make test" in self.screen(dashboard), "rows did not load")
+        self.assertEqual(self.screen(dashboard).count("Refactor auth"), 1)
+        self.keys(dashboard, "/", "auth")
+        self.wait_until(lambda: "❯ /auth" in self.screen(dashboard), "search did not start")
         self.keys(dashboard, "C-x")
         self.wait_until(lambda: "Stop Pi in task" in self.screen(dashboard), "stop confirmation did not open")
         self.assertIn("  type y to stop · esc cancel", self.screen(dashboard))
         self.keys(dashboard, "y", "Enter")
         self.wait_until(lambda: pane not in self.tmux("list-panes", "-a", "-F", "#{pane_id}").split(), "Pi was not stopped")
-        self.wait_until(lambda: "○ task" in self.screen(dashboard), "dashboard did not return to its list")
-        self.assertIn("✓ stopped task", self.screen(dashboard))
-        self.assertTrue(self.worktree("task").exists())
+        self.wait_until(lambda: "○ Refactor auth  changes" in self.screen(dashboard), "stopped workspace missing")
+        self.assertIn("Not running", self.screen(dashboard))
+        self.assertIn("✓ stopped Refactor auth", self.screen(dashboard))
+        self.assertEqual(self.listed_ids(), [str(workspace)])
+        self.assertEqual(self.registered()[str(workspace)]["name"], "task")
+        self.assertEqual(self.git("branch", "--show-current", cwd=workspace), "task")
+        self.assertEqual(marker.read_text(), "keep")
         self.assertIsNone(self.switched())
+        (self.root / "pi.json").unlink()
+        self.keys(dashboard, "Enter")
+        resumed = self.wait_for_pi()
+        self.assertEqual(resumed, {"args": ["--continue", "--name", "Refactor auth"], "cwd": str(workspace)})
+        self.assertEqual(marker.read_text(), "keep")
+        # Publish the resumed name like Pi's extension would, in the original tmux session name.
+        self.tmux("set-option", "-p", "-t", "=task:", "@agent_session", resumed["args"][-1])
+        self.until_refreshed(dashboard, lambda: "▢ Refactor auth" in self.screen(dashboard), "resumed row missing")
 
     def test_dashboard_groups_by_directory_folds_and_keeps_pins(self):
         self.create_task()
@@ -2747,12 +2830,31 @@ while data := os.read(0, 4096):
         self.assertIn("⚠ force: stops Pi (busy) · discards 1 unmerged commit", prompt)
         self.assertIn("ctrl-d force · esc cancel", prompt)
         self.assertTrue(self.worktree("task").exists())
+        self.assertEqual(self.tmux("show-option", "-pqv", "-t", pane, "@agent_state"), "busy")
+        self.assertIn(str(self.worktree("task")), self.registered())
         self.keys(dashboard, "C-d")
         self.wait_until(lambda: not self.worktree("task").exists(), "forced removal did not run")
         self.wait_until(lambda: "nothing running" in self.screen(dashboard), "dashboard did not return to its list")
         self.assertIn("✓ removed task", self.screen(dashboard))
         self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
         self.assertEqual(self.tmux("list-sessions", "-F", "#{session_name}").split(), ["origin", "pimux"])
+
+    def test_dashboard_rapid_double_ctrl_d_forces_only_the_selected_workspace(self):
+        pane = self.create_task()
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")
+        self.tmux("set-option", "-p", "-t", pane, "@agent_session", "other")
+        (self.worktree("task") / "unfinished").write_text("discard")
+        self.git("worktree", "add", "-qb", "other", str(self.worktree("other")))
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "❯ ◌ other" in self.screen(dashboard), "rows did not load")
+        self.tmux("send-keys", "-t", dashboard, "C-d", "C-d")
+        self.wait_until(lambda: "✓ removed task" in self.screen(dashboard), "rapid Ctrl-D did not remove task")
+        self.assertNotIn("ctrl-d force", self.screen(dashboard))
+        self.assertNotIn(pane, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.assertFalse(self.worktree("task").exists())
+        self.assertTrue(self.worktree("other").exists())
+        self.assertEqual(self.git("branch", "--format=%(refname:short)").split(), ["main", "other"])
+        self.assertEqual(self.registered(), {})
 
     def test_dashboard_escape_goes_back_and_ctrl_c_ends_it(self):
         dashboard = self.open_dashboard()

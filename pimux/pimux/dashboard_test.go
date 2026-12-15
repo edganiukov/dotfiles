@@ -411,8 +411,8 @@ func TestDashboardKeys(t *testing.T) {
 		{[]string{"down", "down", "down", "down", "down"}, "enter", effect{kind: "resume", target: "/repo/.worktrees/old", name: "old"}},
 		{[]string{"down", "down", "down", "down", "down", "down"}, "enter", effect{kind: "jump", target: "$4"}},
 		{nil, "ctrl+o", effect{kind: "shell", target: "%1", name: "fix-auth"}},
-		{nil, "ctrl+x", effect{kind: "ask-stop", target: "%1"}},
-		{[]string{"down", "down", "down"}, "ctrl+d", effect{kind: "ask-remove", target: "%2"}},
+		{nil, "ctrl+x", effect{kind: "ask-stop", target: "%1", request: &promptRequest{key: "ctrl+x", target: "%1"}}},
+		{[]string{"down", "down", "down"}, "ctrl+d", effect{kind: "ask-remove", target: "%2", request: &promptRequest{key: "ctrl+d", target: "%2"}}},
 		{nil, "ctrl+p", effect{kind: "scope"}},
 		{nil, "ctrl+r", effect{kind: "rows"}},
 		{nil, "esc", effect{kind: "last"}},
@@ -741,10 +741,12 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	// Ctrl-D, then Ctrl-D again in the prompt, forces at once.
 	d = loadedDashboard()
 	press(d, "down", "down", "down", "down", "down")
-	if e := press(d, "ctrl+d"); !reflect.DeepEqual(e, effect{kind: "ask-remove", target: w.Path}) {
+	d.rows[2].Path = w.Path
+	e := press(d, "ctrl+d")
+	if e.kind != "ask-remove" || e.target != w.Path {
 		t.Fatalf("ctrl-d = %+v", e)
 	}
-	d.update(askResult{kind: removePrompt, target: w.Path, removal: r})
+	d.update(askResult{request: e.request, kind: removePrompt, target: w.Path, removal: r})
 	typeText(d, "o")
 	if press(d, "ctrl+d"); len(d.queue) != 1 || d.prompt != noPrompt ||
 		!reflect.DeepEqual(d.queue[0].action, effect{kind: "remove", target: w.Path, removal: r, force: true, name: "old"}) {
@@ -757,10 +759,73 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	}
 }
 
+func TestDashboardPendingStop(t *testing.T) {
+	d := loadedDashboard()
+	e := press(d, "ctrl+x")
+	if dup := press(d, "ctrl+x"); dup.kind != "" {
+		t.Fatalf("duplicate stop query: %+v", dup)
+	}
+	// An early answer is neither a new task nor confirmation of an unseen prompt.
+	typeText(d, "y")
+	press(d, "enter")
+	d.update(askResult{request: e.request, kind: stopPrompt, target: e.target, pane: pane{ID: e.target}})
+	if d.prompt != stopPrompt || d.input != "" || len(d.queue) != 0 {
+		t.Fatalf("early answer: prompt %v, input %q, queue %+v", d.prompt, d.input, d.queue)
+	}
+}
+
+func TestDashboardPendingRemoval(t *testing.T) {
+	w := workspace{Path: "/repo/.worktrees/outer/.worktrees/task", Main: "/repo/.worktrees/outer", Name: "task"}
+	start := func() (*dashboard, askResult) {
+		d := loadedDashboard()
+		d.rows[0].Path = w.Path
+		e := press(d, "ctrl+d")
+		if e.kind != "ask-remove" || len(d.queue) != 0 {
+			t.Fatalf("first ctrl-d = %+v, queue %+v", e, d.queue)
+		}
+		return d, askResult{request: e.request, kind: removePrompt, target: e.target, removal: removal{w: w, stopPane: e.target}}
+	}
+	d, result := start()
+	if e := press(d, "ctrl+d"); e.kind != "" || len(d.queue) != 0 {
+		t.Fatalf("second ctrl-d must wait for the first lookup: %+v, queue %+v", e, d.queue)
+	}
+	d.update(result)
+	if d.prompt != noPrompt || len(d.queue) != 1 || !d.queue[0].action.force || d.queue[0].action.target != "%1" {
+		t.Fatalf("rapid force: prompt %v, queue %+v", d.prompt, d.queue)
+	}
+	d, result = start()
+	press(d, "ctrl+d", "esc", "ctrl+d")
+	d.update(result) // the cancelled lookup, even though the same pane is selected again
+	if d.prompt != noPrompt || len(d.queue) != 0 {
+		t.Fatal("cancelled lookup reopened a prompt or forced removal")
+	}
+	d, result = start()
+	press(d, "ctrl+d")
+	result.err = errors.New("foreign lock")
+	d.update(result)
+	if d.prompt != failure || len(d.queue) != 0 {
+		t.Fatal("force bypassed the lookup failure")
+	}
+	d, result = start()
+	press(d, "ctrl+d")
+	result.removal.w = workspace{Path: w.Main, Main: "/repo", Name: "outer"}
+	d.update(result)
+	if len(d.queue) != 0 {
+		t.Fatal("forced a parent workspace instead of the one selected")
+	}
+	d, result = start()
+	press(d, "down", "down", "down", "ctrl+d")
+	d.update(result)
+	if d.prompt != noPrompt || len(d.queue) != 0 {
+		t.Fatal("delayed result for a previous selection was applied")
+	}
+}
+
 func TestDashboardCleanUp(t *testing.T) {
 	stopped := func(name, status string) row {
 		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "")
-		r.Path, r.Root = r.ID, "/repo"
+		r.Session, r.Path, r.Root = name, r.ID, "/repo"
+		r.Name = "custom Pi name"
 		return r
 	}
 	live := makeRow("%1", "live", "1.0", "repo", done, "", "1m", "")
@@ -1096,7 +1161,9 @@ func TestDashboardQueue(t *testing.T) {
 	}
 	// Its workspace appears before its session: the new session's row stands for it.
 	d.update(d.refresh(true))
-	d.update(rowsResult{rows: append(dashboardRows(), makeRow("/repo/.worktrees/fix-login", "fix-login", "-", "repo", "stopped", "changes", "1s", ""))})
+	workspaceRow := makeRow("/repo/.worktrees/fix-login", "custom Pi name", "-", "repo", "stopped", "changes", "1s", "")
+	workspaceRow.Session = "fix-login"
+	d.update(rowsResult{rows: append(dashboardRows(), workspaceRow)})
 	if got := sectionText(d.sections()); got != sections {
 		t.Fatalf("sections while creating = %q", got)
 	}

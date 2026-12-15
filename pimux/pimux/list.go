@@ -19,6 +19,7 @@ type row struct {
 	State                                       agentState
 	Name, Location, Project, Status, Age, Title string
 	Path, Activity, Root                        string
+	Session                                     string // tmux name, or the Git branch for a stopped worktree
 }
 
 // The rank groups the list: waiting first, then busy, done, idle and stopped.
@@ -65,8 +66,8 @@ func stateAge(since string, now time.Time) string {
 
 // An empty status keeps the state's own label; stopped rows pass the reason
 // they can or cannot be removed instead.
-func makeRow(id, session, location, project string, state agentState, status, age, title string) row {
-	if title == session {
+func makeRow(id, name, location, project string, state agentState, status, age, title string) row {
+	if title == name {
 		title = ""
 	}
 
@@ -74,9 +75,9 @@ func makeRow(id, session, location, project string, state agentState, status, ag
 	if status != "" {
 		label = status
 	}
-	r := row{Rank: rank, ID: id, Display: fmt.Sprintf("%s %-12s %-5s %-14s %-8s %4s  %s",
-		icon, truncate(session, 12), location, truncate(project, 14), label, age, truncate(title, 40))}
-	r.State, r.Name, r.Location, r.Project, r.Status, r.Age, r.Title = state, session, location, project, status, age, title
+	r := row{Rank: rank, ID: id, Display: fmt.Sprintf("%s %-20s %-5s %-14s %-8s %4s  %s",
+		icon, truncate(name, 20), location, truncate(project, 14), label, age, truncate(title, 40))}
+	r.State, r.Name, r.Location, r.Project, r.Status, r.Age, r.Title = state, name, location, project, status, age, title
 	return r
 }
 

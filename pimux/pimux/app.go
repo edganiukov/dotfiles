@@ -417,6 +417,11 @@ func (a *app) removability(w workspace, panes []pane) string {
 	return "merged"
 }
 
+// Both the pane's cwd and the workspace shown in the list must agree.
+func (p pane) inWorkspace(path string) bool {
+	return within(p.Path, path) && cmp.Or(p.AgentWorkspace, p.Workspace, path) == path
+}
+
 func (a *app) checkRemovable(w workspace, stopPane, pull string) error {
 	if stopPane != "" {
 		p, err := a.paneInfo(stopPane)
@@ -426,7 +431,7 @@ func (a *app) checkRemovable(w workspace, stopPane, pull string) error {
 		if p.State != done {
 			return fmt.Errorf("Pi is not done; stop it before removing the workspace")
 		}
-		if !within(p.Path, w.Path) {
+		if !p.inWorkspace(w.Path) {
 			return fmt.Errorf("Pi pane has moved out of the workspace; select it again")
 		}
 	}
@@ -481,29 +486,38 @@ func (a *app) checkLock(w workspace) error {
 
 // Every pane a forced removal closes: in the workspace, in a session
 // associated with it, or Pi registered there. The UI pane is never one.
-func (a *app) workspacePanes(w workspace) ([]string, error) {
+func (a *app) workspacePanes(w workspace, target string) ([]string, error) {
 	panes, err := a.panes()
 	if err != nil {
 		return nil, fmt.Errorf("could not check active tmux panes: %w", err)
 	}
+	// Revalidate the selected agent or shell session against the same
+	// snapshot used to close panes. Force cannot follow a moved target.
+	found := !strings.HasPrefix(target, "%") && !strings.HasPrefix(target, "$")
 	var ids []string
 	for _, p := range panes {
+		if (p.ID == target && p.Pi && p.inWorkspace(w.Path)) || (p.SessionID == target && p.Workspace == w.Path) {
+			found = true
+		}
 		if usesWorkspace(p, w.Path) {
 			ids = append(ids, p.ID)
 		}
+	}
+	if !found {
+		return nil, fmt.Errorf("selected pane or session has moved or stopped; select it again")
 	}
 	return ids, nil
 }
 
 // Says exactly what ctrl-d in the removal prompt would destroy.
-func (a *app) forceLine(w workspace, stopPane string, state agentState) ([]string, error) {
-	panes, err := a.workspacePanes(w)
+func (a *app) forceLine(w workspace, target string, state agentState) ([]string, error) {
+	panes, err := a.workspacePanes(w, target)
 	if err != nil {
 		return nil, err
 	}
 	others := 0
 	for _, id := range panes {
-		if id != stopPane {
+		if id != target {
 			others++
 		}
 	}
@@ -520,7 +534,7 @@ func (a *app) forceLine(w workspace, stopPane string, state agentState) ([]strin
 		return nil, err
 	}
 	commits, _ := strconv.Atoi(unmerged)
-	return forceSummary(stopPane != "", state, others, commits, files), nil
+	return forceSummary(strings.HasPrefix(target, "%"), state, others, commits, files), nil
 }
 
 // Respawning a shell in dir stops Pi and anything else running in the
@@ -610,8 +624,19 @@ func (a *app) stopConfirmed(target string) error {
 	return a.run("tmux", "kill-pane", "-t", target)
 }
 
-func (a *app) openSession(w workspace, session string, command ...string) error {
+func (a *app) openSession(w workspace, session string, resume bool) error {
+	var command []string
 	if w.Main != "" {
+		// Don't start Pi under a fallback name or leave a new session
+		// running if its registry cannot be read.
+		registered, err := loadRegistry()
+		if err != nil {
+			return err
+		}
+		w.PiName = registered[w.Path].PiName
+		if resume {
+			command = []string{"pi", "--continue", "--name", cmp.Or(w.PiName, w.Name)}
+		}
 		if err := a.setWorkspaceLock(w, true); err != nil {
 			return err
 		}
@@ -667,7 +692,7 @@ func (a *app) resume(target string) error {
 	if err != nil {
 		return err
 	}
-	return a.openSession(w, session, "pi", "--continue", "--name", w.Name)
+	return a.openSession(w, session, true)
 }
 
 func (a *app) shell(target string) error {
@@ -687,7 +712,7 @@ func (a *app) shell(target string) error {
 		if err != nil {
 			path = p.Path
 		}
-		return a.openSession(workspace{Path: path}, p.SessionID)
+		return a.openSession(workspace{Path: path}, p.SessionID, false)
 	}
 	w, err := a.workspaceInfo(target)
 	if err != nil {
@@ -697,7 +722,7 @@ func (a *app) shell(target string) error {
 	if err != nil {
 		return err
 	}
-	return a.openSession(w, session)
+	return a.openSession(w, session, false)
 }
 
 // A removal prompt's facts, and what confirming it acts on.
@@ -744,7 +769,7 @@ func (a *app) remove(target string) error {
 	if !forced && answer != r.w.Name {
 		return nil
 	}
-	return a.removeConfirmed(r, forced)
+	return a.removeConfirmed(target, r, forced)
 }
 
 func (a *app) prepareRemoval(target string) (removal, error) {
@@ -771,14 +796,14 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 	if err := a.checkLock(w); err != nil {
 		return removal{}, err
 	}
-	force, err := a.forceLine(w, stopPane, state)
+	force, err := a.forceLine(w, target, state)
 	if err != nil {
 		return removal{}, err
 	}
 	return removal{w: w, stopPane: stopPane, label: label, refused: a.checkRemovable(w, stopPane, ""), force: force}, nil
 }
 
-func (a *app) removeConfirmed(r removal, forced bool) (err error) {
+func (a *app) removeConfirmed(target string, r removal, forced bool) (err error) {
 	// Re-resolve branch conventions and recheck state, other panes and files
 	// after confirmation, before stopping anything or deleting any data.
 	stopPane := r.stopPane
@@ -786,13 +811,16 @@ func (a *app) removeConfirmed(r removal, forced bool) (err error) {
 	if err != nil {
 		return err
 	}
+	if w.Path != r.w.Path || w.Main != r.w.Main || w.Name != r.w.Name {
+		return fmt.Errorf("workspace has changed; select it again")
+	}
 	var panes []string
 	if forced {
-		// Force overrides every other check and takes every pane using the workspace.
+		// Force takes every pane using the confirmed workspace.
 		if err := a.checkLock(w); err != nil {
 			return err
 		}
-		if panes, err = a.workspacePanes(w); err != nil {
+		if panes, err = a.workspacePanes(w, target); err != nil {
 			return err
 		}
 	} else {
@@ -1197,12 +1225,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			continue
 		}
 		piSessions[p.SessionID] = true
-		path := p.Path
-		if p.AgentWorkspace != "" {
-			path = p.AgentWorkspace
-		} else if p.Workspace != "" {
-			path = p.Workspace
-		}
+		path := cmp.Or(p.AgentWorkspace, p.Workspace, p.Path)
 		if scope != "" {
 			// Another repository can be checked out inside the project's
 			// directory, so compare main worktrees rather than paths.
@@ -1210,16 +1233,14 @@ func (a *app) agentRows(scope string) ([]row, error) {
 				continue
 			}
 		}
-		title := p.Title
+		var question string
 		if p.State == wait {
 			if screen, err := a.output("tmux", "capture-pane", "-p", "-t", p.ID); err == nil {
-				if question := promptQuestion(screen); question != "" {
-					title = question
-				}
+				question = promptQuestion(screen)
 			}
 		}
-		r := makeRow(p.ID, p.Session, p.Location, a.project(path), p.State, "", stateAge(p.Since, now), title)
-		r.Path, r.Activity, r.Root = path, p.Activity, cmp.Or(mainOf(path), path)
+		r := makeRow(p.ID, cmp.Or(p.Title, p.Session), p.Location, a.project(path), p.State, "", stateAge(p.Since, now), question)
+		r.Session, r.Path, r.Activity, r.Root = p.Session, path, p.Activity, cmp.Or(mainOf(path), path)
 		if since, err := strconv.ParseInt(p.Since, 10, 64); err == nil && since > 0 {
 			r.Since = since
 		}
@@ -1276,6 +1297,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			if info, err := os.Stat(tree.Path); err != nil || !info.IsDir() {
 				continue
 			}
+			w.PiName = registered[w.Path].PiName
 			// Adopt sessions made before session-level associations existed.
 			for _, p := range panes {
 				if p.Workspace == "" && p.Session == w.Name && within(p.Path, w.Path) {
@@ -1296,7 +1318,13 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			for _, p := range panes {
 				if p.Workspace == w.Path || (p.Pi && (within(p.Path, w.Path) || p.AgentWorkspace == w.Path)) {
 					active = true
-					break
+					if p.Pi && p.Title != "" && p.inWorkspace(w.Path) {
+						w.PiName = p.Title
+						if w.PiName == w.Name {
+							w.PiName = ""
+						}
+						break
+					}
 				}
 			}
 			if active {
@@ -1309,9 +1337,9 @@ func (a *app) agentRows(scope string) ([]row, error) {
 			// A stopped workspace has no live state to age, so date it by its
 			// last commit: that is how stale the branch itself is.
 			committed, _ := a.git(main, "log", "-1", "--format=%ct", "refs/heads/"+tree.Branch)
-			r := makeRow(tree.Path, tree.Branch, "-", filepath.Base(main), "stopped",
+			r := makeRow(tree.Path, cmp.Or(w.PiName, w.Name), "-", filepath.Base(main), "stopped",
 				a.removability(w, panes), stateAge(committed, now), "")
-			r.Path, r.Root = tree.Path, main
+			r.Session, r.Path, r.Root = w.Name, tree.Path, main
 			if since, err := strconv.ParseInt(committed, 10, 64); err == nil && since > 0 {
 				r.Since = since
 			}
@@ -1333,8 +1361,9 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		if scope != "" && mainOf(p.Workspace) != scope {
 			continue
 		}
-		r := makeRow(p.SessionID, p.Session, "-", a.project(p.Workspace), "stopped", "session", "", "")
-		r.Path, r.Root = p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
+		name := cmp.Or(registered[p.Workspace].PiName, p.Session)
+		r := makeRow(p.SessionID, name, "-", a.project(p.Workspace), "stopped", "session", "", "")
+		r.Session, r.Path, r.Root = p.Session, p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
 		rows = append(rows, r)
 	}
 	sort.Slice(rows, func(i, j int) bool {

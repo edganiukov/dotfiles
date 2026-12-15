@@ -6,6 +6,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 export type AgentState = "busy" | "done" | "wait";
 
@@ -15,6 +16,19 @@ export const inTmux = Boolean(pane);
 
 // A standalone binary need not be on the PATH of the shell that started Pi.
 let pimux = "pimux";
+const run = promisify(execFile);
+
+async function runPimux(...args: string[]) {
+	const options = { timeout: 10_000 };
+	try {
+		await run(pimux, args, options);
+	} catch (error) {
+		// The standalone binary may have moved since the server was set up.
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT" || pimux === "pimux") throw error;
+		pimux = "pimux";
+		await run(pimux, args, options);
+	}
+}
 
 /**
  * Publish a state, or clear the pane's state when called with nothing.
@@ -37,32 +51,39 @@ export function publish(state?: AgentState) {
 	execFile("tmux", args, () => execFile("tmux", ["refresh-client", "-S"], () => {}));
 }
 
+// tmux treats a trailing semicolon as a command separator even in argv.
+function optionValue(text: string) {
+	return text.replace(/;$/, "\\;");
+}
+
+function sessionOption(target: string, label?: string) {
+	// list-panes returns unescaped records delimited by newline and U+001F.
+	label = label?.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+	return label
+		? ["set-option", "-p", "-t", target, "@agent_session", optionValue(label)]
+		: ["set-option", "-pu", "-t", target, "@agent_session"];
+}
+
 /** Publish the agent identity and register/release its worktree protection. */
-export async function publishName(name?: string) {
+export async function publishName(name?: string, label?: string) {
 	if (!pane) return;
 
 	const args = name
 		? ["set-option", "-p", "-t", pane, "@agent_name", name]
 		: ["set-option", "-pu", "-t", pane, "@agent_name"];
 
-	await new Promise<void>((resolve, reject) => {
-		execFile("tmux", [...args, ";", "show-option", "-gqv", "@pimux_binary"], (tmuxError, path) => {
-			if (tmuxError) return resolve();
-			pimux = path.trimEnd() || "pimux";
-			execFile(pimux, [name === "pi" ? "protect" : "release", pane], { timeout: 10_000 }, (error) => {
-				// State publishing still works when pimux is not installed.
-				if (error && error.code !== "ENOENT") reject(error);
-				else resolve();
-			});
-		});
-	});
+	// protect and release parse the pane record, so replace any stale label first.
+	const { stdout } = await run("tmux", [...args, ";", ...sessionOption(pane, label),
+		";", "show-option", "-gqv", "@pimux_binary"]);
+	pimux = stdout.trimEnd() || "pimux";
+	await runPimux(name === "pi" ? "protect" : "release", pane);
 }
 
 /** Show the pimux dashboard, if one is running. Without pimux this does nothing. */
 export function pimuxBack() {
 	if (!pane) return;
 
-	execFile(pimux, ["back"], () => {});
+	void runPimux("back").catch(() => {});
 }
 
 let activityShown: string | undefined;
@@ -75,7 +96,7 @@ function setActivity(text?: string) {
 	activityShown = text;
 	activityAt = Date.now();
 	const args = text
-		? ["set-option", "-p", "-t", pane, "@agent_activity", text]
+		? ["set-option", "-p", "-t", pane, "@agent_activity", optionValue(text)]
 		: ["set-option", "-pu", "-t", pane, "@agent_activity"];
 	execFile("tmux", args, () => {});
 }
@@ -105,11 +126,5 @@ export function publishActivity(text?: string) {
 
 /** Label this pane's agent session for the agent list, or clear it. */
 export function publishSession(label?: string) {
-	if (!pane) return;
-
-	const args = label
-		? ["set-option", "-p", "-t", pane, "@agent_session", label]
-		: ["set-option", "-pu", "-t", pane, "@agent_session"];
-
-	execFile("tmux", args, () => {});
+	if (pane) execFile("tmux", sessionOption(pane, label), () => {});
 }

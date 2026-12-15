@@ -293,11 +293,16 @@ func TestRegistryRoundTrip(t *testing.T) {
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("expected only the registry and its lock: %v, %v", entries, err)
 	}
-	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := updateRegistry([]workspace{task}, nil); err == nil {
-		t.Fatal("overwrote an unreadable registry")
+	for _, invalid := range []string{"{broken", "null", `{"/repo":null}`} {
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := updateRegistry([]workspace{task}, nil); err == nil {
+			t.Fatal("accepted an unreadable registry")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != invalid {
+			t.Fatalf("overwrote bad registry: %q, %v", data, err)
+		}
 	}
 }
 

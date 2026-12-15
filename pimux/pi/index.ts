@@ -45,6 +45,19 @@ function sessionLabel(ctx: ExtensionContext): string | undefined {
 	return id ? id.slice(0, 8) : undefined;
 }
 
+// A failed lock must be visible without disabling labels, keys or cleanup.
+async function publishIdentity(ctx: ExtensionContext, name?: string) {
+	try {
+		await publishName(name, name ? sessionLabel(ctx) : undefined);
+	} catch (error) {
+		let reason = error instanceof Error ? error.message.trim() : String(error);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") reason += "; check PATH and run pimux init";
+		const message = `pimux: could not ${name ? "protect" : "release"} worktree: ${reason}`;
+		if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		else console.error(message);
+	}
+}
+
 // A tool call in a few words: the command for bash, the path for tools with one.
 function describeTool(name: string, args: Record<string, unknown>, cwd: string): string {
 	if (name === "bash" && typeof args.command === "string") return `bash: ${args.command.trim()}`;
@@ -74,8 +87,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		setState();
-		await publishName("pi");
-		publishSession(sessionLabel(ctx));
+		await publishIdentity(ctx, "pi");
 		if (ctx.mode !== "tui") return;
 		stopKeys = ctx.ui.onTerminalInput((data) => {
 			if ((data !== "\x1b[D" && data !== "\x1bOD") || prompting || ctx.ui.getEditorText() !== "") return undefined;
@@ -88,13 +100,12 @@ export default function (pi: ExtensionAPI) {
 		publishSession(event.name ?? sessionLabel(ctx));
 	});
 
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (_event, ctx) => {
 		stopKeys?.();
 		stopKeys = undefined;
 		publishActivity();
 		setState();
-		await publishName();
-		publishSession();
+		await publishIdentity(ctx);
 	});
 
 	pi.events.on("supervisor:workers", (data) => {

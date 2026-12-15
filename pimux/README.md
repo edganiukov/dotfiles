@@ -26,7 +26,7 @@ and starts Pi in a tmux session named `fix-auth`.
 ## Dashboard
 
 Use **tmux prefix + <-** to toggle the dashboard. In Pi, press **<-** with an
-empty editor to return to it.
+empty editor to return to it. The list uses Pi’s session name when available.
 
 | Key | Action |
 | --- | --- |
@@ -35,7 +35,7 @@ empty editor to return to it.
 | `/` | Search sessions |
 | `Ctrl-N` | Create a session by name or `name@base` |
 | `Ctrl-O` | Open a shell in the worktree |
-| `Ctrl-X` | Stop Pi but keep the worktree and branch |
+| `Ctrl-X`, then `y` and `Enter` | Stop Pi and keep the worktree and branch under Not running |
 | `Ctrl-D` | Remove the worktree and branch after confirmation |
 | `?` | Show all shortcuts |
 

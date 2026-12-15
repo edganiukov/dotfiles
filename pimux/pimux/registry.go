@@ -11,7 +11,8 @@ import (
 
 // The registry remembers pimux-managed workspaces across tmux restarts and
 // reboots, so the list still scans projects no longer open in tmux. Git stays
-// the authority on what a workspace is; entries only say where to look.
+// the authority on what a workspace is; entries say where to look and
+// remember Pi's name when it differs from the branch.
 func registryPath() (string, error) {
 	dir := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(dir) {
@@ -40,6 +41,14 @@ func loadRegistry() (map[string]workspace, error) {
 	}
 	if err := json.Unmarshal(data, &registry); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if registry == nil {
+		return nil, fmt.Errorf("%s: expected a workspace registry, got null", path)
+	}
+	for key, w := range registry {
+		if key != w.Path || !filepath.IsAbs(key) || !filepath.IsAbs(w.Main) || !validName.MatchString(w.Name) {
+			return nil, fmt.Errorf("%s: invalid workspace entry %q", path, key)
+		}
 	}
 	return registry, nil
 }
