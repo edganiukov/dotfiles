@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"encoding/json"
@@ -55,12 +55,16 @@ func saveRegistry(registry map[string]workspace) error {
 	if err != nil {
 		return err
 	}
+	return writeAtomic(path, append(data, '\n'))
+}
+
+func writeAtomic(path string, data []byte) error {
 	next, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(next.Name())
-	_, writeErr := next.Write(append(data, '\n'))
+	_, writeErr := next.Write(data)
 	closeErr := next.Close()
 	if writeErr != nil {
 		return writeErr

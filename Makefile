@@ -1,4 +1,4 @@
-.PHONY: etc dwl kanshi swayimg user-dirs email mutt weechat tmux pimux
+.PHONY: etc dwl kanshi swayimg user-dirs email mutt weechat tmux
 
 CWD=$(shell pwd)
 
@@ -27,10 +27,7 @@ vim:
 	curl -sfLo $(HOME)/.vim/autoload/plug.vim --create-dirs \
 		https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
 
-pimux:
-	$(MAKE) -C "$(CWD)/tmux/plugins/pimux" install
-
-tmux: pimux
+tmux:
 	ln -sf $(CWD)/tmux.conf $(HOME)/.tmux.conf
 	ln -sfn $(CWD)/tmux $(HOME)/.tmux
 

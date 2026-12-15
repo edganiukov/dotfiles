@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"bytes"
@@ -313,6 +313,10 @@ func parseEvent(b []byte, timedOut bool) (any, int) {
 			return key{name: "right"}, end + 1
 		case "[D", "OD":
 			return key{name: "left"}, end + 1
+		case "[1;5C":
+			return key{name: "ctrl+right"}, end + 1
+		case "[1;5D":
+			return key{name: "ctrl+left"}, end + 1
 		case "[H", "OH", "[1~":
 			return key{name: "home"}, end + 1
 		case "[F", "OF", "[4~":

@@ -1,6 +1,6 @@
 """Integration tests using temporary Git repositories and an isolated tmux server.
 
-Run with: python3 -m unittest discover -s tmux/plugins/pimux/tests -v
+Run with: python3 -m unittest discover -s tests -v
 Only pi, fzf, and client switching are stubbed; no real agent is started.
 Each test works in its own temporary directory: its cwd, its panes and Git's
 discovery stay there, so it never sees the repository the suite runs from.
@@ -25,24 +25,22 @@ import unittest
 
 PLUGIN = Path(__file__).resolve().parents[1]
 # run.py builds it once for all the processes it starts.
-BINARY = Path(os.environ.get("PIMUX_TEST_BINARY") or PLUGIN / "pimux")
+BINARY = Path(os.environ.get("PIMUX_TEST_BINARY") or PLUGIN / "bin" / "pimux")
 TMUX = shutil.which("tmux")
 SEP = "\x1f"
 
 
-def build(binary):
-    # Without VCS stamping, Go does not ask Git about the repository the
-    # suite runs from.
-    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-o", str(binary), "."],
-                   cwd=PLUGIN, env=dict(os.environ, CGO_ENABLED="0"), check=True)
+def build():
+    if not os.environ.get("PIMUX_TEST_BINARY"):
+        subprocess.run(["make", "build"], cwd=PLUGIN, check=True,
+                       env=dict(os.environ, GOFLAGS="-buildvcs=false"))
 
 
 @unittest.skipUnless(TMUX and shutil.which("git"), "requires tmux and git")
 class AgentsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not os.environ.get("PIMUX_TEST_BINARY"):
-            build(BINARY)
+        build()
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="pimux-")
@@ -68,7 +66,8 @@ class AgentsTest(unittest.TestCase):
         # tmux without -S never reaches the user's server either.
         self.env = dict(self.git_env, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
                         TMPDIR=str(self.root), TMUX_TMPDIR=str(self.root), TEST_DIR=str(self.root),
-                        TEST_SOCKET=self.socket, REAL_TMUX=TMUX, XDG_STATE_HOME=str(self.root / "state"))
+                        TEST_SOCKET=self.socket, REAL_TMUX=TMUX, XDG_STATE_HOME=str(self.root / "state"),
+                        XDG_CONFIG_HOME=str(self.root / "config"))
         self.registry = self.root / "state" / "pimux" / "sessions.json"
         # Pi's settings come from HOME, the temporary root, not the user's.
         for key in ("TMUX", "TMUX_PANE", "PI_CODING_AGENT_DIR"):
@@ -281,7 +280,7 @@ sys.exit(130)
         # Keep the historical entrypoint names in the behaviour tests; only
         # this adapter changes while the implementation migrates to Go.
         commands = {
-            "pimux.tmux": ["sh", str(PLUGIN / "pimux.tmux")],
+            "pimux.tmux": [str(PLUGIN / "tmux" / "pimux.tmux")],
             "pimux-list.sh": [str(BINARY), "list"],
             "pimux-new.sh": [str(BINARY), "new"],
             "pimux-action.sh": [str(BINARY), "action"],
@@ -440,6 +439,9 @@ sys.exit(130)
         result = self.run_script("pimux-new.sh", args=("task",), TMUX="", TMUX_PANE="", TMUX_TMPDIR=str(tmp))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.wait_for_pi()
+        self.assertTrue((self.root / ".pi/agent/extensions/pimux/index.ts").is_file())
+        self.assertIn("pimux", subprocess.check_output([TMUX, "-S", str(socket), "list-keys",
+                                                       "-T", "prefix", "Left"], text=True))
         self.assertIn("locked pimux: " + str(socket), self.git("worktree", "list", "--porcelain"))
         pane = subprocess.check_output([TMUX, "-S", str(socket), "list-panes", "-a", "-F", "#{pane_id}"], text=True).strip()
         subprocess.check_call([TMUX, "-S", str(socket), "set-option", "-p", "-t", pane, "@agent_state", "done"])
@@ -923,22 +925,124 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
                 for option in options:
                     self.assertEqual(self.tmux("display-message", "-p", f"#{{E:{option}}}"), expected)
 
-    def test_config_places_indicator_before_tab_label(self):
-        options = ("window-status-format", "window-status-current-format")
-        config = (PLUGIN.parents[2] / "tmux.conf").read_text()
-        for line in config.splitlines():
-            if any(line.startswith(f"setw -g {option} ") for option in options):
-                _, _, option, value = line.split(maxsplit=3)
-                self.tmux("set-option", "-g", option, value.strip('"'))
+    def test_list_sets_up_stock_tmux_once_without_markers(self):
+        options = ("window-status-format", "window-status-current-format", "status-right")
+        before = {key: self.tmux("show-option", "-gqv", key) for key in options}
         self.tmux("rename-window", "pi")
         self.tmux("set-option", "-p", "-t", "%0", "@agent_name", "pi")
         self.tmux("set-option", "-p", "-t", "%0", "@agent_state", "busy")
-        self.run_script("pimux.tmux")
+        result = self.pimux("list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("run-shell", self.tmux("list-keys", "-T", "prefix", "Left"))
+        self.assertIn("display-popup", self.tmux("list-keys", "-T", "prefix", "a"))
+        self.assertTrue((self.root / ".pi/agent/extensions/pimux/index.ts").is_file())
+        self.assertFalse((self.root / ".tmux.conf").exists())
+        after = {key: self.tmux("show-option", "-gqv", key) for key in options}
         for option in options:
-            with self.subTest(option=option):
-                status = self.tmux("display-message", "-p", f"#{{E:{option}}}")
-                self.assertIn("#[fg=#FABD2F]◌#[default] 0:pi", status)
-                self.assertNotIn("(◌)", status)
+            self.assertTrue(after[option].endswith(before[option]))
+        self.assertEqual(after["status-right"].count(" status)"), 1)
+        result = self.pimux("init")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(after, {key: self.tmux("show-option", "-gqv", key) for key in options})
+        for option in options[:2]:
+            status = self.tmux("display-message", "-p", f"#{{E:{option}}}")
+            self.assertTrue(status.startswith("#[fg=#FABD2F]◌#[default] 0:pi"), status)
+
+    def test_setup_fast_path_and_binary_change_preserve_user_formats(self):
+        binary = self.root / "standalone"
+        shutil.copy2(BINARY, binary)
+        self.tmux("rename-window", "title")
+        self.tmux("set-option", "-g", "window-status-format", "before #{pimux}#W")
+        self.tmux("set-option", "-g", "window-status-current-format", "#I:#W no marker")
+        self.tmux("set-option", "-g", "status-right", "L#{pimux_blocked}R")
+        self.tmux("set-option", "-p", "@agent_name", "pi")
+        self.tmux("bind-key", "Left", "display-message", "mine")
+
+        def launch():
+            result = subprocess.run([str(binary), "--fzf"], cwd=self.repo, env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+        launch()
+        # Emulate a change in tmux.conf. An unchanged binary skips reinitialization.
+        self.tmux("set-option", "-g", "@pimux-idle-icon", "X")
+        self.tmux("set-option", "-ag", "window-status-format", " after")
+        launch()
+        self.assertIn("▢", self.tmux("display-message", "-p", "#{E:window-status-format}"))
+        os.utime(binary, (1, 1))
+        launch()
+        self.assertEqual(self.tmux("display-message", "-p", "#{E:window-status-format}"),
+                         "before #[fg=#B8BB26]X#[default] title after")
+        self.assertEqual(self.tmux("show-option", "-gqv", "window-status-current-format"), "#I:#W no marker")
+        self.assertIn("mine", self.tmux("list-keys", "-T", "prefix", "Left"))
+        # Moving the binary also updates existing commands without a config reload.
+        binary = binary.rename(self.root / "moved")
+        launch()
+        self.assertEqual(self.tmux("show-option", "-gqv", "status-right"), f"L#('{binary}' status)R")
+        self.assertIn(str(binary), self.tmux("list-keys", "-T", "prefix", "a"))
+        self.assertEqual(self.tmux("show-option", "-gqv", "@pimux_binary"), str(binary))
+
+    def test_setup_repairs_only_changed_pi_files_in_custom_dir(self):
+        agent = self.root / "my agent"
+        extensions = agent / "extensions"
+        target = extensions / "pimux"
+        target.mkdir(parents=True)
+        (target / "index.ts").write_text("old version")
+        unrelated = extensions / "tmux.ts"
+        unrelated.write_text("// unrelated extension")
+        files = ("index.ts", "lib/notify.ts", "lib/tmux-agent-state.ts")
+        result = self.pimux("init", PI_CODING_AGENT_DIR=str(agent))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in files:
+            self.assertEqual((target / name).read_bytes(), (PLUGIN / "pi" / name).read_bytes())
+            os.utime(target / name, (1, 1))
+        stale = target / "lib/notify.ts"
+        stale.write_text("old version")
+        (target / "lib/tmux-agent-state.ts").unlink()
+        with stale.open() as original:
+            result = self.pimux("list", PI_CODING_AGENT_DIR=str(agent))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(original.read(), "old version")  # replaced, not overwritten in place
+        for name in files:
+            self.assertEqual((target / name).read_bytes(), (PLUGIN / "pi" / name).read_bytes())
+        self.assertCountEqual((str(p.relative_to(target)) for p in target.rglob("*") if p.is_file()), files)
+        self.assertEqual((target / "index.ts").stat().st_mtime, 1)
+        self.assertEqual(unrelated.read_text(), "// unrelated extension")
+        self.assertFalse((self.root / ".pi").exists())
+
+    def test_hot_commands_do_not_run_setup(self):
+        snapshot, scope = self.root / "snapshot", self.root / "scope"
+        snapshot.touch()
+        scope.touch()
+        for args in (("status",), ("list", "--rows"), ("list", "--refresh"), ("list", "--scope"),
+                     ("protect", "%0"), ("release", "%0"), ("back",)):
+            result = self.pimux(*args, PIMUX_ROWS_FILE=str(snapshot), PIMUX_SCOPE_FILE=str(scope))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / ".pi").exists())
+        self.assertEqual(self.tmux("show-option", "-gqv", "@pimux_init"), "")
+
+    def test_failed_setup_does_not_mark_server_as_current(self):
+        self.tmux("set-option", "-g", "@pimux-key", "not-a-key")
+        self.assertNotEqual(self.pimux("init").returncode, 0)
+        self.assertEqual(self.tmux("show-option", "-gqv", "@pimux_init"), "")
+        self.tmux("set-option", "-gu", "@pimux-key")
+        result = self.pimux("list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("display-popup", self.tmux("list-keys", "-T", "prefix", "a"))
+        self.assertTrue(self.tmux("show-option", "-gqv", "@pimux_init"))
+
+    def test_tmux_config_can_run_init_before_first_launch(self):
+        config = self.root / ".tmux.conf"
+        settings = 'setw -g window-status-format "left #{pimux}right"\n' + "run-shell 'pimux init'\n"
+        config.write_text(settings)
+        self.tmux("source-file", str(config))
+        self.assertIn("run-shell", self.tmux("list-keys", "-T", "prefix", "Left"))
+        self.tmux("set-option", "-p", "@agent_name", "pi")
+        self.tmux("set-option", "-g", "@pimux-idle-icon", "ready")
+        self.tmux("source-file", str(config))
+        self.assertEqual(self.tmux("display-message", "-p", "#{E:window-status-format}"),
+                         "left #[fg=#B8BB26]ready#[default] right")
+        self.assertEqual(config.read_text(), settings)
 
     def test_status_ignores_non_pi_state(self):
         self.tmux("set-option", "-g", "window-status-format", "#{pimux}")
@@ -1311,8 +1415,9 @@ sys.exit(130)
         lines = (self.root / "raw-header").read_text().rstrip("\n").split("\n")
         self.assertGreater(len(lines), 1, "long question was not folded")
         self.assertLessEqual(max(len(l) for l in lines), 40 - 4)
-        self.assertEqual(" ".join(" ".join(lines).split()),
-                         f"Remove {workspace} and branch task? Type task to confirm: ctrl-d to force")
+        # Wrapping keeps spaces and may split a long temporary path mid-word.
+        self.assertEqual("".join(lines[:-1]), f"Remove {workspace} and branch task? Type task to confirm:")
+        self.assertEqual(lines[-1], "ctrl-d to force")
         # The input row has its own short prompt, so typing is on a new line.
         self.assertEqual((self.root / "raw-prompt").read_text(), "> ")
 
@@ -2011,16 +2116,16 @@ time.sleep(600)
     def test_launcher_reports_missing_installed_binary(self):
         (self.bin / "pimux").unlink()
         self.executable("tmux", '#!/bin/sh\nprintf "%s\\n" "$*"\n')
-        result = subprocess.run(["/bin/sh", str(PLUGIN / "pimux.tmux")],
+        result = subprocess.run(["/bin/sh", str(PLUGIN / "tmux/pimux.tmux")],
                                 env=dict(self.env, PATH=str(self.bin)), capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("not found on PATH", result.stdout)
-        self.assertIn("make pimux", result.stdout)
+        self.assertIn("make install", result.stdout)
 
     def test_installed_binary_callbacks_work_from_a_path_with_spaces_and_quotes(self):
         install = self.root / "plugin with 'quotes'"
         binary = install / "pimux"
-        result = subprocess.run(["make", "pimux"], cwd=PLUGIN.parents[2],
+        result = subprocess.run(["make", "install"], cwd=PLUGIN,
                                 env=dict(os.environ, GOBIN=str(install), GOFLAGS="-buildvcs=false"),
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2028,8 +2133,7 @@ time.sleep(600)
         self.tmux("set-option", "-g", "status-right", "#{pimux_blocked}")
         self.tmux("set-option", "-p", "-t", "%0", "@agent_name", "pi")
         self.tmux("set-option", "-p", "-t", "%0", "@agent_state", "wait")
-        result = subprocess.run(["sh", str(PLUGIN / "pimux.tmux")],
-                                env=dict(self.env, PATH=f"{install}:{self.env['PATH']}"), capture_output=True)
+        result = subprocess.run([str(binary), "init"], env=self.env, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         status = self.tmux("show-option", "-gqv", "status-right")
         self.assertIn("plugin with", status)
@@ -2107,8 +2211,10 @@ time.sleep(600)
         the dashboard only Ctrl-R brings another."""
         def refreshed():
             if not predicate():
+                # A second Ctrl-R invalidates discovery in progress. Give the
+                # first one time to finish even under parallel test load.
                 self.keys(dashboard, "C-r")
-                time.sleep(0.2)
+                time.sleep(0.5)
             return predicate()
         self.wait_until(refreshed, message)
 
@@ -2225,7 +2331,7 @@ time.sleep(600)
                                                       " @notes.md first line\nsecond line"])
 
     def test_dashboard_task_takes_new_lines_and_the_editor(self):
-        # As in tmux.conf: tmux sends Shift-Enter apart from Enter only to a
+        # tmux sends Shift-Enter apart from Enter only to a
         # pane that asks for it, as the dashboard does.
         self.tmux("set-option", "-g", "extended-keys", "on")
         self.tmux("set-option", "-g", "extended-keys-format", "csi-u")
@@ -2717,6 +2823,32 @@ while data := os.read(0, 4096):
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertFalse(workspace.exists())
         self.assertIn(shell, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+    def test_plain_pimux_bootstraps_a_new_server_before_attaching(self):
+        self.stop_tmux(self.socket)
+        env = dict(self.env, TERM="xterm-256color")
+        env.pop("TMUX")
+        env.pop("TMUX_PANE")
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        client = subprocess.Popen([str(BINARY)], cwd=self.repo, env=env,
+                                  stdin=slave, stdout=slave, stderr=slave)
+        try:
+            def attached():
+                return subprocess.run([TMUX, "-S", self.socket, "list-clients"], env=env,
+                                      capture_output=True).stdout
+            self.wait_until(attached, "plain pimux did not start and attach to a new server")
+            self.assertIn("run-shell", self.tmux("list-keys", "-T", "prefix", "Left"))
+            self.assertIn("display-popup", self.tmux("list-keys", "-T", "prefix", "a"))
+            self.assertTrue((self.root / ".pi/agent/extensions/pimux/index.ts").is_file())
+            self.tmux("detach-client")
+            self.assertEqual(client.wait(timeout=5), 0)
+        finally:
+            if client.poll() is None:
+                client.terminate()
+                client.wait(timeout=5)
 
     def test_dashboard_key_is_bound_by_init(self):
         result = self.run_script("pimux.tmux")

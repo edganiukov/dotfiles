@@ -1,0 +1,56 @@
+# pimux
+
+Run Pi agents in parallel, each in its own Git worktree and tmux session.
+The dashboard shows who needs input, what’s running, and what’s ready for review.
+
+## Quick start
+
+Requires Git, tmux, and Pi on Linux or macOS. From the repository root with Go 1.22+:
+
+```sh
+go install  # or make install
+```
+
+Put the install directory (usually `~/go/bin`) on `PATH`.
+
+Run `pimux` from a Git repository. Type a task and press **Enter** to start
+an agent, or choose a branch name and base yourself:
+
+```sh
+pimux new fix-auth@main
+```
+
+This creates branch `fix-auth` from `main`, checks it out in `.worktrees/fix-auth`,
+and starts Pi in a tmux session named `fix-auth`.
+
+## Dashboard
+
+Use **tmux prefix + <-** to toggle the dashboard. In Pi, press **<-** with an
+empty editor to return to it.
+
+| Key | Action |
+| --- | --- |
+| `up` / `down`, then `Enter` | Open or resume a session |
+| `->` | Preview an agent and reply without switching sessions |
+| `/` | Search sessions |
+| `Ctrl-N` | Create a session by name or `name@base` |
+| `Ctrl-O` | Open a shell in the worktree |
+| `Ctrl-X` | Stop Pi but keep the worktree and branch |
+| `Ctrl-D` | Remove the worktree and branch after confirmation |
+| `?` | Show all shortcuts |
+
+**Pressing `Ctrl-D` again forces removal** and can discard local changes and unmerged commits.
+
+For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
+
+## Setup and updates
+
+`make build` produces a standalone `bin/pimux`. On launch, pimux updates changed
+files in `~/.pi/agent/extensions/pimux/` and configures the running tmux server.
+After replacing the binary, run `pimux` again and use `/reload` in existing Pi sessions.
+
+pimux never edits `tmux.conf`. To enable bindings before the first launch, add:
+
+```tmux
+run-shell 'pimux init'
+```

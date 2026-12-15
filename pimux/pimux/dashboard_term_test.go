@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"errors"
@@ -363,6 +363,7 @@ func TestDashboardInput(t *testing.T) {
 		{"\x1b[A\x1bOB\x1b[1;5A\x1b[I\x1b[O\x1b[2~", false, []any{key{name: "up"}, key{name: "down"}, focusIn{}}, ""},
 		{"\x1b[C\x1bOC\x1b[D\x1bOD\x1b[3~", false, []any{key{name: "right"}, key{name: "right"}, key{name: "left"},
 			key{name: "left"}, key{name: "delete"}}, ""},
+		{"\x1b[1;5D\x1b[1;5C", false, []any{key{name: "ctrl+left"}, key{name: "ctrl+right"}}, ""},
 		// Home and End as xterm, its application mode, and others send them.
 		{"\x1b[H\x1bOH\x1b[1~\x1b[F\x1bOF\x1b[4~", false, []any{key{name: "home"}, key{name: "home"}, key{name: "home"},
 			key{name: "end"}, key{name: "end"}, key{name: "end"}}, ""},

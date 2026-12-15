@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"context"
@@ -18,11 +18,8 @@ const (
 	backToList       outcome = 130
 )
 
-func main() {
-	os.Exit(runMain())
-}
-
-func runMain() int {
+// Run executes the pimux command and returns its exit status.
+func Run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
 	defer stop()
 	dir, err := os.Getwd()

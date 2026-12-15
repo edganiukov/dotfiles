@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"bytes"
@@ -65,6 +65,12 @@ func (a *app) dispatch(args []string) (outcome, error) {
 			return closePopup, a.back()
 		}
 	case "new":
+		if len(args) <= 2 {
+			// Pi must see its extension on startup. new-session may be
+			// starting the tmux server itself, so configure it afterwards.
+			a.warnSetup(syncPi())
+			defer func() { a.warnSetup(a.initTmux(false)) }()
+		}
 		if len(args) == 1 {
 			return a.newSession()
 		}
@@ -86,7 +92,10 @@ func (a *app) dispatch(args []string) (outcome, error) {
 		}
 	case "init":
 		if len(args) == 1 {
-			return closePopup, a.initTmux()
+			if err := syncPi(); err != nil {
+				return closePopup, err
+			}
+			return closePopup, a.initTmux(true)
 		}
 	}
 	return closePopup, fmt.Errorf("usage: pimux [--fzf | list [--rows|--refresh|--scope] | back | new [<name>[@<base>]] | action <jump|resume|shell|stop|remove> <target> | status | init]")
@@ -212,51 +221,6 @@ func (a *app) status() error {
 			a.option("@pimux-wait-style", "#[fg=#FB4934]#[bold]"), a.option("@pimux-wait-icon", "◆"), count)
 	}
 	return err
-}
-
-func (a *app) interpolate(option, marker, replacement string) error {
-	value, err := a.output("tmux", "show-option", "-gqv", option)
-	if err != nil {
-		return err
-	}
-	return a.run("tmux", "set-option", "-gq", option, strings.ReplaceAll(value, marker, replacement))
-}
-
-func (a *app) initTmux() error {
-	// Fold every pane, including the active pane in the selected window.
-	// A live Pi pane with no published state is idle; other panes stay unmarked.
-	// Wrap the quietest states first so waiting wins over done, busy and idle.
-	states := "#{P:#{?" + piPane + ",#{?@agent_state,#{@agent_state},idle},}}"
-	indicator := ""
-	for _, s := range []struct{ name, icon, style string }{
-		{"idle", "▢", "#[fg=#B8BB26]"},
-		{"busy", "◌", "#[fg=#FABD2F]"},
-		{"done", "✤", "#[fg=#B8BB26]"},
-		{"wait", "◆", "#[fg=#FB4934]#[bold]"},
-	} {
-		icon := a.option("@pimux-"+s.name+"-icon", s.icon)
-		style := a.option("@pimux-"+s.name+"-style", s.style)
-		indicator = "#{?#{m:*" + s.name + "*," + states + "}," + style + icon + "#[default] ," + indicator + "}"
-	}
-	for _, option := range []string{"window-status-format", "window-status-current-format"} {
-		if err := a.interpolate(option, "#{pimux}", indicator); err != nil {
-			return err
-		}
-	}
-	if err := a.interpolate("status-right", "#{pimux_blocked}", "#("+shellQuote(a.exe)+" status)"); err != nil {
-		return err
-	}
-	// The dashboard needs no fzf. run-shell has no TMUX_PANE, so set it.
-	if err := a.run("tmux", "bind-key", a.option("@pimux-native-key", "Left"), "run-shell", "-b",
-		"TMUX_PANE='#{pane_id}' "+shellQuote(a.exe)); err != nil {
-		return err
-	}
-	if _, err := exec.LookPath("fzf"); err != nil {
-		return a.run("tmux", "display-message", "pimux: fzf not found on PATH, agent list unbound")
-	}
-	return a.run("tmux", "bind-key", a.option("@pimux-key", "a"), "display-popup", "-E",
-		"-w", a.option("@pimux-width", "50%"), "-h", a.option("@pimux-height", "30%"),
-		"-d", "#{pane_current_path}", shellQuote(a.exe)+" list")
 }
 
 func (a *app) switchClient(target string) error {
@@ -1554,6 +1518,8 @@ func (a *app) pause(message, footer string) error {
 }
 
 func (a *app) list() error {
+	a.warnSetup(syncPi())
+	a.warnSetup(a.initTmux(false))
 	for a.ctx.Err() == nil {
 		selected, err := a.pick()
 		if errors.Is(err, Err) || (err == nil && selected == "") {

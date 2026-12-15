@@ -1,4 +1,4 @@
-module pimux
+module github.com/edganiukov/pimux
 
 go 1.22
 

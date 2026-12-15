@@ -2,7 +2,7 @@
 many at once as there are cores. Each test already has its own tmux server
 and temporary directory; the binary is built once, before them.
 
-Run with: python3 tmux/plugins/pimux/tests/run.py [test ids...]
+Run with: python3 tests/run.py [test ids...]
 """
 
 import os
@@ -28,7 +28,7 @@ def ids(suite):
 
 def main(selected):
     tests = selected or list(ids(unittest.defaultTestLoader.discover(str(HERE), top_level_dir=str(HERE))))
-    test_pimux.build(test_pimux.BINARY)  # once, not in every process
+    test_pimux.build()  # once, not in every process
     env = dict(os.environ, PIMUX_TEST_BINARY=str(test_pimux.BINARY), PYTHONDONTWRITEBYTECODE="1")
 
     def run(test):

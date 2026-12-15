@@ -674,7 +674,7 @@ export default function (pi: ExtensionAPI) {
 	// Captured by the widget factory (set when a run starts) to repaint on worker progress.
 	let liveTui: TUI | undefined;
 
-	// tmux.ts keeps the pane busy while workers run; monitors (e.g. a dev server) do not count.
+	// pimux's Pi extension keeps the pane busy while workers run; monitors (e.g. a dev server) do not count.
 	let runningWorkers = 0;
 	function emitWorkers() {
 		const running = runs.filter(isRunning).length;
@@ -1094,7 +1094,7 @@ export default function (pi: ExtensionAPI) {
 		emitWorkers();
 
 		const env: NodeJS.ProcessEnv = { ...process.env, ...UNATTENDED_ENV, [WORKER_ENV]: "1" };
-		// tmux.ts would otherwise publish the worker's state to the supervisor's pane.
+		// pimux's Pi extension would otherwise publish the worker's state to the supervisor's pane.
 		delete env.TMUX;
 		delete env.TMUX_PANE;
 

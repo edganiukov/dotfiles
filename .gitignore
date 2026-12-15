@@ -1,3 +1,4 @@
 *.log
 *sec.conf
 weechat/*.txt
+/pi/extensions/pimux/

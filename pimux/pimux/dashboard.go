@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"bytes"
@@ -40,15 +40,18 @@ func (a *app) dashboardPane() string {
 func (a *app) openDashboard() error {
 	pane := os.Getenv("TMUX_PANE")
 	id := a.dashboardPane()
-	if id != "" && id == pane {
-		a.lastSession()
-		return nil
-	}
 	if id == "" {
 		var err error
 		if id, err = a.newDashboard(pane); err != nil {
 			return err
 		}
+	}
+	// newDashboard may just have started the server.
+	a.warnSetup(syncPi())
+	a.warnSetup(a.initTmux(false))
+	if id == pane {
+		a.lastSession()
+		return nil
 	}
 	if pane == "" && os.Getenv("TMUX") == "" {
 		return a.run("tmux", "attach-session", "-t", id)
@@ -362,7 +365,7 @@ var dashboardKeys = [][2]string{
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
 	{"→", "peek at the agent, and reply to it from the input"},
-	{"← →", "move the cursor; home/end or ctrl-a/e to a line's ends"},
+	{"← →", "move; ctrl-←/→ by word; home/end or ctrl-a/e to line ends"},
 	{"esc", "close the peek, clear the input, leave a prompt, or go back"},
 	{"ctrl-c", "quit the dashboard"},
 }
@@ -1456,12 +1459,14 @@ func (d *dashboard) setMode(mode inputMode) {
 }
 
 // Line editing for the input, the search and the prompts, at the cursor, a
-// byte offset in s: it moves by character, ← → through the lines of a task,
+// byte offset in s: ← → move by character, Ctrl-← → by word across lines,
 // Home or Ctrl-A and End or Ctrl-E to its line's start and end; Backspace
 // and Delete take the character before and after it, Ctrl-W the word
 // before it, and Ctrl-U everything. Typed and pasted text goes in at the
 // cursor, pasted newlines staying, for a task.
 func edit(s string, at int, k key) (string, int) {
+	isWord := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	isSeparator := func(r rune) bool { return !isWord(r) }
 	_, before := utf8.DecodeLastRuneInString(s[:at])
 	_, after := utf8.DecodeRuneInString(s[at:])
 	switch k.name {
@@ -1469,6 +1474,12 @@ func edit(s string, at int, k key) (string, int) {
 		return s, at - before
 	case "right":
 		return s, at + after
+	case "ctrl+left":
+		prefix := strings.TrimRightFunc(s[:at], isSeparator)
+		return s, len(strings.TrimRightFunc(prefix, isWord))
+	case "ctrl+right":
+		suffix := strings.TrimLeftFunc(s[at:], isSeparator)
+		return s, len(s) - len(strings.TrimLeftFunc(suffix, isWord))
 	case "home", "ctrl+a":
 		return s, strings.LastIndex(s[:at], "\n") + 1
 	case "end", "ctrl+e":
@@ -1600,10 +1611,9 @@ func (a app) perform(e effect) doneResult {
 // model if set, and the thinking level, medium unless set. Nothing when the
 // file is there but cannot be read.
 func piDefaults() []string {
-	dir := os.Getenv("PI_CODING_AGENT_DIR")
-	if dir == "" {
-		home, _ := os.UserHomeDir()
-		dir = filepath.Join(home, ".pi", "agent")
+	dir, err := piDir()
+	if err != nil {
+		return nil
 	}
 	var settings struct {
 		Model string `json:"defaultModel"`

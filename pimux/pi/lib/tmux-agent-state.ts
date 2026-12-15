@@ -1,9 +1,8 @@
 /**
  * Publishes coding agent state to the tmux pane pi runs in. The @agent_state
- * pane option is the contract shared with tmux/plugins/pimux/pimux.tmux.
+ * pane option is the contract shared with pimux's Go tmux integration.
  *
- * Not an extension: this directory holds helpers, so pi's discovery of
- * extensions/*.ts and extensions/*!/index.ts skips it. No-op outside tmux.
+ * Only the parent index.ts is an extension. No-op outside tmux.
  */
 
 import { execFile } from "node:child_process";
@@ -13,6 +12,9 @@ export type AgentState = "busy" | "done" | "wait";
 const pane = process.env.TMUX ? process.env.TMUX_PANE : undefined;
 
 export const inTmux = Boolean(pane);
+
+// A standalone binary need not be on the PATH of the shell that started Pi.
+let pimux = "pimux";
 
 /**
  * Publish a state, or clear the pane's state when called with nothing.
@@ -44,9 +46,10 @@ export async function publishName(name?: string) {
 		: ["set-option", "-pu", "-t", pane, "@agent_name"];
 
 	await new Promise<void>((resolve, reject) => {
-		execFile("tmux", args, (tmuxError) => {
+		execFile("tmux", [...args, ";", "show-option", "-gqv", "@pimux_binary"], (tmuxError, path) => {
 			if (tmuxError) return resolve();
-			execFile("pimux", [name === "pi" ? "protect" : "release", pane], { timeout: 10_000 }, (error) => {
+			pimux = path.trimEnd() || "pimux";
+			execFile(pimux, [name === "pi" ? "protect" : "release", pane], { timeout: 10_000 }, (error) => {
 				// State publishing still works when pimux is not installed.
 				if (error && error.code !== "ENOENT") reject(error);
 				else resolve();
@@ -59,7 +62,7 @@ export async function publishName(name?: string) {
 export function pimuxBack() {
 	if (!pane) return;
 
-	execFile("pimux", ["back"], () => {});
+	execFile(pimux, ["back"], () => {});
 }
 
 let activityShown: string | undefined;

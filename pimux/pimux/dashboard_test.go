@@ -1,4 +1,4 @@
-package main
+package pimux
 
 import (
 	"errors"
@@ -1018,6 +1018,13 @@ func TestDashboardLineEditing(t *testing.T) {
 		{"日|本語", key{name: "right"}, "日本|語"},
 		{"one\n|two", key{name: "left"}, "one|\ntwo"},
 		{"one|\ntwo", key{name: "right"}, "one\n|two"},
+		// Ctrl-arrows skip separators, then one alphanumeric word.
+		{"fix-\n  |日２本", key{name: "ctrl+left"}, "|fix-\n  日２本"},
+		{"fix|-\n  日２本", key{name: "ctrl+right"}, "fix-\n  日２本|"},
+		{"fix_日２|本", key{name: "ctrl+left"}, "fix_|日２本"},
+		{"日|２本_fix", key{name: "ctrl+right"}, "日２本|_fix"},
+		{"|one", key{name: "ctrl+left"}, "|one"},
+		{"one|", key{name: "ctrl+right"}, "one|"},
 		// Home and End, or Ctrl-A and Ctrl-E, go to its line's start and end.
 		{"one\ntw|o\nthree", key{name: "home"}, "one\n|two\nthree"},
 		{"one\ntw|o\nthree", key{name: "ctrl+a"}, "one\n|two\nthree"},
@@ -1464,6 +1471,9 @@ func TestDashboardCursor(t *testing.T) {
 	// opens the peek.
 	if press(d, "left", "left", "esc"); d.input != "" || d.cursor != 0 {
 		t.Fatalf("cleared = %q at %d", d.input, d.cursor)
+	}
+	if press(d, "ctrl+right"); d.cursor != 0 || d.peek.open {
+		t.Fatalf("empty ctrl+right = %d, peek %v", d.cursor, d.peek.open)
 	}
 	if press(d, "left", "right"); d.cursor != 0 || !d.peek.open {
 		t.Fatalf("empty = %d, peek %v", d.cursor, d.peek.open)
