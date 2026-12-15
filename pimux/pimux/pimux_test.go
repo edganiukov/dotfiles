@@ -115,13 +115,13 @@ func TestForceSummary(t *testing.T) {
 }
 
 func TestParsePane(t *testing.T) {
-	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", "", "edit a.go", "a123"}, sep))
+	p, err := parsePane(strings.Join([]string{"%4", "$1", "task", "2.1", "/repo", "done", "123", "", "1", "/repo/.worktrees/task", "", "", "edit a.go", "a123", "456"}, sep))
 	if err != nil || !p.Pi || p.State != done || p.Since != "123" || p.Title != "" || p.label() != "task" || p.Workspace != "/repo/.worktrees/task" ||
-		p.Activity != "edit a.go" || p.PiID != "a123" || p.Native {
+		p.Activity != "edit a.go" || p.PiID != "a123" || p.handle() != "456-4" || p.Native {
 		t.Fatalf("pane = %#v, err = %v", p, err)
 	}
 	// The dashboard's pane is marked @pimux_native.
-	if p, err := parsePane(strings.Join([]string{"%5", "$2", "pimux", "0.0", "/repo", "", "", "", "0", "", "", "1", "", ""}, sep)); err != nil || !p.Native || p.Pi {
+	if p, err := parsePane(strings.Join([]string{"%5", "$2", "pimux", "0.0", "/repo", "", "", "", "0", "", "", "1", "", "", "456"}, sep)); err != nil || !p.Native || p.Pi {
 		t.Fatalf("dashboard pane = %#v, err = %v", p, err)
 	}
 	p.Title = "Refactor auth"
@@ -309,18 +309,43 @@ func TestRegistryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRegistrySessionSnapshots(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	first := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", PiID: "one"}
+	second := first
+	second.PiID = "two"
+	if err := updateRegistry([]workspace{first, second}, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := loadRegistry()
+	if err != nil || len(before) != 2 || before["pi:one"] != first || before["pi:two"] != second {
+		t.Fatalf("registered: %+v, %v", before, err)
+	}
+	first.PiName = "renamed"
+	if err := updateRegistry([]workspace{first}, nil); err != nil {
+		t.Fatal(err)
+	}
+	second.PiName = "updated"
+	if err := reconcileRegistry(before, []workspace{second}, []string{"pi:one"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadRegistry(); err != nil || len(got) != 2 || got["pi:one"] != first || got["pi:two"] != second {
+		t.Fatalf("after concurrent update: %+v, %v", got, err)
+	}
+}
+
 func TestRefreshCannotUndoConcurrentStop(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	w := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", PiName: "before"}
-	before := map[string]workspace{w.Path: w}
+	w := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", PiID: "task-id", PiName: "before"}
+	before := map[string]workspace{w.key(): w}
 	w.PiName = "at stop"
 	if err := updateRegistry([]workspace{w}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileRegistry(before, []workspace{before[w.Path]}, []string{w.Path}); err != nil {
+	if err := reconcileRegistry(before, []workspace{before[w.key()]}, []string{w.key()}); err != nil {
 		t.Fatal(err)
 	}
-	if saved, err := loadRegistry(); err != nil || saved[w.Path] != w {
+	if saved, err := loadRegistry(); err != nil || saved[w.key()] != w {
 		t.Fatalf("registry = %#v, %v", saved, err)
 	}
 }
@@ -349,6 +374,13 @@ func TestPinsRoundTrip(t *testing.T) {
 	}
 	if pins := loadPins(); !reflect.DeepEqual(pins, map[string]bool{live: true}) {
 		t.Fatalf("loaded pins = %v", pins)
+	}
+	// Session keys are not filesystem paths.
+	if err := savePins(map[string]bool{live: true, "pi:one": true}); err != nil {
+		t.Fatal(err)
+	}
+	if pins := loadPins(); !reflect.DeepEqual(pins, map[string]bool{live: true, "pi:one": true}) {
+		t.Fatalf("session pins = %v", pins)
 	}
 	// An unreadable file is no pins.
 	if err := os.WriteFile(path, []byte("[broken"), 0600); err != nil {

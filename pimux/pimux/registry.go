@@ -1,11 +1,14 @@
 package pimux
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 )
 
@@ -23,39 +26,70 @@ func registryPath() (string, error) {
 	return filepath.Join(dir, "pimux", "sessions.json"), nil
 }
 
-// Keyed by worktree path. A missing file is an empty registry.
+// Most readers need no lock. If a path-keyed file needs upgrading, read
+// it again under the writer lock before replacing it.
 func loadRegistry() (map[string]workspace, error) {
 	path, err := registryPath()
 	if err != nil {
 		return nil, err
 	}
+	saved, migrate, err := readRegistry(path)
+	if err != nil || !migrate {
+		return saved, err
+	}
+	err = changeRegistry(func(current map[string]workspace) {
+		saved = current
+	})
+	return saved, err
+}
+
+func readRegistry(path string) (map[string]workspace, bool, error) {
 	registry := make(map[string]workspace)
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return registry, nil
+		return registry, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if err := json.Unmarshal(data, &registry); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	var entries map[string]workspace
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, false, fmt.Errorf("%s: %w", path, err)
 	}
-	if registry == nil {
-		return nil, fmt.Errorf("%s: expected a workspace registry, got null", path)
+	if entries == nil {
+		return nil, false, fmt.Errorf("%s: expected a workspace registry, got null", path)
 	}
-	for key, w := range registry {
+	migrate := false
+	for key, w := range entries {
 		valid := validName.MatchString(w.Name)
 		if w.Manual {
 			valid = w.TmuxName != ""
 		}
-		if key != w.Path || !filepath.IsAbs(key) || !filepath.IsAbs(w.Main) || !valid {
-			return nil, fmt.Errorf("%s: invalid workspace entry %q", path, key)
+		if id, ok := strings.CutPrefix(key, "local:"); ok && w.PiID == "" && validPiID.MatchString(id) {
+			w.local = key
+		} else if key == w.Path && w.PiID == "" && (w.Manual || w.PiName != "" || w.TmuxName != "") {
+			// An older extension supplied no pane or Pi ID. Allocate a
+			// fallback once; only the locked migration publishes it.
+			var id [16]byte
+			if _, err := rand.Read(id[:]); err != nil {
+				return nil, false, err
+			}
+			w.local = fmt.Sprintf("local:%x", id)
 		}
+		if (key != w.Path && key != w.key()) || !filepath.IsAbs(w.Path) || !filepath.IsAbs(w.Main) || !valid ||
+			(w.PiID != "" && !validPiID.MatchString(w.PiID)) {
+			return nil, false, fmt.Errorf("%s: invalid workspace entry %q", path, key)
+		}
+		if prev, ok := registry[w.key()]; ok && prev != w {
+			return nil, false, fmt.Errorf("%s: conflicting session %q", path, w.key())
+		}
+		migrate = migrate || key != w.key()
+		registry[w.key()] = w
 	}
-	return registry, nil
+	return registry, migrate, nil
 }
 
-// Readers never lock, so the file is replaced atomically from a temporary
+// Readers need no lock, so the file is replaced atomically from a temporary
 // file in the same directory.
 func saveRegistry(registry map[string]workspace) error {
 	path, err := registryPath()
@@ -96,6 +130,58 @@ func updateRegistry(add []workspace, drop []string) error {
 
 // A background discovery must not undo a newer rename, stop or removal.
 func reconcileRegistry(before map[string]workspace, add []workspace, drop []string) error {
+	for _, w := range add {
+		if w.PiID != "" && !validPiID.MatchString(w.PiID) {
+			return fmt.Errorf("invalid Pi session ID: %q", w.PiID)
+		}
+	}
+	return changeRegistry(func(registry map[string]workspace) {
+		for _, w := range add {
+			key := w.key()
+			if before != nil && registry[key] != before[key] {
+				continue
+			}
+			// The extension can publish between the launcher's pane
+			// snapshot and this write. Don't resurrect its placeholder.
+			if w.PiID == "" && before != nil && publishedSince(w, registry, before) {
+				delete(registry, key)
+				continue
+			}
+			for id, prev := range registry {
+				if id != key && prev.placeholderFor(w) && (before == nil || before[id] == prev) {
+					delete(registry, id)
+				}
+			}
+			registry[key] = w
+		}
+		for _, key := range drop {
+			if before == nil || registry[key] == before[key] {
+				delete(registry, key)
+			}
+		}
+	})
+}
+
+func publishedSince(w workspace, current, before map[string]workspace) bool {
+	for id, saved := range current {
+		if saved != before[id] && w.placeholderFor(saved) {
+			return true
+		}
+	}
+	return false
+}
+
+func forgetWorkspace(path string) error {
+	return changeRegistry(func(registry map[string]workspace) {
+		for key, w := range registry {
+			if w.Path == path {
+				delete(registry, key)
+			}
+		}
+	})
+}
+
+func changeRegistry(change func(map[string]workspace)) error {
 	path, err := registryPath()
 	if err != nil {
 		return err
@@ -111,24 +197,13 @@ func reconcileRegistry(before map[string]workspace, add []workspace, drop []stri
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
-	registry, err := loadRegistry()
+	registry, migrate, err := readRegistry(path)
 	if err != nil {
 		return err
 	}
-	changed := false
-	for _, w := range add {
-		if registry[w.Path] != w && (before == nil || registry[w.Path] == before[w.Path]) {
-			registry[w.Path] = w
-			changed = true
-		}
-	}
-	for _, path := range drop {
-		if current, ok := registry[path]; ok && (before == nil || current == before[path]) {
-			delete(registry, path)
-			changed = true
-		}
-	}
-	if !changed {
+	before := maps.Clone(registry)
+	change(registry)
+	if !migrate && maps.Equal(before, registry) {
 		return nil
 	}
 	return saveRegistry(registry)
@@ -138,15 +213,15 @@ func reconcileRegistry(before map[string]workspace, add []workspace, drop []stri
 // must still be listed if Git could scan its repository.
 func staleEntries(registry map[string]workspace, scanned, managed map[string]bool) []string {
 	var stale []string
-	for path, w := range registry {
-		if _, err := os.Stat(path); os.IsNotExist(err) || (!w.Manual && scanned[w.Main] && !managed[path]) {
-			stale = append(stale, path)
+	for key, w := range registry {
+		if _, err := os.Stat(w.Path); os.IsNotExist(err) || (!w.Manual && scanned[w.Main] && !managed[w.Path]) {
+			stale = append(stale, key)
 		}
 	}
 	return stale
 }
 
-// The dashboard's pinned sessions, by workspace path, beside the registry.
+// Session keys and older workspace-path pins live beside the registry.
 // The dashboard alone reads and writes them.
 func pinsPath() (string, error) {
 	path, err := registryPath()
@@ -155,6 +230,9 @@ func pinsPath() (string, error) {
 
 // Whether a pinned workspace has gone.
 func missing(path string) bool {
+	if !filepath.IsAbs(path) {
+		return false // a session key, not a filesystem path
+	}
 	_, err := os.Stat(path)
 	return os.IsNotExist(err)
 }

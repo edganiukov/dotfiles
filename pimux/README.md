@@ -1,6 +1,6 @@
 # pimux
 
-Run Pi agents in parallel, each in its own Git worktree and tmux session.
+Run Pi agents in tmux, in separate Git worktrees or side by side in one directory.
 The dashboard shows who needs input, what’s running, and what’s ready for review.
 
 ## Quick start
@@ -47,10 +47,12 @@ after pimux verifies its name and path. Type the clone name to confirm.
 
 When Pi starts in tmux, the extension saves its session name, ID and directory in
 `$XDG_STATE_HOME/pimux/sessions.json` (by default `~/.local/state/pimux/sessions.json`).
-This includes manually started sessions, even outside Git. The dashboard and picker
-track renames on refresh. Enter resumes the recorded Pi session, or uses
-`pi --continue` when no ID is available. Directories outside the managed layout
-and ordinary worktrees on a different branch can be resumed but not removed.
+This includes manually started sessions, even outside Git. Pi sessions sharing a
+directory or tmux session are tracked and pinned separately by their full Pi IDs.
+Enter resumes the selected session; `pi --continue` is used only for an unambiguous
+workspace without an ID. Removal still applies to the whole worktree. Directories
+outside the managed layout and ordinary worktrees on a different branch can be
+resumed but not removed.
 
 For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
 

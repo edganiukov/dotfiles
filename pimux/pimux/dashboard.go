@@ -147,6 +147,7 @@ const (
 // foreground, and pins saves the pins.
 type effect struct {
 	kind, target, scope string
+	piID                string // the Pi session a confirmed stop may end
 	check               bool   // rows: only if the dashboard is visible
 	prompt              string // new: Pi's first message
 	removal             removal
@@ -225,8 +226,8 @@ func (t *transcript) last() string {
 // Each lookup carries its own token back, even if a cancelled lookup and
 // its replacement concern the same pane. Only the dashboard reads or sets force.
 type promptRequest struct {
-	key, target, path string
-	force             bool
+	key, target, path, piID string
+	force                   bool
 }
 
 // Query and action results, handed back to the dashboard.
@@ -295,7 +296,7 @@ type dashboard struct {
 
 	byDirectory bool            // ctrl-s: the list grouped by directory, else by status
 	folded      map[string]bool // groups and directories folded to their heading, by its ID
-	pins        map[string]bool // pinned sessions, by workspace path
+	pins        map[string]bool // pinned sessions, or legacy workspace paths
 
 	pending     *promptRequest
 	prompt      promptKind
@@ -581,9 +582,16 @@ func (d *dashboard) directories(rows []row) []section {
 	return sections
 }
 
-// A pin belongs to a session's workspace, which keeps its path whether Pi
-// runs there, a shell does, or nothing; outside one, to Pi's directory.
-func (d *dashboard) pinned(r row) bool { return r.Path != "" && d.pins[r.Path] }
+func (r row) pinKey() string {
+	if r.PiID != "" {
+		return "pi:" + r.PiID
+	}
+	return r.Path
+}
+
+func (d *dashboard) pinned(r row) bool {
+	return r.Path != "" && (d.pins[r.pinKey()] || d.pins[r.Path])
+}
 
 // What the list says when the search matches nothing. Nothing until
 // discovery has answered, or when it failed: the error says it instead.
@@ -858,8 +866,19 @@ func (d *dashboard) notes() []note {
 // status, so they are left out, as are running agents and sessions.
 func (d *dashboard) finished() []effect {
 	var removals []effect
+	seen := make(map[string]bool)
+	for _, j := range d.queue {
+		if j.action.kind == "remove" {
+			seen[j.action.removal.w.Path] = true
+		}
+	}
+	for _, r := range d.rows {
+		if _, busy := d.jobFor(r.ID); busy {
+			seen[r.Path] = true
+		}
+	}
 	for _, r := range d.listed() {
-		if r.State != "stopped" || r.ID != r.Path {
+		if r.State != "stopped" || r.Path == "" || seen[r.Path] || strings.HasPrefix(r.ID, "$") {
 			continue
 		}
 		w := workspace{Path: r.Path, Main: r.Root, Name: r.Branch, Branch: r.Branch}
@@ -872,6 +891,7 @@ func (d *dashboard) finished() []effect {
 		default:
 			continue
 		}
+		seen[r.Path] = true
 		removals = append(removals, e)
 	}
 	return removals
@@ -1155,6 +1175,16 @@ func (d *dashboard) update(msg any) effect {
 		}
 		d.err, d.answered, d.defaults = msg.err, true, msg.defaults
 		if msg.err == nil {
+			// The action target changes between a live pane and its stopped
+			// session. Keep the selection on Pi, even if the pane is reused.
+			if selected, ok := d.current(); ok && selected.PiID != "" {
+				for _, r := range msg.rows {
+					if r.PiID == selected.PiID {
+						d.selected = r.ID
+						break
+					}
+				}
+			}
 			d.rows = msg.rows
 		}
 		// A pin goes with its workspace, and the pins are saved at once; the
@@ -1183,8 +1213,12 @@ func (d *dashboard) update(msg any) effect {
 		d.pending = nil
 		if q != nil {
 			r, ok := d.current()
-			if !ok || r.ID != q.target || msg.target != q.target || r.Path != q.path {
+			if !ok || r.ID != q.target || msg.target != q.target || r.Path != q.path || r.PiID != q.piID {
 				return effect{}
+			}
+			if msg.err == nil && ((msg.kind == stopPrompt && msg.pane.PiID != q.piID) ||
+				(msg.removal.stopPane != "" && msg.removal.w.PiID != q.piID)) {
+				msg.err = fmt.Errorf("Pi session has changed; select it again")
 			}
 			if msg.err == nil && msg.kind == removePrompt && !within(q.path, msg.removal.w.Path) {
 				msg.err = fmt.Errorf("workspace has changed; select it again")
@@ -1333,7 +1367,7 @@ func (d *dashboard) key(k key) effect {
 		d.open(noPrompt)
 		switch {
 		case kind == stopPrompt && (input == "y" || input == "Y"):
-			return effect{kind: "stop", target: d.stopping.ID}
+			return effect{kind: "stop", target: d.stopping.ID, piID: d.stopping.PiID}
 		case kind == removePrompt && input == d.removal.w.Name:
 			return effect{kind: "remove", target: d.asked, removal: d.removal}
 		case kind == cleanPrompt && (input == "y" || input == "Y"):
@@ -1428,7 +1462,7 @@ func (d *dashboard) listKey(k key) effect {
 			}
 		}
 		if k.name == "ctrl+d" || k.name == "ctrl+x" {
-			d.pending = &promptRequest{key: k.name, target: r.ID, path: r.Path}
+			d.pending = &promptRequest{key: k.name, target: r.ID, path: r.Path, piID: r.PiID}
 			return effect{kind: kind, target: r.ID, request: d.pending}
 		}
 		return effect{kind: kind, target: r.ID}
@@ -1460,7 +1494,18 @@ func (d *dashboard) listKey(k key) effect {
 		if !selected || r.Path == "" {
 			return effect{}
 		}
-		d.pins = toggle(d.pins, r.Path)
+		if d.pins[r.Path] {
+			// Split an old workspace pin without unpinning its siblings.
+			delete(d.pins, r.Path)
+			for _, sibling := range d.rows {
+				if sibling.Path == r.Path && sibling.PiID != "" && sibling.PiID != r.PiID {
+					d.pins[sibling.pinKey()] = true
+				}
+			}
+			delete(d.pins, r.pinKey())
+		} else {
+			d.pins = toggle(d.pins, r.pinKey())
+		}
 		d.track()
 		return effect{kind: "pins"}
 	case "ctrl+n":
@@ -1647,7 +1692,7 @@ func (a app) perform(e effect) doneResult {
 	case "new":
 		result, err = a.createSession(e.target, e.prompt)
 	case "stop":
-		err = a.stopConfirmed(e.target)
+		err = a.stopConfirmed(e.target, e.piID)
 	case "remove":
 		err = a.removeConfirmed(e.target, e.removal, e.force)
 	default:

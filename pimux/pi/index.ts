@@ -32,7 +32,6 @@ import {
 	publish,
 	publishActivity,
 	publishName,
-	publishSession,
 } from "./lib/tmux-agent-state.ts";
 
 // pi only names a session when asked to, so fall back to a short id to keep
@@ -46,9 +45,9 @@ function sessionLabel(ctx: ExtensionContext): string | undefined {
 }
 
 // A failed save or lock must be visible without disabling labels, keys or cleanup.
-async function publishIdentity(ctx: ExtensionContext, name?: string) {
+async function publishIdentity(ctx: ExtensionContext, name?: string, label?: string) {
 	try {
-		await publishName(name, name ? sessionLabel(ctx) : undefined, name ? ctx.sessionManager.getSessionId() : undefined);
+		await publishName(name, name ? label ?? sessionLabel(ctx) : undefined, name ? ctx.sessionManager.getSessionId() : undefined);
 	} catch (error) {
 		let reason = error instanceof Error ? error.message.trim() : String(error);
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") reason += "; check PATH and run pimux init";
@@ -97,7 +96,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_info_changed", async (event, ctx) => {
-		publishSession(event.name ?? sessionLabel(ctx));
+		// A rename can be followed immediately by /new or shutdown, before a refresh.
+		await publishIdentity(ctx, "pi", event.name);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

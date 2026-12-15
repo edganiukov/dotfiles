@@ -821,6 +821,34 @@ func TestDashboardPendingRemoval(t *testing.T) {
 	}
 }
 
+func TestDashboardSessionSiblings(t *testing.T) {
+	const path = "/repo/.worktrees/task"
+	r := row{ID: "%2", Path: path, Root: "/repo", PiID: "one", Name: "review", Branch: "task"}
+	other := r
+	other.ID, other.PiID, other.State, other.Status = "pi:two", "two", "stopped", "in use"
+	d := &dashboard{rows: []row{r, other}, selected: r.ID}
+	press(d, "ctrl+t")
+	if !d.pinned(r) || d.pinned(other) || !d.pins["pi:one"] {
+		t.Fatalf("pinned siblings: %+v", d.pins)
+	}
+	r.ID, r.State, r.Status, other.Status = "pi:one", "stopped", "merged", "merged"
+	d.update(rowsResult{rows: []row{other, r}})
+	if d.selected != r.ID || !d.pinned(r) || d.pinned(other) {
+		t.Fatalf("pin didn't follow stopped session: %+v", d.pins)
+	}
+	if e := d.listKey(key{name: "enter"}); e.kind != "resume" || e.target != r.ID {
+		t.Fatalf("selected session = %+v", e)
+	}
+	got := d.finished()
+	if len(got) != 1 || got[0].removal.w.Path != path || got[0].target != other.ID {
+		t.Fatalf("cleanup = %+v", got)
+	}
+	d.dispatch(got[0])
+	if got := d.finished(); len(got) != 0 {
+		t.Fatalf("duplicate removal queued: %+v", got)
+	}
+}
+
 func TestDashboardCleanUp(t *testing.T) {
 	stopped := func(name, status string) row {
 		r := makeRow("/repo/.worktrees/"+name, name, "-", "repo", "stopped", status, "1d", "")

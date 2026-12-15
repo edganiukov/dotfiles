@@ -126,8 +126,3 @@ export function publishActivity(text?: string) {
 		setActivity(activityNext);
 	}, wait);
 }
-
-/** Label this pane's agent session for the agent list, or clear it. */
-export function publishSession(label?: string) {
-	if (pane) execFile("tmux", sessionOption(pane, label), () => {});
-}

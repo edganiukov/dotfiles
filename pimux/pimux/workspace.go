@@ -25,25 +25,55 @@ type workspace struct {
 	TmuxID   string `json:"tmux_id,omitempty"` // last seen; only live pane records supply targets
 	PiName   string `json:"pi_name,omitempty"`
 	PiID     string `json:"pi_id,omitempty"`
+	Pane     string `json:"pane,omitempty"` // last observed server and pane, never an action target
+	local    string // fallback registry key, retained when resuming without an ID
 	Manual   bool   `json:"manual,omitempty"` // Pi session outside the managed worktree convention
 }
 
 func (w workspace) sessionName() string { return cmp.Or(w.TmuxName, w.Name) }
 
+// Git-only workspaces have no session. Identified sessions use Pi's full,
+// durable ID; a launch without one keeps its original pane's key until
+// the extension publishes the ID.
+func (w workspace) key() string {
+	if w.PiID != "" {
+		return "pi:" + w.PiID
+	}
+	return cmp.Or(w.local, w.Path)
+}
+
 func (w *workspace) observe(p pane) {
-	w.TmuxName, w.TmuxID = p.Session, p.SessionID
-	if p.Pi && (p.Title != "" || p.PiID != "") {
-		w.PiName, w.PiID = cmp.Or(p.Title, w.PiName), p.PiID
+	w.TmuxName, w.TmuxID, w.Pane = p.Session, p.SessionID, p.handle()
+	if p.Pi {
+		w.PiName = cmp.Or(p.Title, w.PiName)
+		w.PiID = cmp.Or(p.PiID, w.PiID)
+	}
+	if w.PiID == "" {
+		w.local = cmp.Or(w.local, "local:"+w.Pane)
+	} else {
+		w.local = ""
 	}
 }
 
 // A main checkout can contain linked worktrees. A manual directory
 // belongs only to Pi in that exact directory, never to nested agents.
-func (w workspace) hasAgent(p pane) bool {
+func (w workspace) containsAgent(p pane) bool {
 	if w.Manual {
 		return p.Pi && p.Path == w.Path
 	}
 	return p.Pi && p.inWorkspace(w.Path)
+}
+
+func (w workspace) hasAgent(p pane) bool {
+	if !w.containsAgent(p) || w.PiID != p.PiID {
+		return false
+	}
+	return w.PiID != "" || w.Pane == p.handle()
+}
+
+// A newly published ID can replace its own placeholder, never a sibling.
+func (w workspace) placeholderFor(next workspace) bool {
+	return w.Path == next.Path && w.PiID == "" && (w.Pane == "" || w.Pane == next.Pane)
 }
 
 // The legacy convention predating @pimux_workspace. Neither a renamed
@@ -53,19 +83,61 @@ func (w workspace) canAdopt(p pane) bool {
 		p.Session == w.Name && within(p.Path, w.Path)
 }
 
-func (w *workspace) active(panes []pane) bool {
-	active := false
-	for _, p := range panes {
-		if w.hasAgent(p) {
-			w.observe(p)
-			return true
+func (base workspace) observed(p pane, saved []workspace) workspace {
+	w := base
+	for _, prev := range saved {
+		if prev.hasAgent(p) || (prev.PiID == "" && prev.Pane == p.handle()) {
+			w.PiName, w.local = prev.PiName, prev.local
+			break
 		}
-		if !w.Manual && (p.Workspace == w.Path || (p.Pi && p.AgentWorkspace == w.Path)) {
-			w.TmuxName, w.TmuxID = p.Session, p.SessionID
-			active = true
+		if prev.PiID == "" && prev.Pane == "" {
+			w.PiName = prev.PiName
 		}
 	}
-	return active
+	w.observe(p)
+	return w
+}
+
+// Match every pane independently. Only an ID-less workspace can be
+// represented by its associated shell instead of a stopped Pi row.
+func (base workspace) sessions(saved []workspace, panes []pane) (record, stopped []workspace) {
+	live := make(map[string]bool)
+	var shell pane
+	for _, p := range panes {
+		if !base.Manual && p.Workspace == base.Path {
+			shell = p
+		}
+		if !base.containsAgent(p) {
+			continue
+		}
+		w := base.observed(p, saved)
+		record = append(record, w)
+		live[w.key()] = true
+		for _, prev := range saved {
+			if prev.placeholderFor(w) {
+				live[prev.key()] = true
+			}
+		}
+	}
+	if len(saved) == 0 && len(live) == 0 {
+		saved = []workspace{base} // a Git-only workspace
+	}
+	for _, w := range saved {
+		if live[w.key()] {
+			continue
+		}
+		w.Branch = base.Branch
+		if w.PiID == "" && shell.ID != "" && len(saved) == 1 && len(live) == 0 {
+			w.TmuxName, w.TmuxID = shell.Session, shell.SessionID
+			w.local = cmp.Or(w.local, "local:"+shell.handle())
+		} else {
+			stopped = append(stopped, w)
+		}
+		if w.key() != w.Path || w.TmuxName != "" || w.Clone {
+			record = append(record, w)
+		}
+	}
+	return record, stopped
 }
 
 func parseWorktrees(text string) []worktree {
@@ -161,6 +233,10 @@ func (w workspace) hasManagedPath() bool {
 	return validName.MatchString(w.Name) && (w.Clone || w.Path == managedPath(w.Main, w.Name))
 }
 
+func (w workspace) sameTree(saved workspace) bool {
+	return !saved.Manual && saved.Path == w.Path && saved.Main == w.Main && saved.Name == w.Name && saved.Clone == w.Clone
+}
+
 // After a switch the clone name identifies no branch we can safely delete.
 func (w workspace) keepBranches() bool {
 	return w.Clone && w.Branch != "" && w.Branch != w.Name
@@ -176,7 +252,7 @@ func managedTree(main string, tree worktree, saved workspace) (workspace, bool) 
 	if !w.hasManagedPath() {
 		return w, false
 	}
-	if !saved.Manual && saved.Path == w.Path && saved.Main == main && saved.Name == w.Name && saved.Clone == w.Clone {
+	if w.sameTree(saved) {
 		saved.Branch = tree.Branch
 		return saved, true
 	}
