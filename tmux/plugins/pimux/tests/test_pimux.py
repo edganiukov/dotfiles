@@ -2530,6 +2530,103 @@ time.sleep(600)
         self.assertIn("❯ ▢ second\n", self.screen(dashboard))
         self.assertIsNone(self.switched())
 
+    def recorder(self, name, received):
+        """A stub agent that asks for bracketed paste, as Pi does, and records
+        every byte it gets in received."""
+        script = self.root / "recorder.py"
+        script.write_text('''import os, sys, tty
+from pathlib import Path
+tty.setraw(0)
+os.write(1, b"\\x1b[?2004hrecording\\r\\n")
+Path(sys.argv[1] + ".ready").touch()
+while data := os.read(0, 4096):
+    with open(sys.argv[1], "ab") as f:
+        f.write(data)
+''')
+        pane = self.tmux("new-session", "-d", "-s", name, "-c", str(self.root), "-P", "-F", "#{pane_id}",
+                         "python3", str(script), str(received))
+        self.tmux("set-option", "-p", "-t", pane, "@agent_name", "pi")
+        self.wait_until(lambda: Path(str(received) + ".ready").exists(), "the recorder did not start")
+        return pane
+
+    def test_dashboard_replies_to_the_peeked_agent(self):
+        received = self.root / "received"
+        pane = self.recorder("agent", received)
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "❯ ▢ agent\n" in self.screen(dashboard), "rows did not load")
+        # With the panel open on it, the input is a reply to the agent: a
+        # bracketed paste, then Enter.
+        self.keys(dashboard, "Right")
+        self.wait_until(lambda: "❯ reply to agent · enter send · esc close" in self.screen(dashboard), "no reply placeholder")
+        self.keys(dashboard, "hello agent", "Enter")
+        self.wait_until(lambda: received.exists() and received.read_bytes() == b"\x1b[200~hello agent\x1b[201~\r",
+                        "the reply did not arrive")
+        self.wait_until(lambda: "✓ sent to agent" in self.screen(dashboard)
+                        and "❯ reply to agent · enter send" in self.screen(dashboard), "no status after sending")
+        self.assertIn("── agent · 0.0 ─", self.screen(dashboard))
+        # Lines arrive in one paste.
+        received.unlink()
+        self.tmux("set-buffer", "first line\nsecond line")
+        self.tmux("paste-buffer", "-p", "-t", dashboard)
+        self.wait_until(lambda: "❯ first line\n  second line" in self.screen(dashboard), "the paste did not show")
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: received.exists()
+                        and received.read_bytes() == b"\x1b[200~first line\rsecond line\x1b[201~\r",
+                        "the lines did not arrive in one paste")
+        # Empty, Enter still opens the row.
+        self.wait_until(lambda: "❯ reply to agent" in self.screen(dashboard), "the input was not cleared")
+        self.keys(dashboard, "Enter")
+        session = self.tmux("display-message", "-p", "-t", pane, "#{session_id}")
+        self.wait_until(lambda: self.switched() == ["switch-client", "-t", session], "enter did not open the agent")
+        # A pane that is no longer Pi's gets nothing, and the reply stays.
+        received.unlink()
+        self.tmux("set-option", "-pu", "-t", pane, "@agent_name")
+        self.keys(dashboard, "not for you", "Enter")
+        self.wait_until(lambda: "✗ Could not send to agent" in self.screen(dashboard), "the failure did not show")
+        self.assertIn("Pi is no longer running in pane " + pane, self.screen(dashboard))
+        self.assertFalse(received.exists())
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: "❯ not for you" in self.screen(dashboard), "the reply was not kept")
+        # Closed, Enter makes a new session of the text, as before.
+        self.keys(dashboard, "Escape", "Enter")
+        self.assertEqual(self.wait_for_pi()["args"], ["--name", "not-for-you", "--", "not for you"])
+        self.assertFalse(received.exists())
+
+    def test_dashboard_reply_is_edited_at_the_cursor(self):
+        received = self.root / "received"
+        self.recorder("agent", received)
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "❯ ▢ agent\n" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "Right")
+        self.wait_until(lambda: "❯ reply to agent" in self.screen(dashboard), "no reply placeholder")
+        self.keys(dashboard, "abcd", "Left", "Left", "X")
+        self.wait_until(lambda: "❯ abXcd" in self.screen(dashboard), "the character did not go in at the cursor")
+        self.keys(dashboard, "Enter")
+        self.wait_until(lambda: received.exists() and received.read_bytes() == b"\x1b[200~abXcd\x1b[201~\r",
+                        "the edited reply did not arrive")
+
+    def test_dashboard_keeps_a_reply_to_a_row_without_an_agent(self):
+        received = self.root / "received"
+        self.recorder("agent", received)
+        self.stopped_task()
+        dashboard = self.open_dashboard()
+        self.tmux("resize-window", "-t", dashboard, "-y", "40")
+        self.wait_until(lambda: "○ task" in self.screen(dashboard), "rows did not load")
+        self.keys(dashboard, "Down", "Down", "Right")
+        self.wait_until(lambda: "❯ not running · enter resumes · esc close" in self.screen(dashboard), "no placeholder")
+        # Text there is no reply and no new session: it stays, and says why.
+        self.keys(dashboard, "hello", "Enter")
+        self.wait_until(lambda: "not running: ctrl-u clears, esc closes the peek for a new session" in self.screen(dashboard),
+                        "no hint")
+        self.assertIn("❯ hello", self.screen(dashboard))
+        self.assertNotIn("naming", self.screen(dashboard))
+        self.assertFalse(received.exists())
+        self.assertFalse((self.root / "pi.json").exists())
+        # Empty, Enter still resumes the row.
+        self.keys(dashboard, "C-u", "Enter")
+        self.assertEqual(self.wait_for_pi()["args"], ["--continue", "--name", "task"])
+        self.assertFalse(received.exists())
+
     def test_dashboard_double_ctrl_d_forces_removal(self):
         pane = self.create_task()
         self.tmux("set-option", "-p", "-t", pane, "@agent_state", "busy")

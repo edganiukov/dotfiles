@@ -993,24 +993,50 @@ func TestDashboardNewSessions(t *testing.T) {
 }
 
 func TestDashboardLineEditing(t *testing.T) {
+	// Text with | for the cursor, before and after the key.
 	for _, tc := range []struct {
 		before string
 		k      key
 		want   string
 	}{
-		{"ab", key{name: "backspace"}, "a"},
-		{"", key{name: "backspace"}, ""},
-		{"αβ", key{name: "backspace"}, "α"},
-		{"one two  ", key{name: "ctrl+w"}, "one "},
-		{"one", key{name: "ctrl+w"}, ""},
-		{"one", key{name: "ctrl+u"}, ""},
-		{"a", key{name: "space", text: " "}, "a "},
-		{"a", key{name: "ctrl+a"}, "a"},
-		{"a", key{name: "alt+b", text: "b"}, "a"},
-		{"a", key{name: "left"}, "a"},
-		{"a", key{text: "pasted\r\ntext\x1b"}, "apasted\ntext"},
+		{"ab|", key{name: "backspace"}, "a|"},
+		{"|", key{name: "backspace"}, "|"},
+		{"αβ|", key{name: "backspace"}, "α|"},
+		{"one two  |", key{name: "ctrl+w"}, "one |"},
+		{"one|", key{name: "ctrl+w"}, "|"},
+		{"one|", key{name: "ctrl+u"}, "|"},
+		{"a|", key{name: "space", text: " "}, "a |"},
+		{"a|", key{name: "alt+b", text: "b"}, "a|"},
+		{"a|", key{text: "pasted\r\ntext\x1b"}, "apasted\ntext|"},
+		// The cursor moves by character, wide ones too, and through lines;
+		// at either end it stays.
+		{"ab|", key{name: "left"}, "a|b"},
+		{"|ab", key{name: "left"}, "|ab"},
+		{"a|b", key{name: "right"}, "ab|"},
+		{"ab|", key{name: "right"}, "ab|"},
+		{"日本|語", key{name: "left"}, "日|本語"},
+		{"日|本語", key{name: "right"}, "日本|語"},
+		{"one\n|two", key{name: "left"}, "one|\ntwo"},
+		{"one|\ntwo", key{name: "right"}, "one\n|two"},
+		// Home and End, or Ctrl-A and Ctrl-E, go to its line's start and end.
+		{"one\ntw|o\nthree", key{name: "home"}, "one\n|two\nthree"},
+		{"one\ntw|o\nthree", key{name: "ctrl+a"}, "one\n|two\nthree"},
+		{"one\nt|wo\nthree", key{name: "end"}, "one\ntwo|\nthree"},
+		{"one\nt|wo", key{name: "ctrl+e"}, "one\ntwo|"},
+		// Editing happens at the cursor.
+		{"ac|d", key{name: "left"}, "a|cd"},
+		{"a|cd", key{name: "b", text: "b"}, "ab|cd"},
+		{"a|cd", key{text: "x\ny"}, "ax\ny|cd"},
+		{"ab|cd", key{name: "backspace"}, "a|cd"},
+		{"ab|cd", key{name: "delete"}, "ab|d"},
+		{"ab|", key{name: "delete"}, "ab|"},
+		{"日|本語", key{name: "delete"}, "日|語"},
+		{"one two| three", key{name: "ctrl+w"}, "one | three"},
+		{"ab|cd", key{name: "ctrl+u"}, "|"},
 	} {
-		if got := edit(tc.before, tc.k); got != tc.want {
+		at := strings.Index(tc.before, "|")
+		s, at := edit(strings.Replace(tc.before, "|", "", 1), at, tc.k)
+		if got := s[:at] + "|" + s[at:]; got != tc.want {
 			t.Errorf("edit(%q, %+v) = %q, want %q", tc.before, tc.k, got, tc.want)
 		}
 	}
@@ -1252,20 +1278,24 @@ func TestDashboardPeek(t *testing.T) {
 			t.Fatalf("%s: %+v", d.selected, d.peek)
 		}
 	}
+	press(d, "esc")
 	typeText(d, "task")
 	press(d, "enter")
 	d.selected = "new:1"
-	if d.peekNext(); d.peek.title != "new session" || d.peek.note != "queued" {
+	if press(d, "right"); d.peek.title != "new session" || d.peek.note != "queued" {
 		t.Fatalf("new session = %+v", d.peek)
 	}
-	// Esc closes the panel before it does anything else; → closes it too.
+	// Esc closes the panel before it does anything else; → only opens it.
 	d.help = true
 	if press(d, "esc"); d.peek.open || !d.help {
 		t.Fatalf("esc = open %v, help %v", d.peek.open, d.help)
 	}
 	press(d, "esc", "right")
-	if press(d, "right"); d.peek.open || d.peekNext().kind != "" {
-		t.Fatal("→ did not close the panel")
+	if press(d, "right"); !d.peek.open {
+		t.Fatal("→ closed the panel")
+	}
+	if press(d, "esc"); d.peek.open || d.peekNext().kind != "" {
+		t.Fatal("esc did not close the panel")
 	}
 	// On a heading, → does nothing.
 	d.queue, d.selected = nil, "group:Working"
@@ -1320,5 +1350,162 @@ func TestPeekLine(t *testing.T) {
 		if w := textWidth(peekLine(tc.line, tc.width)); w > tc.width {
 			t.Errorf("peekLine(%q, %d) is %d wide", tc.line, tc.width, w)
 		}
+	}
+}
+
+func TestDashboardReply(t *testing.T) {
+	d := loadedDashboard()
+	// While the peek panel shows an agent, the input is a reply to it, and
+	// / is typed, as Pi's commands start with it.
+	press(d, "right")
+	if _, ghost := d.inputLine(); ghost != "reply to fix-auth · enter send · esc close" {
+		t.Fatalf("ghost = %q", ghost)
+	}
+	typeText(d, "/compact")
+	if d.mode != promptMode || d.input != "/compact" {
+		t.Fatalf("typed = %d, %q", d.mode, d.input)
+	}
+	// Enter sends it at once, not queued, and only once; the input keeps it
+	// until it is sent.
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "send", target: "%1", prompt: "/compact", name: "fix-auth"}) ||
+		len(d.queue) != 0 || d.input != "/compact" {
+		t.Fatalf("enter = %+v, queue %+v, input %q", e, d.queue, d.input)
+	}
+	if e := press(d, "enter"); e.kind != "" {
+		t.Fatalf("enter while sending = %+v", e)
+	}
+	d.update(sendResult{name: "fix-auth", text: "/compact"})
+	if d.input != "" || d.status != "✓ sent to fix-auth" || !d.peek.open {
+		t.Fatalf("sent = %q, status %q, open %v", d.input, d.status, d.peek.open)
+	}
+	// Lines stay in one reply. A reply that fails stays in the input,
+	// under the failure.
+	typeText(d, "one")
+	press(d, "shift+enter")
+	typeText(d, "two")
+	if e := press(d, "enter"); e.prompt != "one\ntwo" {
+		t.Fatalf("lines = %+v", e)
+	}
+	d.update(sendResult{name: "fix-auth", text: "one\ntwo", err: errors.New("Pi is no longer running in pane %1")})
+	want := []note{{failTone, "✗ Could not send to fix-auth"}, {plainTone, "Pi is no longer running in pane %1"}}
+	if d.prompt != failure || !reflect.DeepEqual(d.notes(), want) || d.input != "one\ntwo" {
+		t.Fatalf("failed = %+v, input %q", d.notes(), d.input)
+	}
+	press(d, "esc")
+	// On a heading, the reply goes to the agent the panel still shows.
+	press(d, "up")
+	if e := press(d, "enter"); !isHeading(d.selected) || e.kind != "send" || e.target != "%1" {
+		t.Fatalf("on a heading = %+v, selected %q", e, d.selected)
+	}
+	d.update(sendResult{name: "fix-auth", text: "one\ntwo"})
+	// A row without an agent takes no reply, nor makes a session of it.
+	press(d, "down", "down", "down", "down", "down", "down")
+	if _, ghost := d.inputLine(); d.selected != "/repo/.worktrees/old" || ghost != "not running · enter resumes · esc close" {
+		t.Fatalf("not running = %q, ghost %q", d.selected, ghost)
+	}
+	typeText(d, "hello")
+	if e := press(d, "enter"); e.kind != "" || len(d.queue) != 0 || d.input != "hello" ||
+		d.hint() != "not running: ctrl-u clears, esc closes the peek for a new session" {
+		t.Fatalf("enter = %+v, queue %+v, input %q, hint %q", e, d.queue, d.input, d.hint())
+	}
+	// / searches there, as before.
+	press(d, "ctrl+u")
+	if typeText(d, "/"); d.mode != searchMode {
+		t.Fatalf("/ on a row without an agent = %d", d.mode)
+	}
+	press(d, "esc", "esc")
+	// Empty, Enter still opens the row: resumes it, or jumps to the agent.
+	if press(d, "right"); !d.peek.open {
+		t.Fatal("the panel did not open")
+	}
+	if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.kind != "resume" {
+		t.Fatalf("empty enter = %+v", d.queue)
+	}
+	d.queue = nil
+	d.selected = "%1"
+	if e := press(d, "enter"); !reflect.DeepEqual(e, effect{kind: "jump", target: "%1"}) {
+		t.Fatalf("empty enter on an agent = %+v", e)
+	}
+	// Closed, the input is a task for a new session again.
+	press(d, "esc")
+	typeText(d, "a task")
+	if press(d, "enter"); len(d.queue) != 1 || !reflect.DeepEqual(d.queue[0].action, effect{kind: "new", prompt: "a task"}) {
+		t.Fatalf("closed = %+v", d.queue)
+	}
+	if _, ghost := d.inputLine(); ghost != "describe a task for a new session · ctrl-n name · / search" {
+		t.Fatalf("closed ghost = %q", ghost)
+	}
+}
+
+func TestDashboardCursor(t *testing.T) {
+	d := loadedDashboard()
+	// ← and → move through a task, Home and End go to its line's start and
+	// end, and editing happens at the cursor.
+	typeText(d, "fix login")
+	press(d, "left", "left", "left", "left", "left")
+	typeText(d, "the ")
+	if d.input != "fix the login" || d.cursor != 8 {
+		t.Fatalf("inserted = %q at %d", d.input, d.cursor)
+	}
+	press(d, "shift+enter")
+	if press(d, "end"); d.input != "fix the \nlogin" || d.cursor != 14 {
+		t.Fatalf("new line = %q at %d", d.input, d.cursor)
+	}
+	press(d, "home", "delete", "backspace")
+	if d.input != "fix the ogin" || d.cursor != 8 {
+		t.Fatalf("deleted = %q at %d", d.input, d.cursor)
+	}
+	// With text, → moves the cursor, and at the end does nothing: the peek
+	// stays closed.
+	if press(d, "ctrl+e", "right"); d.cursor != 12 || d.peek.open {
+		t.Fatalf("→ at the end = %d, peek %v", d.cursor, d.peek.open)
+	}
+	// Cleared, the cursor is at the start; empty, ← does nothing, and →
+	// opens the peek.
+	if press(d, "left", "left", "esc"); d.input != "" || d.cursor != 0 {
+		t.Fatalf("cleared = %q at %d", d.input, d.cursor)
+	}
+	if press(d, "left", "right"); d.cursor != 0 || !d.peek.open {
+		t.Fatalf("empty = %d, peek %v", d.cursor, d.peek.open)
+	}
+	// A reply is edited the same way, and once sent, the cursor is back at
+	// the start.
+	typeText(d, "helo")
+	press(d, "left")
+	typeText(d, "l")
+	if e := press(d, "enter"); e.prompt != "hello" {
+		t.Fatalf("reply = %+v", e)
+	}
+	if d.update(sendResult{name: "fix-auth", text: "hello"}); d.input != "" || d.cursor != 0 {
+		t.Fatalf("sent = %q at %d", d.input, d.cursor)
+	}
+	// What the editor saved has the cursor at its end.
+	if d.update(editResult{text: "from the editor"}); d.cursor != 15 {
+		t.Fatalf("edited = %d", d.cursor)
+	}
+	// A search and a name have it too.
+	press(d, "ctrl+u", "esc")
+	typeText(d, "/abc")
+	press(d, "left")
+	typeText(d, "x")
+	if d.filter != "abxc" || d.cursor != 3 {
+		t.Fatalf("search = %q at %d", d.filter, d.cursor)
+	}
+	press(d, "ctrl+n")
+	typeText(d, "nam")
+	press(d, "home")
+	typeText(d, "a-")
+	if d.input != "a-nam" || d.cursor != 2 {
+		t.Fatalf("name = %q at %d", d.input, d.cursor)
+	}
+	// A prompt starts it afresh, in its own answer.
+	d.update(askResult{kind: stopPrompt, target: "%1", pane: pane{ID: "%1", Session: "fix-auth"}})
+	if d.input != "" || d.cursor != 0 {
+		t.Fatalf("prompt = %q at %d", d.input, d.cursor)
+	}
+	typeText(d, "yx")
+	press(d, "left", "delete")
+	if d.input != "y" || d.cursor != 1 {
+		t.Fatalf("answer = %q at %d", d.input, d.cursor)
 	}
 }

@@ -311,6 +311,14 @@ func parseEvent(b []byte, timedOut bool) (any, int) {
 			return key{name: "down"}, end + 1
 		case "[C", "OC":
 			return key{name: "right"}, end + 1
+		case "[D", "OD":
+			return key{name: "left"}, end + 1
+		case "[H", "OH", "[1~":
+			return key{name: "home"}, end + 1
+		case "[F", "OF", "[4~":
+			return key{name: "end"}, end + 1
+		case "[3~":
+			return key{name: "delete"}, end + 1
 		case "[I":
 			return focusIn{}, end + 1
 		case "[200~":
@@ -467,12 +475,32 @@ func (m *dashboardModel) view() []string {
 		}
 	}
 	input, ghost := d.inputLine()
-	// A task wraps onto lines under its first, of which the last taskLines
-	// show, where the cursor is; anything else is one line, cut at its start.
-	field := []string{lastPart(input, m.width-3)}
+	// A task wraps onto lines under its first, of which taskLines show, the
+	// last unless the cursor is above them; anything else is one line, cut
+	// so that the cursor stays in view. Each leaves a column for the cursor
+	// past its end.
+	var field []string
+	atRow, atOff := 0, 0
 	if d.mode == promptMode && (d.prompt == noPrompt || d.prompt == failure) {
-		field = strings.Split(wrap(input, m.width-3), "\n")
-		field = field[max(len(field)-taskLines, 0):]
+		var lines []string
+		lines, atRow, atOff = wrapAt(input, d.inputCursor(), m.width-3)
+		start := min(max(len(lines)-taskLines, 0), atRow)
+		field, atRow = lines[start:min(start+taskLines, len(lines))], atRow-start
+	} else {
+		var line string
+		line, atOff = windowAt(input, d.inputCursor(), m.width-3)
+		field = []string{line}
+	}
+	switch {
+	case ghost != "":
+		first, size := utf8.DecodeRuneInString(ghost)
+		field[atRow] += (dimStyle + ";" + cursorStyle).render(string(first)) + dimStyle.render(ghost[size:])
+	case d.prompt != failure:
+		// On the character under the cursor, or past the end, a space.
+		line := field[atRow]
+		_, size := utf8.DecodeRuneInString(line[atOff:])
+		under := cmp.Or(line[atOff:atOff+size], " ")
+		field[atRow] = line[:atOff] + cursorStyle.render(under) + line[atOff+size:]
 	}
 	for i := range field {
 		indent := "  "
@@ -480,14 +508,6 @@ func (m *dashboardModel) view() []string {
 			indent = boldStyle.render("❯") + " "
 		}
 		field[i] = indent + field[i]
-	}
-	end := len(field) - 1
-	switch {
-	case ghost != "":
-		first, size := utf8.DecodeRuneInString(ghost)
-		field[end] += (dimStyle + ";" + cursorStyle).render(string(first)) + dimStyle.render(ghost[size:])
-	case d.prompt != failure:
-		field[end] += cursorStyle.render(" ")
 	}
 	rule := ruleStyle.render(strings.Repeat("─", m.width))
 	bottom = append(bottom, rule)
@@ -533,6 +553,60 @@ func (m *dashboardModel) view() []string {
 		lines[i] = clip(lines[i], m.width)
 	}
 	return lines
+}
+
+// A task's text wrapped to a width, at a space where it can, as wrap does
+// but by the columns characters take, and the line the cursor, a byte
+// offset in the text, is on, and its offset there. The cursor is past a
+// line's end only at the end of a line of the text.
+func wrapAt(text string, at, width int) (lines []string, row, off int) {
+	width = max(width, 1)
+	pos := 0
+	for _, para := range strings.Split(text, "\n") {
+		for {
+			cut, w, space := len(para), 0, 0
+			for i, r := range para {
+				if w += narrow.RuneWidth(r); w > width {
+					cut = i
+					break
+				}
+				if r == ' ' {
+					space = i + 1
+				}
+			}
+			if cut == len(para) {
+				break
+			}
+			if space > 0 {
+				cut = space
+			} else if cut == 0 {
+				_, cut = utf8.DecodeRuneInString(para)
+			}
+			if at >= pos && at < pos+cut {
+				row, off = len(lines), at-pos
+			}
+			lines = append(lines, para[:cut])
+			pos, para = pos+cut, para[cut:]
+		}
+		if at >= pos && at <= pos+len(para) {
+			row, off = len(lines), at-pos
+		}
+		lines = append(lines, para)
+		pos += len(para) + 1
+	}
+	return lines, row, off
+}
+
+// One line of a width with the cursor, a byte offset in it, in view, and
+// the cursor's offset in what shows. The text before the cursor keeps its
+// end, after "…" when it does not fit, and the rest is cut to fit, one
+// column past the width taken by the cursor.
+func windowAt(text string, at, width int) (string, int) {
+	before := text[:at]
+	if textWidth(before) > width {
+		before = lastPart(before, width)
+	}
+	return before + cut(text[at:], width+1-textWidth(before)), len(before)
 }
 
 // The fewest lines the peek panel takes, its rule among them.

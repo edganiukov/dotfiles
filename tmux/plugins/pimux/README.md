@@ -104,10 +104,20 @@ matches`. Each row shows the state icon, the name, a second column and one
 main text, then its details and age against the right edge, as below. The
 input line sits at the bottom between two rules, with `? for shortcuts` (or a
 prompt's keys) below it. A task of several lines, or one too long for a line,
-grows it upwards, up to 8 lines; past them it shows the task's end. Its cursor
-is drawn as a steady reverse-video cell, at the end of the text, on the
+grows it upwards, up to 8 lines; past them it shows the task's end, or the
+lines around the cursor. Its cursor is drawn as a steady reverse-video cell,
+on the character under it, past the text's end a space, and on the
 placeholder's first letter while nothing is typed; the terminal's own cursor
 stays hidden, so it does not blink and needs no cursor-style support.
+
+The input edits at its cursor, the same way for a task, a reply, a name, a
+search and a prompt's answer. ← and → move it by a character, through the
+lines of a task too; → on an empty input opens the peek instead, and does
+nothing at the text's end. Home or Ctrl-A and End or Ctrl-E go to the start
+and end of the cursor's line. Typing, pasting and Shift-Enter go in at the
+cursor; Backspace takes the character before it, Delete the one after it,
+Ctrl-W the word before it, and Ctrl-U the whole input. Ctrl-G gives the
+editor the whole input, with the cursor at the end of what it saves.
 
 A row uses the window's whole width:
 
@@ -206,7 +216,7 @@ and a pin goes once its workspace has gone, as the dashboard starts and as it
 refreshes.
 
 **→** on an empty input peeks at the selected agent without switching to it;
-→ again, or Esc, closes the peek. A panel takes the lower half of the list's
+Esc closes it. A panel takes the lower half of the list's
 room, at least 6 lines, under a dim rule naming the agent and its window and
 pane, e.g. `── fix-auth · 1.0 ──`. The list scrolls in the rest, ↑/↓ still
 select, and the panel follows the selected row; on a heading it keeps the
@@ -219,6 +229,21 @@ once, then every half second while the panel is open and a client shows the
 dashboard, and never otherwise. A row without an agent's pane says why in one
 dim line, e.g. `not running · enter resumes` or `queued`. With text typed, →
 does nothing, and Esc closes the panel before anything else it does.
+
+While the panel shows an agent, the input is a reply to it rather than a task,
+and its placeholder says so, e.g. `reply to fix-auth · enter send · esc close`;
+on a heading, the agent is the one the panel still shows. `/` is typed there,
+as Pi's commands start with it. Enter types the reply into the agent's pane
+as one bracketed paste (`tmux set-buffer`, then `paste-buffer -p -d`), so the
+lines of Shift-Enter or Ctrl-G stay in one message, then presses Enter there,
+whatever the agent is doing: Pi queues a message during a turn, and a blocked
+prompt takes the text as its answer. Right before, the pane must still be
+Pi's, by the rows' own check, and never the dashboard's; otherwise the reply
+stays in the input under the failure. Once it is sent, the input clears,
+`✓ sent to fix-auth` shows, and the panel stays open for the answer. On a row
+without an agent, Enter with text neither replies nor creates a session: the
+text stays, and the line below the input says how to clear it or close the
+peek for a new session. Empty, Enter opens the row, as ever.
 
 The keys are the popup's, with these differences:
 

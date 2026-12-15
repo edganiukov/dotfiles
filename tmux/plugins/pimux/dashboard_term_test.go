@@ -360,8 +360,12 @@ func TestDashboardInput(t *testing.T) {
 		{"\r\x7f\x0e\x0a\x03", false, []any{key{name: "enter"}, key{name: "backspace"}, key{name: "ctrl+n"},
 			key{name: "ctrl+j"}, key{name: "ctrl+c"}}, ""},
 		{"a ?É日", false, []any{key{"a", "a"}, key{"space", " "}, key{"?", "?"}, key{"É", "É"}, key{"日", "日"}}, ""},
-		{"\x1b[A\x1bOB\x1b[1;5A\x1b[I\x1b[O\x1b[3~", false, []any{key{name: "up"}, key{name: "down"}, focusIn{}}, ""},
-		{"\x1b[C\x1bOC", false, []any{key{name: "right"}, key{name: "right"}}, ""},
+		{"\x1b[A\x1bOB\x1b[1;5A\x1b[I\x1b[O\x1b[2~", false, []any{key{name: "up"}, key{name: "down"}, focusIn{}}, ""},
+		{"\x1b[C\x1bOC\x1b[D\x1bOD\x1b[3~", false, []any{key{name: "right"}, key{name: "right"}, key{name: "left"},
+			key{name: "left"}, key{name: "delete"}}, ""},
+		// Home and End as xterm, its application mode, and others send them.
+		{"\x1b[H\x1bOH\x1b[1~\x1b[F\x1bOF\x1b[4~", false, []any{key{name: "home"}, key{name: "home"}, key{name: "home"},
+			key{name: "end"}, key{name: "end"}, key{name: "end"}}, ""},
 		{"\x1b[200~a\r\nb\x1b[201~x", false, []any{key{text: "a\r\nb"}, key{"x", "x"}}, ""},
 		// An Esc may start a sequence until the wait for more times out.
 		{"x\x1b", false, []any{key{"x", "x"}}, "\x1b"},
@@ -726,14 +730,15 @@ func TestDashboardViewPeek(t *testing.T) {
 		plain[17] != "  no agent · enter opens its session" {
 		t.Fatalf("scrolled:\n%s", strings.Join(plain, "\n"))
 	}
-	// On a heading, the panel keeps the row it showed.
+	// On a heading, the panel keeps the row it showed last, on the way.
 	press(&m.d, "up", "up")
 	m.d.peekNext()
 	if _, plain, _ = viewLines(t, m); !isHeading(m.d.selected) || !slices.Contains(plain[6:16], "  ❯ Not running") ||
-		plain[16] != "── shell "+strings.Repeat("─", 51) || plain[17] != "  no agent · enter opens its session" {
+		plain[16] != "── old "+strings.Repeat("─", 53) || plain[17] != "  not running · enter resumes" {
 		t.Fatalf("on a heading:\n%s", strings.Join(plain, "\n"))
 	}
 	press(&m.d, "down", "down")
+	m.d.peekNext()
 	// On a short screen the panel keeps its few lines, the list none.
 	m.height = 14
 	if _, plain, _ = viewLines(t, m); plain[6] != "── shell "+strings.Repeat("─", 51) {
@@ -744,5 +749,68 @@ func TestDashboardViewPeek(t *testing.T) {
 	press(&m.d, "esc")
 	if _, plain, _ = viewLines(t, m); strings.Contains(strings.Join(plain, "\n"), "── shell") {
 		t.Fatalf("closed:\n%s", strings.Join(plain, "\n"))
+	}
+}
+
+func TestDashboardViewCursor(t *testing.T) {
+	m := &dashboardModel{d: *loadedDashboard(), width: 30, height: 24}
+	// The line the cursor is drawn on, from the bottom, and its column.
+	cursor := func() (int, int) {
+		t.Helper()
+		styled, _, x := viewLines(t, m)
+		for i, line := range styled {
+			if reverse.MatchString(line) {
+				return len(styled) - i, x
+			}
+		}
+		t.Fatal("no cursor")
+		return 0, 0
+	}
+	// A wrapped task: at its end, on its last line; at its start, on its
+	// first; and on a line's last space, before it wraps.
+	typeText(&m.d, "a task that does not fit on the input line")
+	if row, x := cursor(); row != 3 || x != 19 {
+		t.Fatalf("at the end: line %d, column %d", row, x)
+	}
+	press(&m.d, "home")
+	if row, x := cursor(); row != 4 || x != 2 {
+		t.Fatalf("at the start: line %d, column %d", row, x)
+	}
+	press(&m.d, "end")
+	for range len("on the input line") {
+		press(&m.d, "left")
+	}
+	if row, x := cursor(); row != 3 || x != 2 {
+		t.Fatalf("at the second line's start: line %d, column %d", row, x)
+	}
+	press(&m.d, "left")
+	if row, x := cursor(); row != 4 || x != 26 {
+		t.Fatalf("on the wrapping space: line %d, column %d", row, x)
+	}
+	// Past a line of the text's end, and after wide characters.
+	press(&m.d, "ctrl+u")
+	typeText(&m.d, "one")
+	press(&m.d, "shift+enter")
+	typeText(&m.d, "日本語")
+	press(&m.d, "left")
+	if row, x := cursor(); row != 3 || x != 6 {
+		t.Fatalf("after wide characters: line %d, column %d", row, x)
+	}
+	press(&m.d, "home", "left")
+	_, plain, _ := viewLines(t, m)
+	if row, x := cursor(); row != 4 || x != 5 || plain[len(plain)-4] != "❯ one" {
+		t.Fatalf("at a line's end: line %d, column %d", row, x)
+	}
+	// One line keeps the cursor in view, the text before it cut at its
+	// start, the text after it at its end.
+	press(&m.d, "ctrl+u", "ctrl+n")
+	typeText(&m.d, "a name that does not fit on the input line")
+	press(&m.d, "home")
+	if _, plain, x := viewLines(t, m); plain[len(plain)-3] != "❯ a name that does not fit on…" || x != 2 {
+		t.Fatalf("a name from its start = %q, cursor at %d", plain[len(plain)-3], x)
+	}
+	press(&m.d, "end")
+	if _, plain, x := viewLines(t, m); plain[len(plain)-3] != "❯ … not fit on the input line" || x != 29 {
+		t.Fatalf("a name at its end = %q, cursor at %d", plain[len(plain)-3], x)
 	}
 }

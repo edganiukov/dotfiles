@@ -254,6 +254,10 @@ type (
 		pane, text string // what capture-pane printed
 		err        error
 	}
+	sendResult struct {
+		name, text string // the agent replied to, and the reply
+		err        error
+	}
 )
 
 type dashboard struct {
@@ -272,6 +276,7 @@ type dashboard struct {
 	input    string // a task, a name, or a prompt's answer
 	mode     inputMode
 	filter   string
+	cursor   int    // in what the input line edits, the input or the search, as a byte offset
 	selected string // a row ID, or a directory heading's, kept across refreshes
 	index    int    // its position, for when that row goes
 	help     bool
@@ -303,10 +308,13 @@ type dashboard struct {
 // The peek panel, opened and closed by → on an empty input: the bottom of
 // the selected agent's pane, captured in the background, at once when the
 // selection moves and then every half second while the dashboard shows.
+// While it shows an agent, the input is a reply to it.
 type peekView struct {
 	open         bool
 	pane         string   // the pane shown, or "" when the row has none
+	name         string   // the row's
 	title, note  string   // the row's name for the rule, and why it has no pane
+	sending      bool     // a reply is on its way
 	blocked      bool     // its agent waits on a question
 	lines        []string // its last capture, trimmed
 	err          string   // why the last capture failed
@@ -353,7 +361,8 @@ var dashboardKeys = [][2]string{
 	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
-	{"→", "peek at the agent"},
+	{"→", "peek at the agent, and reply to it from the input"},
+	{"← →", "move the cursor; home/end or ctrl-a/e to a line's ends"},
 	{"esc", "close the peek, clear the input, leave a prompt, or go back"},
 	{"ctrl-c", "quit the dashboard"},
 }
@@ -366,6 +375,7 @@ var actionVerbs = map[string][3]string{
 	"resume": {"resume", "resumed", "resuming"},
 	"shell":  {"open a shell in", "opened a shell in", "opening a shell in"},
 	"stop":   {"stop", "stopped", "stopping"},
+	"send":   {"send to", "sent to", "sending to"},
 	"remove": {"remove", "removed", "removing"},
 }
 
@@ -674,6 +684,51 @@ func (d *dashboard) newSessions() string {
 	return line + tilde(d.a.dir)
 }
 
+// What the input line edits: a prompt's answer, the search, or the input.
+func (d *dashboard) field() string {
+	if d.mode == searchMode && d.prompt == noPrompt {
+		return d.filter
+	}
+	return d.input
+}
+
+// Keeps the cursor in what the input line edits, at a character's start.
+func (d *dashboard) clampCursor() {
+	text := d.field()
+	d.cursor = min(max(d.cursor, 0), len(text))
+	for d.cursor < len(text) && !utf8.RuneStart(text[d.cursor]) {
+		d.cursor--
+	}
+}
+
+// Edits what the input line edits, at the cursor. A search whose text
+// changes gives way to its first match, where the selection is hidden.
+func (d *dashboard) editField(k key) {
+	d.clampCursor()
+	if d.mode == searchMode && d.prompt == noPrompt {
+		filter := d.filter
+		if d.filter, d.cursor = edit(d.filter, d.cursor, k); d.filter != filter {
+			d.index = 0
+			d.track()
+		}
+		return
+	}
+	d.input, d.cursor = edit(d.input, d.cursor, k)
+}
+
+// Where the cursor is in inputLine's text, as a byte offset.
+func (d *dashboard) inputCursor() int {
+	d.clampCursor()
+	switch {
+	case d.prompt != noPrompt:
+	case d.mode == searchMode:
+		return 1 + d.cursor
+	case d.mode == nameMode:
+		return len(strings.ReplaceAll(d.input[:d.cursor], "\n", "↵"))
+	}
+	return d.cursor
+}
+
 // The input line's text, and its ghost text while nothing is typed. A task
 // keeps its newlines; a name shows a pasted one as ↵.
 func (d *dashboard) inputLine() (text, ghost string) {
@@ -686,6 +741,10 @@ func (d *dashboard) inputLine() (text, ghost string) {
 		return "/" + d.filter, ""
 	case d.mode == nameMode && d.input == "":
 		return "", "new session name (name@base)"
+	case d.input == "" && d.peek.open && d.peek.pane != "":
+		return "", "reply to " + d.peek.name + " · enter send · esc close"
+	case d.input == "" && d.peek.open:
+		return "", d.peek.note + " · esc close"
 	case d.input == "":
 		return "", "describe a task for a new session · ctrl-n name · / search"
 	case d.mode == promptMode:
@@ -814,21 +873,30 @@ func (d *dashboard) peekOf(r row) (pane, title, note string) {
 	return "", r.Name, "not running · enter resumes"
 }
 
+// Points an open peek panel at the selected row; on a heading, it keeps
+// the last row it showed.
+func (d *dashboard) follow() {
+	p := &d.peek
+	r, ok := d.current()
+	if !p.open || !ok {
+		return
+	}
+	pane, title, note := d.peekOf(r)
+	if pane != p.pane {
+		p.pane, p.lines, p.err, p.due = pane, nil, "", true
+	}
+	p.name, p.title, p.note, p.blocked = r.Name, title, note, r.State == wait
+}
+
 // The next capture for the peek panel: at once for a new pane, then again
 // when due, one at a time, and while no client shows the dashboard, only
-// for a key. On a heading, the panel keeps the last row it showed.
+// for a key.
 func (d *dashboard) peekNext() effect {
 	p := &d.peek
 	if !p.open {
 		return effect{}
 	}
-	if r, ok := d.current(); ok {
-		pane, title, note := d.peekOf(r)
-		if pane != p.pane {
-			p.pane, p.lines, p.err, p.due = pane, nil, "", true
-		}
-		p.title, p.note, p.blocked = title, note, r.State == wait
-	}
+	d.follow()
 	if !p.due || p.pane == "" || p.loading || d.hidden {
 		return effect{}
 	}
@@ -985,8 +1053,11 @@ func (d *dashboard) tick(now time.Time) effect {
 }
 
 // Applies a key or a result, and says what to do next. A failure shows once
-// no prompt is open.
+// no prompt is open, the peek panel follows the selection, and the cursor
+// stays in the text, whatever replaced it.
 func (d *dashboard) update(msg any) effect {
+	defer d.clampCursor()
+	defer d.follow()
 	defer d.showFailure()
 	switch msg := msg.(type) {
 	case key:
@@ -1004,10 +1075,22 @@ func (d *dashboard) update(msg any) effect {
 			break
 		}
 		d.peek.lines = peekLines(msg.text, d.peek.blocked)
+	case sendResult:
+		d.peek.sending = false
+		if msg.err != nil {
+			// The reply stays in the input, for another try.
+			d.fail(effect{kind: "send", name: msg.name}, msg.err, "")
+			break
+		}
+		if d.input == msg.text {
+			d.input = ""
+		}
+		d.status = "✓ " + actionVerbs["send"][1] + " " + msg.name
+		d.statusUntil = time.Now().Add(4 * time.Second)
 	case versionResult:
 		d.version = string(msg)
 	case editResult:
-		d.input = msg.text
+		d.input, d.cursor = msg.text, len(msg.text)
 		if msg.err != nil {
 			d.notice = "editor: " + msg.err.Error()
 		}
@@ -1206,25 +1289,31 @@ func (d *dashboard) key(k key) effect {
 			}
 		}
 	default:
-		d.input = edit(d.input, k)
+		d.editField(k)
 	}
 	return effect{}
 }
 
 // The input is a task for a new session, or after ctrl-n its name; from an
-// empty input, / searches instead. Shift-enter starts a new line in a task,
-// and ctrl-g edits it in the editor. Ctrl-s groups the list by status or by
-// directory, and ctrl-t pins the selected session first in both. Ctrl-l
-// removes every finished workspace, after one prompt.
+// empty input, / searches instead. While the peek panel shows an agent, it
+// is a reply to the agent, where / is typed, as Pi's commands start with it.
+// Shift-enter starts a new line in a task or a reply, and ctrl-g edits it
+// in the editor. Ctrl-s groups the list by status or by directory, and
+// ctrl-t pins the selected session first in both. Ctrl-l removes every
+// finished workspace, after one prompt.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
 	switch k.name {
 	case "right":
-		// With text typed, it would move the cursor, if there were one; a
-		// heading has nothing to peek at.
-		if d.input == "" && d.filter == "" && selected {
-			d.peek = peekView{open: !d.peek.open, height: d.peek.height, loading: d.peek.loading, due: true}
+		// On an empty input, it only opens the peek; Esc closes it. A heading
+		// has nothing to peek at. With text typed, it moves the cursor.
+		if d.input == "" && d.filter == "" {
+			if selected && !d.peek.open {
+				d.peek = peekView{open: true, height: d.peek.height, loading: d.peek.loading, due: true}
+			}
+			break
 		}
+		d.editField(k)
 	case "esc":
 		switch {
 		case d.peek.open:
@@ -1247,6 +1336,16 @@ func (d *dashboard) listKey(k key) effect {
 			name := d.input
 			d.setMode(promptMode)
 			return effect{kind: "new", target: name}
+		case d.mode == promptMode && strings.TrimSpace(d.input) != "" && d.peek.open:
+			// The panel's agent gets it, at once, rather than a new session.
+			switch {
+			case d.peek.pane == "":
+				d.notice = "not running: ctrl-u clears, esc closes the peek for a new session"
+			case !d.peek.sending:
+				d.peek.sending = true
+				return effect{kind: "send", target: d.peek.pane, prompt: d.input, name: d.peek.name}
+			}
+			return effect{}
 		case d.mode == promptMode && strings.TrimSpace(d.input) != "":
 			// It is named in the queue, then created.
 			task := d.input
@@ -1277,7 +1376,7 @@ func (d *dashboard) listKey(k key) effect {
 		return effect{kind: kind, target: r.ID}
 	case "shift+enter":
 		if d.mode == promptMode {
-			d.input += "\n"
+			d.editField(key{text: "\n"})
 		}
 	case "ctrl+g":
 		if d.mode == promptMode {
@@ -1326,16 +1425,12 @@ func (d *dashboard) listKey(k key) effect {
 		switch {
 		case blank && k.text == "?":
 			d.help = !d.help
-		case blank && k.text == "/":
+		case blank && k.text == "/" && !(d.peek.open && d.peek.pane != ""):
 			d.mode = searchMode
 		case d.mode == searchMode && d.filter == "" && k.name == "backspace":
 			d.setMode(promptMode)
-		case d.mode == searchMode:
-			// A selection the search hides gives way to the first match.
-			d.filter, d.index = edit(d.filter, k), 0
-			d.track()
 		default:
-			d.input = edit(d.input, k)
+			d.editField(k)
 		}
 	}
 	return effect{}
@@ -1360,28 +1455,48 @@ func (d *dashboard) setMode(mode inputMode) {
 	d.track()
 }
 
-// Line editing for the input, the search and the prompts. Pasted newlines
-// stay, for a task.
-func edit(s string, k key) string {
+// Line editing for the input, the search and the prompts, at the cursor, a
+// byte offset in s: it moves by character, ← → through the lines of a task,
+// Home or Ctrl-A and End or Ctrl-E to its line's start and end; Backspace
+// and Delete take the character before and after it, Ctrl-W the word
+// before it, and Ctrl-U everything. Typed and pasted text goes in at the
+// cursor, pasted newlines staying, for a task.
+func edit(s string, at int, k key) (string, int) {
+	_, before := utf8.DecodeLastRuneInString(s[:at])
+	_, after := utf8.DecodeRuneInString(s[at:])
 	switch k.name {
+	case "left":
+		return s, at - before
+	case "right":
+		return s, at + after
+	case "home", "ctrl+a":
+		return s, strings.LastIndex(s[:at], "\n") + 1
+	case "end", "ctrl+e":
+		if end := strings.Index(s[at:], "\n"); end >= 0 {
+			return s, at + end
+		}
+		return s, len(s)
 	case "backspace":
-		runes := []rune(s)
-		return string(runes[:max(len(runes)-1, 0)])
+		return s[:at-before] + s[at:], at - before
+	case "delete":
+		return s[:at] + s[at+after:], at
 	case "ctrl+u":
-		return ""
+		return "", 0
 	case "ctrl+w":
-		s = strings.TrimRight(s, " ")
-		return s[:strings.LastIndex(s, " ")+1]
+		word := strings.TrimRight(s[:at], " ")
+		word = word[:strings.LastIndex(word, " ")+1]
+		return word + s[at:], len(word)
 	}
 	if strings.HasPrefix(k.name, "ctrl+") || strings.HasPrefix(k.name, "alt+") {
-		return s
+		return s, at
 	}
-	return s + strings.Map(func(r rune) rune {
+	text := strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) || r == '\n' {
 			return r
 		}
 		return -1
 	}, strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(k.text))
+	return s[:at] + text + s[at:], at + len(text)
 }
 
 // Answers a query; it runs off the UI's event loop, on its own copy of app.
@@ -1390,6 +1505,8 @@ func (a app) query(e effect) any {
 	case "peek":
 		text, err := a.output("tmux", "capture-pane", "-p", "-e", "-t", e.target, "-S", fmt.Sprintf("-%d", e.count))
 		return peekResult{e.target, text, err}
+	case "send":
+		return sendResult{e.name, e.prompt, a.reply(e.target, e.prompt)}
 	case "rows":
 		if e.check && !a.dashboardVisible() {
 			return rowsResult{skipped: true}
@@ -1424,6 +1541,29 @@ func (a app) query(e effect) any {
 		return a.perform(e)
 	}
 	return nil
+}
+
+// Types a reply into an agent's pane, as one bracketed paste, so that its
+// newlines stay in it, then Enter. Only a pane Pi runs in, by the rows'
+// own check, gets it, and never the dashboard's.
+func (a app) reply(id, text string) error {
+	p, err := a.paneInfo(id)
+	if err != nil {
+		return err
+	}
+	if p.Native {
+		return fmt.Errorf("not an agent's pane: %s", id)
+	}
+	buffer := fmt.Sprintf("pimux-reply-%d-%d", os.Getpid(), time.Now().UnixNano())
+	if _, err := a.output("tmux", "set-buffer", "-b", buffer, "--", text); err != nil {
+		return err
+	}
+	if _, err := a.output("tmux", "paste-buffer", "-p", "-d", "-b", buffer, "-t", id); err != nil {
+		_, _ = a.output("tmux", "delete-buffer", "-b", buffer)
+		return err
+	}
+	_, err = a.output("tmux", "send-keys", "-t", id, "Enter")
+	return err
 }
 
 // Runs an action in the background, on its own copy of app, with no input:
