@@ -400,7 +400,7 @@ var dashboardKeys = [][2]string{
 	{"/", "search the list, from an empty input"},
 	{"ctrl-o", "shell in the agent's worktree"},
 	{"ctrl-x", "stop Pi"},
-	{"ctrl-d", "remove the workspace; again to force"},
+	{"ctrl-d", "remove the workspace or manual session; again to force"},
 	{"ctrl-l", "remove every merged workspace that is not running"},
 	{"ctrl-p", "this project only, or all projects"},
 	{"ctrl-s", "by status or by directory; enter folds a group or directory"},
@@ -820,6 +820,9 @@ func (d *dashboard) hint() string {
 		if d.removal.refused != nil {
 			return "ctrl-d force · esc cancel"
 		}
+		if d.removal.w.Manual {
+			return "y/yes · enter remove · ctrl-d force · esc cancel"
+		}
 		return "y/yes or " + d.removal.w.Name + " · enter remove · ctrl-d force · esc cancel"
 	case failure:
 		return "any key to dismiss"
@@ -847,6 +850,21 @@ func (d *dashboard) notes() []note {
 			{detailTone, tilde(d.stopping.Path) + " · branch and worktree kept"}}
 	case removePrompt:
 		r := d.removal
+		if r.w.Manual {
+			title := "Remove session " + r.name() + " only from pimux"
+			if r.stopPane != "" {
+				title = "Stop Pi and remove session " + r.name() + " only from pimux"
+			}
+			detail := tilde(r.w.Path) + " · pi:" + r.w.PiID + " · files and branches kept"
+			notes := []note{{titleTone, title}, {detailTone, detail}}
+			if r.refused != nil {
+				notes = append(notes, note{cautionTone, "✗ safe removal refused: " + r.refused.Error()})
+			}
+			if len(r.force) > 0 {
+				notes = append(notes, note{dangerTone, "⚠ force: " + strings.Join(r.force, " · ")})
+			}
+			return notes
+		}
 		title := "Remove " + r.w.Name
 		if r.stopPane != "" {
 			title = "Stop Pi and remove " + r.w.Name
@@ -1096,8 +1114,8 @@ func (d *dashboard) label(e effect) string {
 		name, _, _ := strings.Cut(e.target, "@")
 		return name
 	}
-	if e.removal.w.Name != "" {
-		return e.removal.w.Name
+	if name := e.removal.name(); name != "" {
+		return name
 	}
 	for _, r := range d.rows {
 		if r.ID == e.target {
@@ -1261,11 +1279,17 @@ func (d *dashboard) update(msg any) effect {
 				return effect{}
 			}
 			if msg.err == nil && ((msg.kind == stopPrompt && msg.pane.PiID != q.piID) ||
-				(msg.removal.stopPane != "" && msg.removal.w.PiID != q.piID)) {
+				(msg.kind == removePrompt && (msg.removal.stopPane != "" || msg.removal.w.Manual) && msg.removal.w.PiID != q.piID)) {
 				msg.err = fmt.Errorf("Pi session has changed; select it again")
 			}
-			if msg.err == nil && msg.kind == removePrompt && !within(q.path, msg.removal.w.Path) {
-				msg.err = fmt.Errorf("workspace has changed; select it again")
+			if msg.err == nil && msg.kind == removePrompt {
+				samePath := within(q.path, msg.removal.w.Path)
+				if msg.removal.w.Manual {
+					samePath = msg.removal.w.Path == q.path || (msg.removal.stopPane != "" && within(msg.removal.w.Path, q.path))
+				}
+				if !samePath {
+					msg.err = fmt.Errorf("workspace has changed; select it again")
+				}
 			}
 		}
 		if msg.err != nil {
@@ -1281,7 +1305,7 @@ func (d *dashboard) update(msg any) effect {
 		d.asked, d.stopping, d.removal = msg.target, msg.pane, msg.removal
 		// A pane in a subdirectory may resolve to a parent workspace.
 		// Require its explicit prompt unless the listed path matched exactly.
-		if q != nil && q.force && q.path == msg.removal.w.Path {
+		if q != nil && q.force && (q.path == msg.removal.w.Path || (msg.removal.w.Manual && msg.removal.stopPane != "" && within(msg.removal.w.Path, q.path))) {
 			return d.dispatch(d.key(key{name: "ctrl+d"}))
 		}
 	case doneResult:
@@ -1667,13 +1691,7 @@ func (a app) query(e effect) any {
 			return rowsResult{skipped: true}
 		}
 		rows, err := a.agentRows(e.scope)
-		var gone []string
-		for _, path := range e.paths {
-			if missing(path) {
-				gone = append(gone, path)
-			}
-		}
-		return rowsResult{rows: rows, err: err, defaults: piDefaults(), gone: gone}
+		return rowsResult{rows: rows, err: err, defaults: piDefaults(), gone: a.gonePins(e.paths, err)}
 	case "version":
 		version, _ := a.output("pi", "--version")
 		return versionResult(version)
@@ -1696,6 +1714,45 @@ func (a app) query(e effect) any {
 		return a.perform(e)
 	}
 	return nil
+}
+
+// Pinned paths whose directory has gone, and pinned session keys no longer
+// in the registry or live in tmux (only when discovery succeeded).
+func (a app) gonePins(paths []string, rowsErr error) []string {
+	var gone []string
+	hasSessionPin := false
+	for _, path := range paths {
+		if missing(path) {
+			gone = append(gone, path)
+		} else if strings.HasPrefix(path, "pi:") {
+			hasSessionPin = true
+		}
+	}
+	if !hasSessionPin || rowsErr != nil {
+		return gone
+	}
+	registered, err := loadRegistry()
+	if err != nil {
+		return gone
+	}
+	panes, err := a.panes()
+	if err != nil {
+		return gone
+	}
+	live := make(map[string]bool)
+	for _, p := range panes {
+		if p.Pi && p.PiID != "" {
+			live["pi:"+p.PiID] = true
+		}
+	}
+	for _, path := range paths {
+		if strings.HasPrefix(path, "pi:") && !live[path] {
+			if _, ok := registered[path]; !ok {
+				gone = append(gone, path)
+			}
+		}
+	}
+	return gone
 }
 
 // Types a reply into an agent's pane, as one bracketed paste, so that its

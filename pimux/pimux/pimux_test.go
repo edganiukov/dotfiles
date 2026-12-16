@@ -440,3 +440,42 @@ func TestStaleEntries(t *testing.T) {
 		t.Fatalf("stale = %v, want %v", stale, want)
 	}
 }
+
+func TestForgetSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	first := workspace{Path: "/work/mono", Main: "/work/mono", TmuxName: "mono", PiName: "Same label", PiID: "one", Manual: true}
+	second := workspace{Path: "/work/mono", Main: "/work/mono", TmuxName: "mono", PiName: "Same label", PiID: "two", Manual: true}
+	managed := workspace{Path: "/work/mono/.worktrees/task", Main: "/work/mono", Name: "task", PiID: "three"}
+	if err := updateRegistry([]workspace{first, second, managed}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Rejects non-manual entry, wrong PiID, or wrong Path when required.
+	if err := forgetSession("pi:three", managed, true); err == nil {
+		t.Fatal("forgot a managed session")
+	}
+	wrongPath := first
+	wrongPath.Path = "/work/other"
+	if err := forgetSession("pi:one", wrongPath, true); err == nil {
+		t.Fatal("forgot manual session with mismatched path")
+	}
+	wrongID := first
+	wrongID.PiID = "other"
+	if err := forgetSession("pi:one", wrongID, true); err == nil {
+		t.Fatal("forgot manual session with mismatched PiID")
+	}
+	// Deletes only the exact saved manual record, keeping same-dir sibling and managed entry.
+	if err := forgetSession("pi:one", first, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadRegistry()
+	if err != nil || len(got) != 2 || got["pi:two"] != second || got["pi:three"] != managed {
+		t.Fatalf("registry after forgetSession = %#v, %v", got, err)
+	}
+	// Missing entry errors when required, succeeds when optional (live pane not yet persisted).
+	if err := forgetSession("pi:one", first, true); err == nil {
+		t.Fatal("required forgetSession succeeded for missing entry")
+	}
+	if err := forgetSession("pi:one", first, false); err != nil {
+		t.Fatalf("optional forgetSession failed for missing entry: %v", err)
+	}
+}

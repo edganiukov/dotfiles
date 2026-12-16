@@ -165,6 +165,28 @@ func forgetWorkspace(path string) error {
 	})
 }
 
+// Removes only the exact saved manual session under the registry lock.
+func forgetSession(target string, expected workspace, required bool) error {
+	var err error
+	if writeErr := changeRegistry(func(registry map[string]workspace) {
+		saved, ok := registry[target]
+		if !ok {
+			if required {
+				err = fmt.Errorf("not a known session: %s", target)
+			}
+			return
+		}
+		if !saved.Manual || saved.PiID != expected.PiID || (required && saved.Path != expected.Path) {
+			err = fmt.Errorf("session has changed; select it again")
+			return
+		}
+		delete(registry, target)
+	}); writeErr != nil {
+		return writeErr
+	}
+	return err
+}
+
 func changeRegistry(change func(map[string]workspace)) error {
 	path, err := registryPath()
 	if err != nil {

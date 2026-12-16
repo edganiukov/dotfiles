@@ -36,7 +36,7 @@ empty editor to return to it. The list uses Pi’s session name when available.
 | `Ctrl-N` | Create a session by name or `name@base` |
 | `Ctrl-O` | Open a shell in the worktree |
 | `Ctrl-X`, then `y` and `Enter` | Stop Pi and keep the worktree and branch under Not running |
-| `Ctrl-D` | Remove the worktree and branch; confirm with `y`, `yes` or the workspace name, then `Enter` |
+| `Ctrl-D` | Remove a managed worktree and branch, or forget an unmanaged/manual session from pimux; confirm with `y`/`yes` (or the workspace name), then `Enter` |
 | `?` | Show all shortcuts |
 
 **Pressing `Ctrl-D` again forces removal** and can discard local changes and unmerged commits.
@@ -53,8 +53,12 @@ Enter resumes only the selected ID, never the most recent session in a directory
 If an older Pi pane has no ID, run `/reload` in Pi before stopping it. For an
 unidentified stopped workspace, open the session manually in Pi first.
 
-Removal applies to the whole worktree. Directories outside the managed layout
-and ordinary worktrees on a different branch can be resumed but not removed.
+For managed worktrees, removal applies to the whole worktree, and ordinary
+worktrees on a different branch can be resumed but not removed. For unmanaged or
+manually started Pi sessions (including the main checkout, unmanaged linked
+worktrees, and directories outside Git), `Ctrl-D` removes only that Pi session
+from pimux (stopping only its own Pi pane if running) and keeps all files,
+worktrees, branches, sibling panes, and user locks.
 
 For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
 

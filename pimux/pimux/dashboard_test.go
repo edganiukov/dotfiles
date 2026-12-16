@@ -1,6 +1,7 @@
 package pimux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -777,6 +778,139 @@ func TestDashboardRemovePrompt(t *testing.T) {
 	d.update(askResult{kind: stopPrompt, target: "%1"})
 	if e := press(d, "ctrl+d"); e.kind != "" || d.prompt != stopPrompt {
 		t.Fatalf("ctrl-d in the stop prompt = %+v", e)
+	}
+}
+
+func TestDashboardManualRemovePrompt(t *testing.T) {
+	t.Setenv("HOME", "/Users/ed")
+	w := workspace{Path: "/Users/ed/work/mono", Main: "/Users/ed/work/mono", TmuxName: "mono",
+		PiName: "01a27fb1", PiID: "01a27fb1-aaaa-4321-a123-0123456789ab", Manual: true}
+	r := removal{w: w}
+	stoppedRow := makeRow("pi:"+w.PiID, "01a27fb1", "-", "mono", "stopped", "manual", "", "")
+	stoppedRow.Path, stoppedRow.Root, stoppedRow.PiID = w.Path, w.Main, w.PiID
+
+	// Stopped manual prompt: accurate name/ID, wording, no empty "or <branch>" hint.
+	d := &dashboard{rows: []row{stoppedRow}, selected: stoppedRow.ID}
+	e := press(d, "ctrl+d")
+	if e.kind != "ask-remove" || e.request.piID != w.PiID {
+		t.Fatalf("ctrl+d = %+v", e)
+	}
+	d.update(askResult{request: e.request, kind: removePrompt, target: stoppedRow.ID, removal: r})
+	want := []note{
+		{titleTone, "Remove session 01a27fb1 only from pimux"},
+		{detailTone, "~/work/mono · pi:" + w.PiID + " · files and branches kept"},
+	}
+	if d.prompt != removePrompt || !reflect.DeepEqual(d.notes(), want) ||
+		d.hint() != "y/yes · enter remove · ctrl-d force · esc cancel" {
+		t.Fatalf("stopped manual prompt = %+v, %q", d.notes(), d.hint())
+	}
+	if _, ghost := d.inputLine(); ghost != removeHint {
+		t.Fatalf("ghost = %q", ghost)
+	}
+	// Empty and non-yes answers do not confirm; y/yes do.
+	for _, bad := range []string{"", "n", "01a27fb1", "mono"} {
+		d.open(removePrompt)
+		d.asked, d.removal = stoppedRow.ID, r
+		typeText(d, bad)
+		if press(d, "enter"); len(d.queue) != 0 {
+			t.Fatalf("invalid %q confirmed manual removal: %+v", bad, d.queue)
+		}
+	}
+	for _, good := range []string{"y", "Y", "yes", "YeS"} {
+		d.queue = nil
+		d.open(removePrompt)
+		d.asked, d.removal = stoppedRow.ID, r
+		typeText(d, good)
+		if press(d, "enter"); len(d.queue) != 1 || d.queue[0].action.name != "01a27fb1" || d.queue[0].action.force {
+			t.Fatalf("valid %q = %+v", good, d.queue)
+		}
+	}
+
+	// Mismatched PiID on a stopped manual askResult is rejected.
+	d = &dashboard{rows: []row{stoppedRow}, selected: stoppedRow.ID}
+	e = press(d, "ctrl+d")
+	wrong := w
+	wrong.PiID = "different-id"
+	d.update(askResult{request: e.request, kind: removePrompt, target: stoppedRow.ID, removal: removal{w: wrong}})
+	if d.prompt != failure || !strings.Contains(d.notes()[1].text, "changed") {
+		t.Fatalf("mismatched PiID = %d, %+v", d.prompt, d.notes())
+	}
+
+	// Live busy manual prompt refuses y/yes and allows second ctrl-d to force.
+	liveRow := makeRow("%5", "Same label", "1.0", "mono", busy, "", "1m", "")
+	liveRow.Path, liveRow.Root, liveRow.PiID = w.Path, w.Main, w.PiID
+	liveW := w
+	liveW.PiName = "Same label"
+	liveR := removal{w: liveW, stopPane: "%5", label: "mono (Same label)",
+		refused: errors.New("Pi is not done; stop it before removing the session"),
+		force:   []string{"stops Pi (busy)"}}
+	d = &dashboard{rows: []row{liveRow}, selected: "%5"}
+	e = press(d, "ctrl+d")
+	d.update(askResult{request: e.request, kind: removePrompt, target: "%5", removal: liveR})
+	wantLive := []note{
+		{titleTone, "Stop Pi and remove session Same label only from pimux"},
+		{detailTone, "~/work/mono · pi:" + w.PiID + " · files and branches kept"},
+		{cautionTone, "✗ safe removal refused: Pi is not done; stop it before removing the session"},
+		{dangerTone, "⚠ force: stops Pi (busy)"},
+	}
+	if d.prompt != removePrompt || !reflect.DeepEqual(d.notes(), wantLive) || d.hint() != "ctrl-d force · esc cancel" {
+		t.Fatalf("live busy manual prompt = %+v, %q", d.notes(), d.hint())
+	}
+	typeText(d, "yes")
+	if press(d, "enter"); len(d.queue) != 0 {
+		t.Fatalf("yes forced busy manual removal: %+v", d.queue)
+	}
+	d.open(removePrompt)
+	d.asked, d.removal = "%5", liveR
+	if press(d, "ctrl+d"); len(d.queue) != 1 || !d.queue[0].action.force || d.queue[0].action.name != "Same label" {
+		t.Fatalf("second ctrl+d = %+v", d.queue)
+	}
+	// Live manual session in a subdirectory of an unmanaged worktree matches q.path.
+	subRow := liveRow
+	subRow.Path = "/Users/ed/work/manual"
+	subW := liveW
+	subW.Path = "/Users/ed/work/manual/sub"
+	d = &dashboard{rows: []row{subRow}, selected: "%5"}
+	e = press(d, "ctrl+d")
+	press(d, "ctrl+d") // rapid double ctrl-d
+	d.update(askResult{request: e.request, kind: removePrompt, target: "%5", removal: removal{w: subW, stopPane: "%5"}})
+	if len(d.queue) != 1 || !d.queue[0].action.force {
+		t.Fatalf("subdir rapid double ctrl-d = %d, %+v", d.prompt, d.queue)
+	}
+}
+
+func TestDashboardGoneSessionPins(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	keep := workspace{Path: "/work/mono", Main: "/work/mono", TmuxName: "mono", PiID: "keep-id", Manual: true}
+	if err := updateRegistry([]workspace{keep}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Stub tmux list-panes to report one live Pi pane not yet in sessions.json.
+	bin := t.TempDir()
+	tmuxStub := filepath.Join(bin, "tmux")
+	line := strings.Join([]string{"%9", "$1", "mono", "0.0", "/work/mono", "", "", "Live", "1", "", "", "0", "", "live-id", "123"}, sep)
+	script := "#!/bin/sh\nprintf '%s\\n' '" + line + "'\n"
+	if err := os.WriteFile(tmuxStub, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	a := app{ctx: context.Background(), dir: state}
+	paths := []string{"pi:gone-id", "pi:keep-id", "pi:live-id"}
+	if got := a.gonePins(paths, nil); !reflect.DeepEqual(got, []string{"pi:gone-id"}) {
+		t.Fatalf("gonePins = %v, want [pi:gone-id]", got)
+	}
+	// Discovery failure must not drop session pins.
+	if got := a.gonePins(paths, errors.New("tmux failed")); len(got) != 0 {
+		t.Fatalf("gonePins on rows error = %v", got)
+	}
+	// Corrupt registry must not drop session pins.
+	reg, _ := registryPath()
+	if err := os.WriteFile(reg, []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.gonePins(paths, nil); len(got) != 0 {
+		t.Fatalf("gonePins on corrupt registry = %v", got)
 	}
 }
 

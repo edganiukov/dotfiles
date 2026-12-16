@@ -1340,8 +1340,10 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
 
     def test_manual_siblings_resume_exact_session_while_other_is_live(self):
         path, session, second, a, b = self.shared_sessions(False)
-        self.assertIn("not a managed workspace", self.action("remove", a, PROMPT_KEY="ctrl-d").stderr)
+        self.assertIn("not a managed workspace", self.action("remove", path, PROMPT_KEY="ctrl-d").stderr)
+        self.assertEqual(self.action("remove", a, NEW_CANCEL="1").returncode, 130)
         self.assertTrue(path.exists())
+        self.assertIn(a, self.registered())
         result = self.run_script("pimux-list.sh", PICK=a)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.wait_for_pi(), {"args": ["--session", self.first_id, "--name", "First review"], "cwd": str(path)})
@@ -1357,6 +1359,12 @@ Path(os.environ["TEST_DIR"], "hook-context.json").write_text(json.dumps({"cwd": 
         self.assertCountEqual(self.listed_ids(cwd=self.root), [a, b])
         self.assertEqual(self.action("resume", b).returncode, 0)
         self.assertEqual(self.wait_for_pi(), {"args": ["--session", self.second_id, "--name", "Review"], "cwd": str(path)})
+        live_b = self.tmux("list-panes", "-a", "-F", "#{pane_id} #{@agent_session_id}").splitlines()
+        b_pane = next(line.split()[0] for line in live_b if line.endswith(" " + self.second_id))
+        self.assertEqual(self.action("remove", a, "y").returncode, 130)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.listed_ids(), [b_pane])
+        self.assertEqual(list(self.registered()), [b])
 
     def test_dashboard_resumes_last_manual_pi_in_its_own_session(self):
         other = self.root / "other"
@@ -3873,6 +3881,309 @@ while data := os.read(0, 4096):
         self.run_script("pimux.tmux")
         self.assertTrue(any(line.split()[3] == "N" and "TMUX_PANE=" in line
                             for line in self.tmux("list-keys", "-T", "prefix").splitlines()))
+
+    def test_dashboard_ctrl_d_removes_stopped_manual_main_checkout_session_only(self):
+        pi_id = "01a27fb1-aaaa-4321-a123-0123456789ab"
+        target = "pi:" + pi_id
+        marker = self.repo / "dirty.txt"
+        marker.write_text("keep my work")
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:",
+                         "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(pane, pi_id, "01a27fb1")
+        self.assertEqual(self.action("stop", pane, "y").returncode, 130)
+        self.assertTrue(self.registered()[target]["manual"])
+        self.assertEqual(self.registered()[target]["path"], str(self.repo))
+        self.assertEqual(self.registered()[target]["main"], str(self.repo))
+
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "○ 01a27fb1" in self.screen(dashboard), "stopped manual session missing")
+        self.keys(dashboard, "C-t")
+        pins = self.registry.with_name("pins.json")
+        self.wait_until(lambda: pins.exists() and json.loads(pins.read_text()) == [target], "pin not saved")
+
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "only from pimux" in self.screen(dashboard), "session-only prompt did not appear")
+        prompt = " ".join(self.screen(dashboard).split())
+        self.assertNotIn("Could not remove", prompt)
+        self.assertNotIn("not a managed workspace", prompt)
+        self.assertNotIn("y/yes or  ·", prompt)
+        self.assertIn("Remove session 01a27fb1 only from pimux", prompt)
+        self.assertIn(target, prompt)
+        self.assertIn("files and branches kept", prompt)
+        self.assertIn("y/yes · enter remove · ctrl-d force · esc cancel", prompt)
+
+        # Cancel leaves everything untouched.
+        self.keys(dashboard, "Escape")
+        self.wait_until(lambda: "only from pimux" not in self.screen(dashboard), "prompt did not cancel")
+        self.assertIn(target, self.registered())
+        self.assertEqual(json.loads(pins.read_text()), [target])
+
+        # Confirm removes only the session record from pimux and clears the stale pin.
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "only from pimux" in self.screen(dashboard), "prompt did not reopen")
+        self.keys(dashboard, "yes", "Enter")
+        self.wait_until(lambda: "✓ removed 01a27fb1" in self.screen(dashboard), "manual session not removed")
+        self.assertEqual(self.registered(), {})
+        self.assertEqual(self.listed_ids(), [])
+        self.keys(dashboard, "C-r")
+        self.wait_until(lambda: json.loads(pins.read_text()) == [], "stale per-ID pin not cleared")
+        self.assertEqual(self.registered(), {})
+        self.assertEqual(marker.read_text(), "keep my work")
+        self.assertEqual(self.git("branch", "--format=%(refname:short)"), "main")
+
+    def test_manual_session_removal_in_picker_and_non_git_preserves_files_and_siblings(self):
+        notes = self.root / "notes"
+        notes.mkdir()
+        keep = notes / "keep.txt"
+        keep.write_text("important notes")
+        first = self.tmux("new-session", "-d", "-s", "notes", "-c", str(notes),
+                          "-P", "-F", "#{pane_id}", "sleep", "600")
+        session = self.tmux("display-message", "-p", "-t", first, "#{session_id}")
+        second = self.tmux("new-window", "-d", "-t", session + ":", "-c", str(notes),
+                           "-P", "-F", "#{pane_id}", "sleep", "600")
+        shell = self.tmux("new-window", "-d", "-t", session + ":", "-c", str(notes),
+                          "-P", "-F", "#{pane_id}", "sleep", "600")
+        self.publish_pi(first, self.first_id, "Same label")
+        self.publish_pi(second, self.second_id, "Same label")
+        a, b = "pi:" + self.first_id, "pi:" + self.second_id
+        self.assertEqual(self.action("stop", first, "y").returncode, 130)
+
+        for how in ({"answer": ""}, {"answer": "n"}, {"NEW_CANCEL": "1"}):
+            with self.subTest(how=how):
+                result = self.action("remove", a, **how)
+                self.assertEqual(result.returncode, 130, result.stderr)
+                self.assertCountEqual(self.registered(), [a, b])
+
+        result = self.run_script("pimux-list.sh", "y", PICK=a, KEY="ctrl-d", KEY_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt = self.prompts()[-1]
+        self.assertIn("Remove session Same label (" + a + ") only from pimux?", prompt)
+        self.assertIn("files and branches kept.", prompt)
+        self.assertIn("Type y or yes to confirm:", prompt)
+        self.assertNotIn("or  to confirm", prompt)
+        self.assertEqual(self.listed_ids(), [second])
+        self.assertEqual(list(self.registered()), [b])
+        self.assertEqual(keep.read_text(), "important notes")
+        self.assertIn(shell, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+        # Live done manual session can be safely removed with y in picker, keeping sibling shell and files.
+        (self.root / "picker-count").unlink()
+        self.tmux("set-option", "-p", "-t", second, "@agent_state", "done")
+        result = self.run_script("pimux-list.sh", "yes", PICK=second, KEY="ctrl-d", KEY_ONCE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt = self.prompts()[-1]
+        self.assertIn("only from pimux?", prompt)
+        self.assertIn(b, prompt)
+        self.assertIn("files and branches kept.", prompt)
+        self.assertIn("stops Pi (done)", prompt)
+        self.assertEqual(self.listed_ids(), [])
+        self.assertEqual(self.registered(), {})
+        self.assertEqual(keep.read_text(), "important notes")
+        self.assertIn(shell, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.assertNotIn(second, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+    def test_manual_live_forced_removal_preserves_user_locked_worktree_files_and_siblings(self):
+        manual = self.root / "manual"
+        self.git("worktree", "add", "-qb", "users/topic", str(manual))
+        self.git("worktree", "lock", "--reason", "personal", str(manual))
+        self.commit("keep commit", cwd=manual)
+        dirty = manual / "dirty.txt"
+        dirty.write_text("uncommitted")
+
+        first = self.tmux("new-session", "-d", "-s", "manual", "-c", str(manual),
+                          "-P", "-F", "#{pane_id}", "sleep", "600")
+        session = self.tmux("display-message", "-p", "-t", first, "#{session_id}")
+        second = self.tmux("new-window", "-d", "-t", session + ":", "-c", str(manual),
+                           "-P", "-F", "#{pane_id}", "sleep", "600")
+        shell = self.tmux("new-window", "-d", "-t", session + ":", "-c", str(manual),
+                          "-P", "-F", "#{pane_id}", "sleep", "600")
+        self.publish_pi(first, self.first_id, "Same label")
+        self.publish_pi(second, self.second_id, "Same label")
+        self.tmux("set-option", "-p", "-t", first, "@agent_state", "busy")
+        self.tmux("set-option", "-p", "-t", second, "@agent_state", "done")
+        a, b = "pi:" + self.first_id, "pi:" + self.second_id
+
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: "◌ Same label" in self.screen(dashboard) and "✤ Same label" in self.screen(dashboard),
+                        "manual siblings missing")
+        # Pin both siblings; busy row is selected first.
+        self.keys(dashboard, "C-t")
+        pins = self.registry.with_name("pins.json")
+        self.wait_until(lambda: pins.exists() and json.loads(pins.read_text()) == [a], "first sibling not pinned")
+        self.keys(dashboard, "Down", "Down", "Down", "Down", "C-t")
+        self.wait_until(lambda: sorted(json.loads(pins.read_text())) == sorted([a, b]), "second sibling not pinned")
+        self.keys(dashboard, "Up")  # back to first pinned (busy) sibling
+
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "safe removal refused" in self.screen(dashboard), "refusal missing for busy manual Pi")
+        prompt = " ".join(self.screen(dashboard).split())
+        self.assertIn("Stop Pi and remove session Same label only from pimux", prompt)
+        self.assertIn(a, prompt)
+        self.assertIn("files and branches kept", prompt)
+        self.assertIn("Pi is not done", prompt)
+        self.assertIn("⚠ force: stops Pi (busy)", prompt)
+        self.assertIn("ctrl-d force · esc cancel", prompt)
+
+        # Typing y + Enter must not force a busy manual Pi.
+        self.keys(dashboard, "y", "Enter")
+        self.wait_until(lambda: "safe removal refused" not in self.screen(dashboard), "prompt did not close")
+        self.assertIn(first, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.assertCountEqual(self.registered(), [a, b])
+
+        # Second Ctrl-D forces stopping ONLY the selected Pi pane and forgetting ONLY its Pi ID.
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "ctrl-d force · esc cancel" in self.screen(dashboard), "prompt did not reopen")
+        self.keys(dashboard, "C-d")
+        self.wait_until(lambda: "✓ removed Same label" in self.screen(dashboard), "forced manual removal did not run")
+        self.wait_until(lambda: json.loads(pins.read_text()) == [b], "stale pin not cleared or sibling pin dropped")
+        panes = self.tmux("list-panes", "-a", "-F", "#{pane_id}").split()
+        self.assertNotIn(first, panes)
+        self.assertIn(second, panes)
+        self.assertIn(shell, panes)
+        self.assertEqual(self.listed_ids(), [second])
+        self.assertEqual(list(self.registered()), [b])
+        self.assertEqual(dirty.read_text(), "uncommitted")
+        self.assertIn("users/topic", self.git("branch", "--format=%(refname:short)"))
+        self.assertIn("locked personal", self.git("worktree", "list", "--porcelain"))
+
+    def test_manual_live_removal_releases_pimux_owned_lock_only_when_unused(self):
+        manual = self.root / "manual-owned"
+        self.git("worktree", "add", "-qb", "users/owned", str(manual))
+        pane = self.tmux("new-session", "-d", "-s", "owned", "-c", str(manual),
+                         "-P", "-F", "#{pane_id}", "sleep", "600")
+        self.publish_pi(pane, self.first_id, "Owned lock")
+        self.assert_git_removal_blocked(manual)
+        self.tmux("set-option", "-p", "-t", pane, "@agent_state", "done")
+        # Run from self.root so no other pane or registry entry references self.repo.
+        result = self.action("remove", pane, "y", cwd=self.root)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(self.registered(), {})
+        self.assertTrue(manual.is_dir())
+        self.assertIn("users/owned", self.git("branch", "--format=%(refname:short)"))
+        self.assertNotIn("locked", self.git("worktree", "list", "--porcelain"))
+
+    def test_manual_removal_stale_targets_live_transition_and_managed_refusals(self):
+        orig_fzf = (self.bin / "fzf").read_text()
+        # Stopped manual session that goes live before confirmation is refused (safe and forced).
+        pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:",
+                         "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(pane, self.first_id, "Manual")
+        a = "pi:" + self.first_id
+        self.assertEqual(self.action("stop", pane, "y").returncode, 130)
+
+        for key_script in ("echo y", "printf '\\nctrl-d\\n'"):
+            with self.subTest(transition=key_script):
+                self.executable("fzf", f"""#!/bin/sh
+live=$(tmux new-window -d -P -F '#{{pane_id}}' -t '=origin:' -c {shlex.quote(str(self.repo))} sleep 600)
+tmux set-option -p -t "$live" @agent_name pi \\; set-option -p -t "$live" @agent_session_id {self.first_id}
+{key_script}
+""")
+                result = self.action("remove", a)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("running", result.stderr)
+                live_panes = [line.split()[0] for line in
+                              self.tmux("list-panes", "-a", "-F", "#{pane_id} #{@agent_session_id}").splitlines()
+                              if line.endswith(" " + self.first_id)]
+                self.assertEqual(len(live_panes), 1)
+                self.assertIn(a, self.registered())
+                # Also refused before prompting while already live.
+                self.assertEqual(self.action("remove", a, PROMPT_KEY="ctrl-d").returncode, 1)
+                self.tmux("kill-pane", "-t", live_panes[0])
+
+        # Stopped manual session removed from registry before confirmation is refused.
+        self.executable("fzf", f"""#!/bin/sh
+echo '{{}}' > {shlex.quote(str(self.registry))}
+echo y
+""")
+        result = self.action("remove", a)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("not a known session", result.stderr)
+
+        # Live manual pane: replacement Pi ID, directory move, done->busy transition, corrupt registry.
+        live = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:",
+                         "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(live, self.first_id, "Manual")
+        self.tmux("set-option", "-p", "-t", live, "@agent_state", "done")
+        for key_script in ("echo y", "printf '\\nctrl-d\\n'"):
+            with self.subTest(replacement=key_script):
+                self.publish_pi(live, self.first_id, "Manual")
+                self.executable("fzf", f"""#!/bin/sh
+tmux set-option -p -t {live} @agent_session_id {self.second_id}
+{key_script}
+""")
+                result = self.action("remove", live)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("changed", result.stderr)
+                self.assertEqual(self.tmux("show-option", "-pqv", "-t", live, "@agent_session_id"), self.second_id)
+
+        self.publish_pi(live, self.first_id, "Manual")
+        self.tmux("set-option", "-p", "-t", live, "@agent_state", "done")
+        self.executable("fzf", f"""#!/bin/sh
+tmux set-option -p -t {live} @agent_state busy
+echo y
+""")
+        result = self.action("remove", live)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("not done", result.stderr)
+        self.assertIn(live, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+        self.tmux("set-option", "-p", "-t", live, "@agent_state", "done")
+        self.executable("fzf", f"""#!/bin/sh
+tmux respawn-pane -k -t {live} -c {shlex.quote(str(self.root))} -- sleep 600
+tmux set-option -p -t {live} @agent_name pi \\; set-option -p -t {live} @agent_session_id {self.first_id} \\; set-option -p -t {live} @agent_state done
+printf '\\nctrl-d\\n'
+""")
+        result = self.action("remove", live)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("moved", result.stderr)
+        self.assertIn(live, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+
+        self.tmux("respawn-pane", "-k", "-t", live, "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(live, self.first_id, "Manual")
+        self.tmux("set-option", "-p", "-t", live, "@agent_state", "done")
+        self.executable("fzf", f"""#!/bin/sh
+printf '{{broken' > {shlex.quote(str(self.registry))}
+echo y
+""")
+        result = self.action("remove", live)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("sessions.json", result.stderr)
+        self.assertEqual(self.registry.read_text(), "{broken")
+        self.assertIn(live, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.registry.write_text("{}")
+        self.tmux("kill-pane", "-t", live)
+        self.executable("fzf", orig_fzf)
+
+        # Managed worktree on a changed branch (live and stopped) is never downgraded to manual removal.
+        managed = self.create_task()
+        workspace = self.worktree("task")
+        self.git("switch", "-qc", "other-branch", cwd=workspace)
+        self.assertIn("branch has changed", self.action("remove", managed, PROMPT_KEY="ctrl-d").stderr)
+        self.assertIn(managed, self.tmux("list-panes", "-a", "-F", "#{pane_id}").split())
+        self.assertEqual(self.action("stop", managed, "y").returncode, 130)
+        self.assertIn("branch has changed", self.action("remove", self.session_target(workspace), PROMPT_KEY="ctrl-d").stderr)
+        self.assertTrue(workspace.is_dir())
+        # Raw paths outside the managed layout remain refused.
+        self.assertIn("not a managed workspace", self.action("remove", self.repo, PROMPT_KEY="ctrl-d").stderr)
+        self.assertIn("worktree not found", self.action("remove", self.root, PROMPT_KEY="ctrl-d").stderr)
+
+    def test_dashboard_rapid_double_ctrl_d_on_manual_sibling_removes_only_selected(self):
+        first = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:",
+                          "-c", str(self.repo), "sleep", "600")
+        second = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=origin:",
+                           "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(first, self.first_id, "Same label")
+        self.publish_pi(second, self.second_id, "Same label")
+        a, b = "pi:" + self.first_id, "pi:" + self.second_id
+        self.assertEqual(self.action("stop", first, "y").returncode, 130)
+        self.assertEqual(self.action("stop", second, "y").returncode, 130)
+        dashboard = self.open_dashboard()
+        self.wait_until(lambda: self.screen(dashboard).count("○ Same label") == 2, "siblings missing")
+        self.tmux("send-keys", "-t", dashboard, "C-d", "C-d")
+        self.wait_until(lambda: "✓ removed Same label" in self.screen(dashboard), "rapid Ctrl-D did not remove")
+        self.assertEqual(list(self.registered()), [b])
+        self.assertEqual(self.listed_ids(), [b])
+        self.assertTrue(self.repo.is_dir())
 
     def test_plain_pimux_is_the_dashboard_and_fzf_flag_the_list(self):
         result = self.pimux("--fzf")

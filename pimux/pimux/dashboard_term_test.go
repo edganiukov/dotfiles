@@ -178,6 +178,22 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 	if plain[len(plain)-3] != "❯ type y or yes, then Enter to remove" {
 		t.Fatalf("safe confirmation: %q", plain[len(plain)-3])
 	}
+	// A manual session removal shows session-only wording and no empty "or <branch>" hint.
+	press(&m.d, "esc")
+	manual := removal{w: workspace{Path: "/work/mono", Main: "/work/mono", TmuxName: "mono",
+		PiName: "01a27fb1", PiID: "01a27fb1-id", Manual: true}}
+	m.d.update(askResult{kind: removePrompt, target: "pi:01a27fb1-id", removal: manual})
+	_, plain, _ = viewLines(t, m)
+	n = len(plain)
+	wantManual := []string{
+		"  Remove session 01a27fb1 only from pimux",
+		"  /work/mono · pi:01a27fb1-id · files and branches kept",
+		rule, "❯ type y or yes, then Enter to remove", rule,
+		"  y/yes · enter remove · ctrl-d force · esc cancel",
+	}
+	if got := plain[n-6:]; strings.Join(got, "\n") != strings.Join(wantManual, "\n") {
+		t.Fatalf("manual prompt:\n%s", strings.Join(got, "\n"))
+	}
 	// A failure: a red title, the error, and the end of the output dimmed.
 	press(&m.d, "esc")
 	m.d.update(doneResult{action: effect{kind: "remove", removal: r}, err: errors.New("not merged"),

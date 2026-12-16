@@ -288,6 +288,9 @@ func (a *app) worktreeAt(path string) (string, worktree, error) {
 	}
 	root, err := a.git(path, "rev-parse", "--show-toplevel")
 	if err != nil {
+		if a.ctx.Err() != nil {
+			return "", worktree{}, a.ctx.Err()
+		}
 		return path, worktree{}, nil
 	}
 	trees, err := a.worktrees(root)
@@ -936,7 +939,17 @@ type removal struct {
 	pull     string   // the head of the branch's merged pull request, when that makes it finished
 }
 
+func (r removal) name() string {
+	if r.w.Manual {
+		return cmp.Or(r.w.PiName, r.w.TmuxName, r.w.PiID)
+	}
+	return r.w.Name
+}
+
 func (r removal) confirmed(input string) bool {
+	if r.w.Manual {
+		return r.refused == nil && yes(input)
+	}
 	return input != "" && (input == r.w.Name || (r.refused == nil && yes(input)))
 }
 
@@ -945,20 +958,33 @@ func (a *app) remove(target string) error {
 	if err != nil {
 		return err
 	}
-	question := "Remove "
-	if r.stopPane != "" {
-		question = "Stop Pi in " + r.label + ", then remove "
-	}
-	if r.w.keepBranches() {
-		question += "clone " + r.w.Name + " at " + r.w.Path + "?\nOn branch " + r.w.Branch + "; all branches kept."
+	var question string
+	if r.w.Manual {
+		if r.stopPane != "" {
+			question = "Stop Pi in " + r.label + " and remove session pi:" + r.w.PiID + " only from pimux?\n" +
+				r.w.Path + "; files and branches kept."
+		} else {
+			question = "Remove session " + r.name() + " (pi:" + r.w.PiID + ") only from pimux?\n" +
+				r.w.Path + "; files and branches kept."
+		}
 	} else {
-		question += r.w.Path + " and branch " + r.w.Name + "?"
+		question = "Remove "
+		if r.stopPane != "" {
+			question = "Stop Pi in " + r.label + ", then remove "
+		}
+		if r.w.keepBranches() {
+			question += "clone " + r.w.Name + " at " + r.w.Path + "?\nOn branch " + r.w.Branch + "; all branches kept."
+		} else {
+			question += r.w.Path + " and branch " + r.w.Name + "?"
+		}
 	}
 	footer, ghost := "enter remove | ctrl-d force | esc back", removeHint
 	if r.refused != nil {
 		question += "\nSafe removal is refused: " + r.refused.Error() + "."
 		footer = "ctrl-d force | esc back"
 		ghost = footer
+	} else if r.w.Manual {
+		question += " Type y or yes to confirm:"
 	} else {
 		question += " Type y, yes or " + r.w.Name + " to confirm:"
 	}
@@ -982,6 +1008,50 @@ func (a *app) remove(target string) error {
 	return a.removeConfirmed(target, r, forced)
 }
 
+func manualSessionLive(w workspace, panes []pane) bool {
+	for _, p := range panes {
+		if !p.Pi {
+			continue
+		}
+		if p.PiID == w.PiID {
+			return true
+		}
+		if w.Pane != "" && p.handle() == w.Pane && w.containsAgent(p) && !validPiID.MatchString(p.PiID) {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether a live Pi pane belongs to an unmanaged/manual session rather than
+// a managed worktree or clone. Lookup errors fail closed instead of downgrading.
+func (a *app) manualPane(p pane) (w workspace, treePath string, manual bool, err error) {
+	if p.Workspace != "" {
+		return workspace{}, "", false, nil
+	}
+	if p.AgentWorkspace != "" && !within(p.Path, p.AgentWorkspace) {
+		return workspace{}, "", false, fmt.Errorf("selected pane or session has moved or stopped; select it again")
+	}
+	main, tree, err := a.worktreeAt(p.Path)
+	if err != nil {
+		return workspace{}, "", false, err
+	}
+	if p.AgentWorkspace != "" && tree.Path != p.AgentWorkspace {
+		return workspace{}, "", false, nil
+	}
+	if candidate, _ := managedTree(main, tree, workspace{}); candidate.hasManagedPath() {
+		return workspace{}, "", false, nil
+	}
+	w = workspace{Path: p.Path, Main: main, Manual: true, Branch: tree.Branch}
+	if registered, err := loadRegistry(); err == nil {
+		if saved, ok := registered["pi:"+p.PiID]; ok && saved.Manual && saved.Path == p.Path {
+			w.PiName = saved.PiName
+		}
+	}
+	w.observe(p)
+	return w, tree.Path, true, nil
+}
+
 // Resolve a stopped session before asking Git, and again after prompting.
 // A registry entry never confers permission to delete a checkout.
 func (a *app) removalWorkspace(target, path string) (workspace, error) {
@@ -997,7 +1067,10 @@ func (a *app) removalWorkspace(target, path string) (workspace, error) {
 		return workspace{}, fmt.Errorf("not a known session: %s", target)
 	}
 	if saved.Manual {
-		return workspace{}, fmt.Errorf("not a managed workspace: %s", saved.Path)
+		if !validPiID.MatchString(saved.PiID) || saved.key() != target {
+			return workspace{}, fmt.Errorf("not a known session: %s", target)
+		}
+		return saved, nil
 	}
 	w, err := a.workspaceInfo(saved.Path)
 	if err != nil {
@@ -1006,6 +1079,7 @@ func (a *app) removalWorkspace(target, path string) (workspace, error) {
 	if !w.sameTree(saved) {
 		return workspace{}, fmt.Errorf("workspace has changed; select it again")
 	}
+	w.PiID = saved.PiID
 	return w, nil
 }
 
@@ -1024,13 +1098,35 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 		if err != nil {
 			return removal{}, err
 		}
+		if w, _, manual, err := a.manualPane(p); err != nil {
+			return removal{}, err
+		} else if manual {
+			var refused error
+			if p.State != done {
+				refused = fmt.Errorf("Pi is not done; stop it before removing the session")
+			}
+			return removal{w: w, stopPane: p.ID, label: p.label(), refused: refused,
+				force: forceSummary(true, p.State, 0, 0, 0)}, nil
+		}
 		path, stopPane, label, state, piID = p.Path, p.ID, p.label(), p.State, p.PiID
 	}
 	w, err := a.removalWorkspace(target, path)
 	if err != nil {
 		return removal{}, err
 	}
-	w.PiID = piID
+	if w.Manual {
+		panes, err := a.panes()
+		if err != nil {
+			return removal{}, fmt.Errorf("could not check active tmux panes: %w", err)
+		}
+		if manualSessionLive(w, panes) {
+			return removal{}, fmt.Errorf("Pi session is running; select it again")
+		}
+		return removal{w: w}, nil
+	}
+	if piID != "" {
+		w.PiID = piID
+	}
 	// Force cannot override a lock pimux does not own either: nothing to offer.
 	if err := a.checkLock(w); err != nil {
 		return removal{}, err
@@ -1042,7 +1138,70 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 	return removal{w: w, stopPane: stopPane, label: label, refused: a.checkRemovable(w, stopPane, ""), force: force}, nil
 }
 
+func (a *app) removeManualConfirmed(target string, r removal, forced bool) error {
+	if !validPiID.MatchString(r.w.PiID) {
+		return fmt.Errorf("Pi session has changed; select it again")
+	}
+	if r.stopPane == "" {
+		if target != r.w.key() || filepath.IsAbs(target) || strings.HasPrefix(target, "%") || strings.HasPrefix(target, "$") {
+			return fmt.Errorf("session has changed; select it again")
+		}
+		panes, err := a.panes()
+		if err != nil {
+			return fmt.Errorf("could not check active tmux panes: %w", err)
+		}
+		if manualSessionLive(r.w, panes) {
+			return fmt.Errorf("Pi session is running; select it again")
+		}
+		return forgetSession(target, r.w, true)
+	}
+	if target != r.stopPane || !strings.HasPrefix(target, "%") {
+		return fmt.Errorf("Pi session has changed; select it again")
+	}
+	p, err := a.stopTarget(r.stopPane)
+	if err != nil {
+		return err
+	}
+	if p.PiID != r.w.PiID {
+		return fmt.Errorf("Pi session has changed; select it again")
+	}
+	if !forced && p.State != done {
+		return fmt.Errorf("Pi is not done; stop it before removing the session")
+	}
+	w, treePath, manual, err := a.manualPane(p)
+	if err != nil {
+		return err
+	}
+	if !manual || w.Path != r.w.Path || w.Main != r.w.Main {
+		return fmt.Errorf("Pi pane has moved; select it again")
+	}
+	// Fail before stopping Pi if the registry cannot be read or changed incompatibly.
+	registered, err := loadRegistry()
+	if err != nil {
+		return err
+	}
+	if saved, ok := registered[r.w.key()]; ok && (!saved.Manual || saved.PiID != r.w.PiID) {
+		return fmt.Errorf("session has changed; select it again")
+	}
+	if err := a.moveOut([]string{r.stopPane}, w.Main); err != nil {
+		return err
+	}
+	if err := forgetSession(r.w.key(), r.w, false); err != nil {
+		return err
+	}
+	if lockPath := cmp.Or(p.AgentWorkspace, treePath); lockPath != "" && w.Main != "" && lockPath != w.Main {
+		if panes, err := a.panes(); err == nil {
+			_ = a.setWorkspaceLock(workspace{Path: lockPath, Main: w.Main},
+				workspaceInUse(lockPath, panes, r.stopPane))
+		}
+	}
+	return a.run("tmux", "kill-pane", "-t", r.stopPane)
+}
+
 func (a *app) removeConfirmed(target string, r removal, forced bool) (err error) {
+	if r.w.Manual {
+		return a.removeManualConfirmed(target, r, forced)
+	}
 	// Re-resolve branch conventions and recheck state, other panes and files
 	// after confirmation, before stopping anything or deleting any data.
 	stopPane := r.stopPane
@@ -1051,7 +1210,7 @@ func (a *app) removeConfirmed(target string, r removal, forced bool) (err error)
 		return err
 	}
 	w.PiID = r.w.PiID
-	if w.Path != r.w.Path || w.Main != r.w.Main || w.Name != r.w.Name || w.Branch != r.w.Branch {
+	if w.Manual || w.Path != r.w.Path || w.Main != r.w.Main || w.Name != r.w.Name || w.Branch != r.w.Branch {
 		return fmt.Errorf("workspace has changed; select it again")
 	}
 	var panes []string
