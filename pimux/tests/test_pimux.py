@@ -3738,11 +3738,61 @@ while data := os.read(0, 4096):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.switched(), ["switch-client", "-l"])
 
+    def test_dashboard_key_recovers_legacy_session_without_touching_siblings(self):
+        old = self.open_dashboard()
+        session = self.tmux("display-message", "-p", "-t", old, "#{session_id}")
+        agent = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session + ":",
+                          "-c", str(self.repo), "sleep", "600")
+        self.publish_pi(agent, self.first_id)
+        shell = self.tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", agent, "sleep", "600")
+        self.tmux("set-option", "-p", "-t", shell, "remain-on-exit", "on")
+        # Older dashboards left only their stale pointer and detach-on-destroy setting.
+        self.tmux("set-option", "-qu", "-t", session, "@pimux_dashboard")
+        self.tmux("kill-pane", "-t", old)
+        self.assertEqual(self.tmux("show-option", "-gqv", "@pimux_native_pane"), old)
+        fmt = "#{pane_id}:#{pane_pid}:#{window_id}:#{@agent_session_id}:#{@pimux_native}:#{remain-on-exit}"
+        before = self.tmux("list-panes", "-t", agent, "-F", fmt)
+        self.assertEqual(self.pimux("back", TMUX_PANE=shell).returncode, 0)
+        self.assertIsNone(self.switched())
+        self.assertIn("not the pimux dashboard", self.pimux().stderr)  # Outside the unmarked session.
+
+        binding = self.tmux("list-keys", "-T", "prefix", "Left")
+        self.tmux("run-shell", "-t", shell, shlex.split(binding)[-1])
+        dashboard = self.tmux("show-option", "-gqv", "@pimux_native_pane")
+        self.assertNotEqual(dashboard, old)
+        self.assertEqual(self.switched(), ["switch-client", "-t", dashboard])
+        self.assertEqual(self.tmux("display-message", "-p", "-t", dashboard,
+                                   "#{session_id}:#{@pimux_native}:#{remain-on-exit}"), session + ":1:off")
+        self.assertEqual(self.open_dashboard(TMUX_PANE=shell), dashboard)
+        self.assertEqual(self.tmux("list-panes", "-t", agent, "-F", fmt), before)
+        self.assertCountEqual(self.tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}").split(),
+                              [agent, shell, dashboard])
+        self.assertEqual(self.listed_ids(), [agent])
+
+    def test_dashboard_recovers_from_another_session_and_repairs_a_missing_pointer(self):
+        old = self.open_dashboard()
+        session = self.tmux("display-message", "-p", "-t", old, "#{session_id}")
+        self.assertEqual(self.tmux("show-option", "-qv", "-t", session, "@pimux_dashboard"), "1")
+        shell = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", session + ":", "sleep", "600")
+        self.tmux("kill-pane", "-t", old)
+        dashboard = self.open_dashboard()
+        self.assertNotEqual(dashboard, old)
+        self.tmux("set-option", "-gu", "@pimux_native_pane")
+        self.assertEqual(self.open_dashboard(), dashboard)
+        self.assertCountEqual(self.tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}").split(), [shell, dashboard])
+
     def test_dashboard_refuses_an_unrelated_pimux_session(self):
         self.tmux("new-session", "-d", "-s", "pimux", "sleep", "600")
         result = self.pimux()
         self.assertEqual(result.returncode, 1)
         self.assertIn('"pimux" already exists and is not the pimux dashboard', result.stderr)
+        shell = self.tmux("list-panes", "-t", "=pimux", "-F", "#{pane_id}")
+        self.tmux("set-option", "-g", "@pimux_native_pane", "%9999")
+        self.assertIn("not the pimux dashboard", self.pimux(TMUX_PANE=shell).stderr)
+        self.tmux("set-option", "-t", "=pimux:", "detach-on-destroy", "off")
+        self.tmux("set-option", "-g", "@pimux_native_pane", shell)
+        self.assertIn("not the pimux dashboard", self.pimux(TMUX_PANE=shell).stderr)
+        self.assertEqual(self.tmux("list-panes", "-s", "-t", "=pimux", "-F", "#{pane_id}"), shell)
         self.assertIsNone(self.switched())
 
     def test_back_returns_to_the_dashboard_and_never_creates_one(self):

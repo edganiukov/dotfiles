@@ -25,18 +25,21 @@ const dashboardSession = "pimux"
 
 // The running dashboard's pane, or a zero pane when there is none.
 func (a *app) dashboardPane() pane {
-	id := a.option("@pimux_native_pane", "")
-	if id == "" {
-		return pane{}
+	if id := a.option("@pimux_native_pane", ""); id != "" {
+		text, _ := a.output("tmux", "display-message", "-p", "-t", id, paneFormat)
+		if p, err := parsePane(text); err == nil && p.ID == id && p.Native {
+			return p
+		}
 	}
-	text, err := a.output("tmux", "display-message", "-p", "-t", id, paneFormat)
-	if err != nil {
-		return pane{}
-	}
+	// Losing the server option need not mean losing the dashboard.
+	text, _ := a.output("tmux", "list-panes", "-s", "-t", "="+dashboardSession,
+		"-f", "#{==:#{@pimux_native},1}", "-F", paneFormat)
 	p, err := parsePane(text)
-	if err != nil || p.ID != id || !p.Native {
+	if err != nil || !p.Native || p.Session != dashboardSession {
 		return pane{}
 	}
+	_ = a.run("tmux", "set-option", "-g", "@pimux_native_pane", p.ID, ";",
+		"set-option", "-t", p.SessionID, "@pimux_dashboard", "1")
 	return p
 }
 
@@ -64,33 +67,58 @@ func (a *app) openDashboard() error {
 	return a.run("tmux", "switch-client", "-t", id)
 }
 
-func (a *app) newDashboard(pane string) (string, error) {
-	if _, err := a.output("tmux", "has-session", "-t", "="+dashboardSession); err == nil {
-		return "", fmt.Errorf("tmux session %q already exists and is not the pimux dashboard", dashboardSession)
+// Older dashboards didn't mark the session. Recover one only from inside
+// it, with its explicit detach setting and a pointer to a vanished pane.
+func (a *app) legacyDashboard(session string, caller pane) bool {
+	if caller.SessionID != session || caller.Workspace != "" {
+		return false
 	}
+	detach, _ := a.output("tmux", "show-option", "-qv", "-t", session, "detach-on-destroy")
+	if detach != "off" {
+		return false
+	}
+	old := a.option("@pimux_native_pane", "")
+	if !strings.HasPrefix(old, "%") || len(old) == 1 || strings.Trim(old[1:], "0123456789") != "" {
+		return false
+	}
+	id, err := a.output("tmux", "display-message", "-p", "-t", old, "#{pane_id}")
+	return err == nil && id == ""
+}
+
+func (a *app) newDashboard(from string) (string, error) {
 	// It runs in the invoking pane's main checkout, which pimux never
 	// deletes; new sessions and Ctrl-P use that project.
 	dir := a.dir
-	if pane != "" {
-		if path, err := a.output("tmux", "display-message", "-p", "-t", pane, "#{pane_current_path}"); err == nil {
-			dir = path
+	var caller pane
+	if from != "" {
+		text, _ := a.output("tmux", "display-message", "-p", "-t", from, paneFormat)
+		if p, err := parsePane(text); err == nil && p.ID == from {
+			caller, dir = p, p.Path
 		}
+	}
+	args := []string{"new-session", "-s", dashboardSession}
+	session, _ := a.output("tmux", "display-message", "-p", "-t", "="+dashboardSession+":", "#{session_id}")
+	if session != "" {
+		marker, _ := a.output("tmux", "show-option", "-qv", "-t", session, "@pimux_dashboard")
+		if marker != "1" && !a.legacyDashboard(session, caller) {
+			return "", fmt.Errorf("tmux session %q already exists and is not the pimux dashboard", dashboardSession)
+		}
+		args = []string{"new-window", "-t", session + ":"}
 	}
 	if main, err := a.mainWorktree(dir); err == nil {
 		dir = main
 	}
-	// One command list marks the pane before its process can discover panes.
-	target := "=" + dashboardSession + ":"
-	id, err := a.output("tmux", "new-session", "-d", "-s", dashboardSession, "-c", dir, "-P", "-F", "#{pane_id}",
-		"--", a.exe, "--run", ";",
-		"set-option", "-p", "-t", target, "@pimux_native", "1", ";",
-		"set-option", "-p", "-t", target, "remain-on-exit", "off", ";",
-		// Ctrl-C ends the session: move its clients on rather than detach them.
-		"set-option", "-t", target, "detach-on-destroy", "off")
+	args = append(args, "-d", "-c", dir, "-P", "-F", "#{pane_id}", "--", a.exe, "--run")
+	id, err := a.output("tmux", args...)
 	if err != nil {
 		return "", err
 	}
-	return id, a.run("tmux", "set-option", "-g", "@pimux_native_pane", id)
+	// A detached window doesn't become active. Mark only the pane we created.
+	return id, a.run("tmux", "set-option", "-p", "-t", id, "@pimux_native", "1", ";",
+		"set-option", "-p", "-t", id, "remain-on-exit", "off", ";",
+		"set-option", "-t", id, "detach-on-destroy", "off", ";",
+		"set-option", "-t", id, "@pimux_dashboard", "1", ";",
+		"set-option", "-g", "@pimux_native_pane", id)
 }
 
 // What Pi's ← key runs: show the dashboard, or leave it from inside. It never
