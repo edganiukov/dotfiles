@@ -1,7 +1,6 @@
 package pimux
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -26,7 +25,7 @@ func registryPath() (string, error) {
 	return filepath.Join(dir, "pimux", "sessions.json"), nil
 }
 
-// Most readers need no lock. If a path-keyed file needs upgrading, read
+// Most readers need no lock. If a legacy file needs upgrading, read
 // it again under the writer lock before replacing it.
 func loadRegistry() (map[string]workspace, error) {
 	path, err := registryPath()
@@ -65,20 +64,22 @@ func readRegistry(path string) (map[string]workspace, bool, error) {
 		if w.Manual {
 			valid = w.TmuxName != ""
 		}
-		if id, ok := strings.CutPrefix(key, "local:"); ok && w.PiID == "" && validPiID.MatchString(id) {
-			w.local = key
-		} else if key == w.Path && w.PiID == "" && (w.Manual || w.PiName != "" || w.TmuxName != "") {
-			// An older extension supplied no pane or Pi ID. Allocate a
-			// fallback once; only the locked migration publishes it.
-			var id [16]byte
-			if _, err := rand.Read(id[:]); err != nil {
-				return nil, false, err
-			}
-			w.local = fmt.Sprintf("local:%x", id)
-		}
-		if (key != w.Path && key != w.key()) || !filepath.IsAbs(w.Path) || !filepath.IsAbs(w.Main) || !valid ||
+		id, local := strings.CutPrefix(key, "local:")
+		if (key != w.Path && key != w.key() && !(local && validPiID.MatchString(id))) ||
+			!filepath.IsAbs(w.Path) || !filepath.IsAbs(w.Main) || !valid ||
 			(w.PiID != "" && !validPiID.MatchString(w.PiID)) {
 			return nil, false, fmt.Errorf("%s: invalid workspace entry %q", path, key)
+		}
+		// Without a Pi ID only the managed checkout is known. Never pass
+		// a legacy label or tmux identity to a sibling in that directory.
+		if w.PiID == "" {
+			if w.Manual {
+				migrate = true
+				continue
+			}
+			tree := w.treeOnly()
+			migrate = migrate || tree != w
+			w = tree
 		}
 		if prev, ok := registry[w.key()]; ok && prev != w {
 			return nil, false, fmt.Errorf("%s: conflicting session %q", path, w.key())
@@ -131,6 +132,9 @@ func updateRegistry(add []workspace, drop []string) error {
 // A background discovery must not undo a newer rename, stop or removal.
 func reconcileRegistry(before map[string]workspace, add []workspace, drop []string) error {
 	for _, w := range add {
+		if w.PiID == "" && w != w.treeOnly() {
+			return errNoPiID
+		}
 		if w.PiID != "" && !validPiID.MatchString(w.PiID) {
 			return fmt.Errorf("invalid Pi session ID: %q", w.PiID)
 		}
@@ -141,17 +145,6 @@ func reconcileRegistry(before map[string]workspace, add []workspace, drop []stri
 			if before != nil && registry[key] != before[key] {
 				continue
 			}
-			// The extension can publish between the launcher's pane
-			// snapshot and this write. Don't resurrect its placeholder.
-			if w.PiID == "" && before != nil && publishedSince(w, registry, before) {
-				delete(registry, key)
-				continue
-			}
-			for id, prev := range registry {
-				if id != key && prev.placeholderFor(w) && (before == nil || before[id] == prev) {
-					delete(registry, id)
-				}
-			}
 			registry[key] = w
 		}
 		for _, key := range drop {
@@ -160,15 +153,6 @@ func reconcileRegistry(before map[string]workspace, add []workspace, drop []stri
 			}
 		}
 	})
-}
-
-func publishedSince(w workspace, current, before map[string]workspace) bool {
-	for id, saved := range current {
-		if saved != before[id] && w.placeholderFor(saved) {
-			return true
-		}
-	}
-	return false
 }
 
 func forgetWorkspace(path string) error {
@@ -203,6 +187,12 @@ func changeRegistry(change func(map[string]workspace)) error {
 	}
 	before := maps.Clone(registry)
 	change(registry)
+	// A registered Pi already keeps its checkout discoverable.
+	for _, w := range registry {
+		if w.PiID != "" && w.sameTree(registry[w.Path]) {
+			delete(registry, w.Path)
+		}
+	}
 	if !migrate && maps.Equal(before, registry) {
 		return nil
 	}

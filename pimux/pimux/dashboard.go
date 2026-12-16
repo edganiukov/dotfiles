@@ -23,23 +23,28 @@ import (
 
 const dashboardSession = "pimux"
 
-// The running dashboard's pane, or "" when there is none.
-func (a *app) dashboardPane() string {
+// The running dashboard's pane, or a zero pane when there is none.
+func (a *app) dashboardPane() pane {
 	id := a.option("@pimux_native_pane", "")
 	if id == "" {
-		return ""
+		return pane{}
 	}
-	if mark, err := a.output("tmux", "display-message", "-p", "-t", id, "#{@pimux_native}"); err != nil || mark != "1" {
-		return ""
+	text, err := a.output("tmux", "display-message", "-p", "-t", id, paneFormat)
+	if err != nil {
+		return pane{}
 	}
-	return id
+	p, err := parsePane(text)
+	if err != nil || p.ID != id || !p.Native {
+		return pane{}
+	}
+	return p
 }
 
 // Switches to the dashboard, creating it first if needed. From the dashboard
 // itself it goes back to the previous session, so one key toggles.
 func (a *app) openDashboard() error {
 	pane := os.Getenv("TMUX_PANE")
-	id := a.dashboardPane()
+	id := a.dashboardPane().ID
 	if id == "" {
 		var err error
 		if id, err = a.newDashboard(pane); err != nil {
@@ -91,7 +96,7 @@ func (a *app) newDashboard(pane string) (string, error) {
 // What Pi's ← key runs: show the dashboard, or leave it from inside. It never
 // creates one.
 func (a *app) back() error {
-	id := a.dashboardPane()
+	id := a.dashboardPane().ID
 	if id == "" {
 		return nil
 	}
@@ -121,7 +126,7 @@ const (
 	noPrompt promptKind = iota
 	stopPrompt
 	removePrompt
-	failure     // a failed action, until enter or esc
+	failure     // a failed action, until the next key
 	quitPrompt  // ctrl-c while actions wait or run
 	cleanPrompt // ctrl-l: remove the finished workspaces
 )
@@ -319,7 +324,7 @@ type dashboard struct {
 	hidden bool // no client showed the dashboard at the last discovery that asked
 }
 
-// The peek panel, opened and closed by → on an empty input: the bottom of
+// The peek panel, opened by → or space on an empty input: the bottom of
 // the selected agent's pane, captured in the background, at once when the
 // selection moves and then every half second while the dashboard shows.
 // While it shows an agent, the input is a reply to it.
@@ -375,7 +380,7 @@ var dashboardKeys = [][2]string{
 	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
 	{"↑ ↓", "select"},
-	{"→", "peek at the agent, and reply to it from the input"},
+	{"space/→", "peek and reply to the selected agent from an empty input"},
 	{"← →", "move; ctrl-←/→ by word; home/end or ctrl-a/e to line ends"},
 	{"esc", "close the peek, clear the input, leave a prompt, or go back"},
 	{"ctrl-c", "quit the dashboard"},
@@ -754,6 +759,12 @@ func (d *dashboard) inputCursor() int {
 // keeps its newlines; a name shows a pasted one as ↵.
 func (d *dashboard) inputLine() (text, ghost string) {
 	switch {
+	case d.input == "" && d.prompt == stopPrompt:
+		return "", stopHint
+	case d.input == "" && d.prompt == removePrompt && d.removal.refused == nil:
+		return "", removeHint
+	case d.input == "" && d.prompt == cleanPrompt:
+		return "", removeHint + " all listed workspaces"
 	case d.prompt != noPrompt:
 		return d.input, ""
 	case d.mode == searchMode && d.filter == "":
@@ -778,18 +789,18 @@ func (d *dashboard) inputLine() (text, ghost string) {
 func (d *dashboard) hint() string {
 	switch d.prompt {
 	case stopPrompt:
-		return "type y to stop · esc cancel"
+		return "y/yes to stop · esc cancel"
 	case removePrompt:
 		if d.removal.refused != nil {
 			return "ctrl-d force · esc cancel"
 		}
-		return "type " + d.removal.w.Name + " to remove · ctrl-d force · esc cancel"
+		return "y/yes or " + d.removal.w.Name + " · enter remove · ctrl-d force · esc cancel"
 	case failure:
-		return "enter/esc back to list"
+		return "any key to dismiss"
 	case quitPrompt:
 		return "ctrl-c quit · esc cancel"
 	case cleanPrompt:
-		return "type y to remove · esc cancel"
+		return "y/yes to remove all · esc cancel"
 	}
 	switch {
 	case d.notice != "":
@@ -910,6 +921,8 @@ func (d *dashboard) peekOf(r row) (pane, title, note string) {
 		return "", r.Name, j.label()
 	case strings.HasPrefix(r.ID, "$"):
 		return "", r.Name, "no agent · enter opens its session"
+	case filepath.IsAbs(r.ID):
+		return "", r.Name, "no Pi ID · ctrl-o opens a shell"
 	}
 	return "", r.Name, "not running · enter resumes"
 }
@@ -1104,6 +1117,11 @@ func (d *dashboard) update(msg any) effect {
 	case key:
 		// A key means a client shows the dashboard.
 		d.status, d.notice, d.hidden = "", "", false
+		if d.prompt == failure {
+			// Consume the key before it can confirm, edit or quit. Keep the draft.
+			d.prompt = noPrompt
+			return effect{}
+		}
 		if q := d.pending; q != nil {
 			if d.prompt == noPrompt && msg.name == q.key && d.selected == q.target {
 				q.force = msg.name == "ctrl+d"
@@ -1341,18 +1359,11 @@ func (d *dashboard) key(k key) effect {
 		return effect{kind: "quit"}
 	}
 	if k.name == "ctrl+c" {
-		d.holdFailure()
 		d.open(quitPrompt)
 		return effect{}
 	}
-	switch d.prompt {
-	case noPrompt:
+	if d.prompt == noPrompt {
 		return d.listKey(k)
-	case failure:
-		if k.name == "enter" || k.name == "esc" {
-			d.prompt = noPrompt
-		}
-		return effect{}
 	}
 	switch k.name {
 	case "esc":
@@ -1366,11 +1377,11 @@ func (d *dashboard) key(k key) effect {
 		kind, input := d.prompt, d.input
 		d.open(noPrompt)
 		switch {
-		case kind == stopPrompt && (input == "y" || input == "Y"):
+		case kind == stopPrompt && yes(input):
 			return effect{kind: "stop", target: d.stopping.ID, piID: d.stopping.PiID}
-		case kind == removePrompt && input == d.removal.w.Name:
+		case kind == removePrompt && d.removal.confirmed(input):
 			return effect{kind: "remove", target: d.asked, removal: d.removal}
-		case kind == cleanPrompt && (input == "y" || input == "Y"):
+		case kind == cleanPrompt && yes(input):
 			// One removal each, which checks again as it runs.
 			for _, e := range d.cleaning {
 				d.dispatch(e)
@@ -1391,6 +1402,9 @@ func (d *dashboard) key(k key) effect {
 // finished workspace, after one prompt.
 func (d *dashboard) listKey(k key) effect {
 	r, selected := d.current()
+	if k.name == "space" && d.mode == promptMode && d.input == "" && !d.peek.open && selected && strings.HasPrefix(r.ID, "%") {
+		k.name = "right"
+	}
 	switch k.name {
 	case "right":
 		// On an empty input, it only opens the peek; Esc closes it. A heading
@@ -1492,6 +1506,10 @@ func (d *dashboard) listKey(k key) effect {
 		d.open(cleanPrompt)
 	case "ctrl+t":
 		if !selected || r.Path == "" {
+			return effect{}
+		}
+		if strings.HasPrefix(r.ID, "%") && !validPiID.MatchString(r.PiID) {
+			d.notice = errNoPiID.Error()
 			return effect{}
 		}
 		if d.pins[r.Path] {

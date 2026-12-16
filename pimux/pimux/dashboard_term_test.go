@@ -144,7 +144,8 @@ func TestDashboardViewEmptyStateAndHelp(t *testing.T) {
 	_, plain, _ = viewLines(t, m)
 	n := len(plain)
 	if plain[n-len(dashboardKeys)-1] != strings.Repeat("─", 70) || plain[n-len(dashboardKeys)] != "  enter   start a session on the typed task, else open the row" ||
-		plain[n-1] != "  ctrl-c  quit the dashboard" || strings.Contains(strings.Join(plain, "\n"), "? for shortcuts") {
+		plain[n-1] != "  ctrl-c  quit the dashboard" || !strings.Contains(strings.Join(plain, "\n"), "space") ||
+		strings.Contains(strings.Join(plain, "\n"), "? for shortcuts") {
 		t.Fatalf("shortcuts:\n%s", strings.Join(plain, "\n"))
 	}
 }
@@ -170,6 +171,13 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 			t.Errorf("line %d lacks %q: %q", i, colour, styled[i])
 		}
 	}
+	// Only a safe removal offers the typed confirmation in the field.
+	press(&m.d, "esc")
+	m.d.update(askResult{kind: removePrompt, removal: removal{w: r.w}})
+	_, plain, _ = viewLines(t, m)
+	if plain[len(plain)-3] != "❯ type y or yes, then Enter to remove" {
+		t.Fatalf("safe confirmation: %q", plain[len(plain)-3])
+	}
 	// A failure: a red title, the error, and the end of the output dimmed.
 	press(&m.d, "esc")
 	m.d.update(doneResult{action: effect{kind: "remove", removal: r}, err: errors.New("not merged"),
@@ -177,7 +185,7 @@ func TestDashboardViewPromptFailureAndStatus(t *testing.T) {
 	styled, plain, x = viewLines(t, m)
 	n = len(plain)
 	want = []string{"  ✗ Could not remove old", "  not merged", "  done", "  error: the branch is not fully merged",
-		"      branch old", rule, "❯", rule, "  enter/esc back to list"}
+		"      branch old", rule, "❯", rule, "  any key to dismiss"}
 	if got := plain[n-9:]; strings.Join(got, "\n") != strings.Join(want, "\n") || x != -1 ||
 		!strings.HasPrefix(styled[n-9], "  \x1b[1;38;5;167m✗") || !strings.HasPrefix(styled[n-6], "  \x1b[38;5;245merror") {
 		t.Fatalf("failure, cursor %d:\n%s", x, strings.Join(styled[n-9:], "\n"))
@@ -234,6 +242,7 @@ func TestDashboardViewDirectories(t *testing.T) {
 		t.Fatalf("folded:\n%s", strings.Join(styled, "\n"))
 	}
 	// Pinned rows come first, their second column as their view's.
+	m.d.rows[1].PiID = "docs-id"
 	press(&m.d, "down", "down", "ctrl+t")
 	if _, plain = list(2); !reflect.DeepEqual(plain, []string{"    Pinned", flush("  ❯ ✤ docs   completed", "40m", 80)}) {
 		t.Fatalf("pinned by directory:\n%s", strings.Join(plain, "\n"))
@@ -735,7 +744,7 @@ func TestDashboardViewPeek(t *testing.T) {
 	press(&m.d, "up", "up")
 	m.d.peekNext()
 	if _, plain, _ = viewLines(t, m); !isHeading(m.d.selected) || !slices.Contains(plain[6:16], "  ❯ Not running") ||
-		plain[16] != "── old "+strings.Repeat("─", 53) || plain[17] != "  not running · enter resumes" {
+		plain[16] != "── old "+strings.Repeat("─", 53) || plain[17] != "  no Pi ID · ctrl-o opens a shell" {
 		t.Fatalf("on a heading:\n%s", strings.Join(plain, "\n"))
 	}
 	press(&m.d, "down", "down")

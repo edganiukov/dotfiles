@@ -40,8 +40,8 @@ func parsePane(line string) (pane, error) {
 	return pane{f[0], f[1], f[2], f[3], f[4], agentState(f[5]), f[6], f[7], f[8] == "1", f[9], f[10], f[11] == "1", f[12], f[13], f[14]}, nil
 }
 
-// A pane number alone is reused when tmux restarts. Only use this handle
-// to associate a launcher/old extension with a later Pi identity.
+// A pane number alone is reused when tmux restarts. This identifies the
+// last tmux location of a session, never the Pi session itself.
 func (p pane) handle() string { return p.Server + "-" + strings.TrimPrefix(p.ID, "%") }
 
 func (p pane) label() string {

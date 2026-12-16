@@ -25,21 +25,22 @@ type workspace struct {
 	TmuxID   string `json:"tmux_id,omitempty"` // last seen; only live pane records supply targets
 	PiName   string `json:"pi_name,omitempty"`
 	PiID     string `json:"pi_id,omitempty"`
-	Pane     string `json:"pane,omitempty"` // last observed server and pane, never an action target
-	local    string // fallback registry key, retained when resuming without an ID
+	Pane     string `json:"pane,omitempty"`   // last observed server and pane, never an action target
 	Manual   bool   `json:"manual,omitempty"` // Pi session outside the managed worktree convention
 }
 
 func (w workspace) sessionName() string { return cmp.Or(w.TmuxName, w.Name) }
 
-// Git-only workspaces have no session. Identified sessions use Pi's full,
-// durable ID; a launch without one keeps its original pane's key until
-// the extension publishes the ID.
+func (w workspace) treeOnly() workspace {
+	return workspace{Path: w.Path, Main: w.Main, Name: w.Name, Clone: w.Clone, Branch: w.Branch}
+}
+
+// Only Git workspaces without a Pi session use their path as an action target.
 func (w workspace) key() string {
 	if w.PiID != "" {
 		return "pi:" + w.PiID
 	}
-	return cmp.Or(w.local, w.Path)
+	return w.Path
 }
 
 func (w *workspace) observe(p pane) {
@@ -47,11 +48,6 @@ func (w *workspace) observe(p pane) {
 	if p.Pi {
 		w.PiName = cmp.Or(p.Title, w.PiName)
 		w.PiID = cmp.Or(p.PiID, w.PiID)
-	}
-	if w.PiID == "" {
-		w.local = cmp.Or(w.local, "local:"+w.Pane)
-	} else {
-		w.local = ""
 	}
 }
 
@@ -65,15 +61,7 @@ func (w workspace) containsAgent(p pane) bool {
 }
 
 func (w workspace) hasAgent(p pane) bool {
-	if !w.containsAgent(p) || w.PiID != p.PiID {
-		return false
-	}
-	return w.PiID != "" || w.Pane == p.handle()
-}
-
-// A newly published ID can replace its own placeholder, never a sibling.
-func (w workspace) placeholderFor(next workspace) bool {
-	return w.Path == next.Path && w.PiID == "" && (w.Pane == "" || w.Pane == next.Pane)
+	return w.PiID != "" && w.PiID == p.PiID && w.containsAgent(p)
 }
 
 // The legacy convention predating @pimux_workspace. Neither a renamed
@@ -84,58 +72,48 @@ func (w workspace) canAdopt(p pane) bool {
 }
 
 func (base workspace) observed(p pane, saved []workspace) workspace {
-	w := base
 	for _, prev := range saved {
-		if prev.hasAgent(p) || (prev.PiID == "" && prev.Pane == p.handle()) {
-			w.PiName, w.local = prev.PiName, prev.local
+		if prev.hasAgent(p) {
+			base.PiName = prev.PiName
 			break
 		}
-		if prev.PiID == "" && prev.Pane == "" {
-			w.PiName = prev.PiName
-		}
 	}
-	w.observe(p)
-	return w
+	base.observe(p)
+	return base
 }
 
-// Match every pane independently. Only an ID-less workspace can be
-// represented by its associated shell instead of a stopped Pi row.
+// A pane waiting for session_start is already live, but has no durable
+// identity yet. Don't add a second row for its Git workspace.
 func (base workspace) sessions(saved []workspace, panes []pane) (record, stopped []workspace) {
-	live := make(map[string]bool)
-	var shell pane
+	live, waiting := make(map[string]bool), make(map[string]bool)
+	occupied := false
 	for _, p := range panes {
 		if !base.Manual && p.Workspace == base.Path {
-			shell = p
+			occupied = true
 		}
 		if !base.containsAgent(p) {
 			continue
 		}
-		w := base.observed(p, saved)
-		record = append(record, w)
-		live[w.key()] = true
-		for _, prev := range saved {
-			if prev.placeholderFor(w) {
-				live[prev.key()] = true
-			}
+		occupied = true
+		if !validPiID.MatchString(p.PiID) {
+			// During /reload defer reporting the pane's last session as
+			// stopped, without assigning that ID to the live pane.
+			waiting[p.handle()] = true
+			continue
 		}
-	}
-	if len(saved) == 0 && len(live) == 0 {
-		saved = []workspace{base} // a Git-only workspace
+		record = append(record, base.observed(p, saved))
+		live[p.PiID] = true
 	}
 	for _, w := range saved {
-		if live[w.key()] {
+		if w.PiID == "" || live[w.PiID] || waiting[w.Pane] {
 			continue
 		}
 		w.Branch = base.Branch
-		if w.PiID == "" && shell.ID != "" && len(saved) == 1 && len(live) == 0 {
-			w.TmuxName, w.TmuxID = shell.Session, shell.SessionID
-			w.local = cmp.Or(w.local, "local:"+shell.handle())
-		} else {
-			stopped = append(stopped, w)
-		}
-		if w.key() != w.Path || w.TmuxName != "" || w.Clone {
-			record = append(record, w)
-		}
+		record = append(record, w)
+		stopped = append(stopped, w)
+	}
+	if !base.Manual && !occupied && len(record) == 0 {
+		stopped = append(stopped, base)
 	}
 	return record, stopped
 }

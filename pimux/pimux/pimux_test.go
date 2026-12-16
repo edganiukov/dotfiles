@@ -309,6 +309,21 @@ func TestRegistryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRegistryRejectsSessionsWithoutPiIDs(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for _, w := range []workspace{
+		{Path: "/repo", Main: "/repo", Manual: true, TmuxName: "review"},
+		{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", Pane: "2548-131", PiName: "review"},
+	} {
+		if err := updateRegistry([]workspace{w}, nil); err == nil {
+			t.Fatalf("saved session without a Pi ID: %+v", w)
+		}
+	}
+	if got, err := loadRegistry(); err != nil || len(got) != 0 {
+		t.Fatalf("registry = %+v, %v", got, err)
+	}
+}
+
 func TestRegistrySessionSnapshots(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	first := workspace{Path: "/repo/.worktrees/task", Main: "/repo", Name: "task", PiID: "one"}

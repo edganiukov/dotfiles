@@ -302,8 +302,9 @@ func (a *app) worktreeAt(path string) (string, worktree, error) {
 	return "", worktree{}, fmt.Errorf("worktree not found: %s", root)
 }
 
-// A stopped session target must resolve exactly. A path is still a valid
-// target for a Git-only workspace or an unambiguous pre-ID launcher.
+var errNoPiID = errors.New("Pi session ID unavailable; open the session in Pi and run /reload")
+
+// A path addresses a Git-only workspace, never a Pi session.
 func (a *app) savedSession(target string) (workspace, error) {
 	registered, err := loadRegistry()
 	if err != nil {
@@ -313,14 +314,13 @@ func (a *app) savedSession(target string) (workspace, error) {
 	path := saved.Path
 	if filepath.IsAbs(target) {
 		path = target
-		for key, w := range registered {
-			if w.Path == path && key != target {
-				if found || w.PiID != "" {
-					return workspace{}, fmt.Errorf("select the Pi session to open: %s", path)
-				}
-				saved, found = w, true
+		for _, w := range registered {
+			if w.Path == path && w.PiID != "" {
+				return workspace{}, fmt.Errorf("select the Pi session to open: %s", path)
 			}
 		}
+	} else if strings.HasPrefix(target, "local:") {
+		return workspace{}, errNoPiID
 	} else if !found {
 		return workspace{}, fmt.Errorf("not a known session: %s", target)
 	}
@@ -372,13 +372,11 @@ func (a *app) recordSession(w workspace, target string, created bool, before map
 	if err != nil {
 		return err
 	}
-	local := w.local
 	w.observe(p)
-	var drop []string
-	if local != "" && w.PiID != "" {
-		drop = append(drop, local)
+	if w.PiID == "" {
+		return nil // session_start or discovery will save the actual Pi ID.
 	}
-	return reconcileRegistry(before, []workspace{w}, drop)
+	return reconcileRegistry(before, []workspace{w}, nil)
 }
 
 // Reuse an associated session even after its shells cd away or it is renamed.
@@ -388,17 +386,27 @@ func (a *app) workspaceSession(w workspace, panes []pane) (string, error) {
 		return "", fmt.Errorf("invalid tmux session name: %q", name)
 	}
 	for _, p := range panes {
-		// A manually started Pi can share tmux with unrelated windows.
-		// Reuse the container without associating it with the worktree.
-		if p.Workspace == "" && p.Session == name && p.Path == w.Path && (w.Manual || w.Pane != "") {
-			return p.SessionID, nil
+		if p.Workspace == "" && p.Session == name && (w.Manual || w.Pane != "") {
+			// Prefer the original server and session over cwd: the last
+			// matching window can close, and a name can be reassigned.
+			match := p.Path == w.Path && name != dashboardSession
+			if w.Manual && w.TmuxID != "" && w.Pane != "" {
+				match = p.SessionID == w.TmuxID && strings.HasPrefix(w.Pane, p.Server+"-")
+			}
+			if match {
+				return p.SessionID, nil
+			}
 		}
 		if !w.Manual && (p.Workspace == w.Path || w.canAdopt(p)) {
 			return p.SessionID, nil
 		}
 	}
-	if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
-		return "", fmt.Errorf("tmux session already exists in another directory: %s", name)
+	// The dashboard is deliberately absent from panes, and may have
+	// restarted. Only reuse its verified session, never the pane itself.
+	if w.Manual && name == dashboardSession {
+		if p := a.dashboardPane(); p.Session == name && p.Workspace == "" {
+			return p.SessionID, nil
+		}
 	}
 	return "", nil
 }
@@ -461,7 +469,7 @@ func (a *app) savePane(p pane, protect bool) error {
 		}
 	}
 	registered, err := loadRegistry()
-	if err == nil {
+	if err == nil && p.PiID != "" {
 		w, _ := managedTree(main, tree, workspace{})
 		if !w.hasManagedPath() {
 			w = workspace{Path: p.Path, Main: main, Manual: true, Branch: tree.Branch}
@@ -727,16 +735,25 @@ func (a *app) jump(target string) error {
 	return a.switchClient(p.SessionID)
 }
 
+func yes(input string) bool {
+	return strings.EqualFold(input, "y") || strings.EqualFold(input, "yes")
+}
+
+const (
+	stopHint   = "type y or yes, then Enter to stop Pi"
+	removeHint = "type y or yes, then Enter to remove"
+)
+
 func (a *app) stop(target string) error {
 	p, err := a.stopTarget(target)
 	if err != nil {
 		return err
 	}
-	answer, err := a.ask("Stop Pi in "+p.label()+"? Its branch and worktree will be kept. [y/N] ", "enter confirm | esc back")
+	answer, err := a.ask("Stop Pi in "+p.label()+"? Its branch and worktree will be kept. [y/N] ", "enter confirm | esc back", "--ghost="+stopHint)
 	if errors.Is(err, Err) {
 		return nil
 	}
-	if err != nil || (answer != "y" && answer != "Y") {
+	if err != nil || !yes(answer) {
 		return err
 	}
 	return a.stopConfirmed(target, p.PiID)
@@ -750,11 +767,15 @@ func (a *app) stopTarget(target string) (pane, error) {
 	if !strings.HasPrefix(target, "%") {
 		return pane{}, fmt.Errorf("this workspace is already stopped")
 	}
-	return a.paneInfo(target)
+	p, err := a.paneInfo(target)
+	if err == nil && !validPiID.MatchString(p.PiID) {
+		return pane{}, errNoPiID
+	}
+	return p, err
 }
 
 func (a *app) stopConfirmed(target, piID string) error {
-	p, err := a.paneInfo(target)
+	p, err := a.stopTarget(target)
 	if err != nil {
 		return err
 	}
@@ -772,31 +793,36 @@ func (a *app) stopConfirmed(target, piID string) error {
 func (a *app) openSession(w workspace, session string, resume bool) error {
 	var command []string
 	if resume {
-		command = []string{"pi", "--continue"}
-		if w.PiID != "" {
-			// Pi also accepts a file path here; only pass a session ID.
-			if !validPiID.MatchString(w.PiID) {
-				return fmt.Errorf("invalid Pi session ID: %q", w.PiID)
-			}
-			command = []string{"pi", "--session", w.PiID}
+		// Pi also accepts a file path here; only pass a session ID.
+		if !validPiID.MatchString(w.PiID) {
+			return errNoPiID
 		}
 		w.PiName = cmp.Or(w.PiName, w.sessionName())
-		command = append(command, "--name", w.PiName)
+		command = []string{"pi", "--session", w.PiID, "--name", w.PiName}
+	}
+	created := session == ""
+	args := []string{"new-window", "-t", session + ":"}
+	if created {
+		// Let tmux assign a fresh name rather than taking another
+		// session's name or blocking a future dashboard.
+		args = []string{"new-session"}
+		name := w.sessionName()
+		if _, err := a.output("tmux", "has-session", "-t", "="+name); err == nil {
+			if !w.Manual {
+				return fmt.Errorf("tmux session already exists in another directory: %s", name)
+			}
+		} else if name != dashboardSession {
+			args = append(args, "-s", name)
+		}
 	}
 	if w.Main != "" && !w.Manual {
 		if err := a.setWorkspaceLock(w, true); err != nil {
 			return err
 		}
 	}
-	created := session == ""
-	args := []string{"new-window", "-t", session + ":"}
-	if created {
-		args = []string{"new-session", "-s", w.sessionName()}
-		session = "=" + w.sessionName()
-	}
 	// A sibling can select another window before we record the launch.
 	// Always inspect the actual new pane, never the session's active one.
-	args = append(args, "-d", "-P", "-F", "#{pane_id}", "-c", w.Path)
+	args = append(args, "-d", "-P", "-F", "#{session_id}"+sep+"#{pane_id}", "-c", w.Path)
 	var before map[string]workspace
 	if resume {
 		var err error
@@ -805,9 +831,13 @@ func (a *app) openSession(w workspace, session string, resume bool) error {
 		}
 		args = append(append(args, "--"), command...)
 	}
-	target, err := a.output("tmux", args...)
+	launched, err := a.output("tmux", args...)
 	if err != nil {
 		return err
+	}
+	session, target, ok := strings.Cut(launched, sep)
+	if !ok {
+		return fmt.Errorf("invalid tmux launch target: %q", launched)
 	}
 	if !created {
 		if err := a.run("tmux", "select-window", "-t", target); err != nil {
@@ -831,32 +861,26 @@ func (a *app) resume(target string) error {
 	if err != nil {
 		return err
 	}
+	if w.PiID == "" {
+		return errNoPiID
+	}
 	panes, err := a.panes()
 	if err != nil {
 		return err
 	}
+	// Don't start a duplicate during startup or reload. An unidentified
+	// pane may be this session, but cannot be selected as such.
+	unknown := false
 	for _, p := range panes {
 		if w.hasAgent(p) {
 			return a.jump(p.ID)
 		}
+		if p.PiID == w.PiID || (w.containsAgent(p) && !validPiID.MatchString(p.PiID)) {
+			unknown = true
+		}
 	}
-	if w.PiID == "" {
-		// --continue can select a sibling. It is only a fallback when
-		// this is the only known session in the directory.
-		registered, err := loadRegistry()
-		if err != nil {
-			return err
-		}
-		for key, saved := range registered {
-			if saved.Path == w.Path && key != w.key() {
-				return fmt.Errorf("cannot resume without a unique Pi session ID: %s", w.Path)
-			}
-		}
-		for _, p := range panes {
-			if w.containsAgent(p) {
-				return fmt.Errorf("another Pi is running in %s", w.Path)
-			}
-		}
+	if unknown {
+		return errNoPiID
 	}
 	if _, err := exec.LookPath("pi"); err != nil {
 		return fmt.Errorf("pi not found on PATH")
@@ -912,6 +936,10 @@ type removal struct {
 	pull     string   // the head of the branch's merged pull request, when that makes it finished
 }
 
+func (r removal) confirmed(input string) bool {
+	return input != "" && (input == r.w.Name || (r.refused == nil && yes(input)))
+}
+
 func (a *app) remove(target string) error {
 	r, err := a.prepareRemoval(target)
 	if err != nil {
@@ -926,18 +954,19 @@ func (a *app) remove(target string) error {
 	} else {
 		question += r.w.Path + " and branch " + r.w.Name + "?"
 	}
-	footer := "type the name | ctrl-d force | esc back"
+	footer, ghost := "enter remove | ctrl-d force | esc back", removeHint
 	if r.refused != nil {
 		question += "\nSafe removal is refused: " + r.refused.Error() + "."
 		footer = "ctrl-d force | esc back"
+		ghost = footer
 	} else {
-		question += " Type " + r.w.Name + " to confirm:"
+		question += " Type y, yes or " + r.w.Name + " to confirm:"
 	}
 	force := "ctrl-d to force"
 	if len(r.force) > 0 {
 		force += ": " + strings.Join(r.force, ", ")
 	}
-	answer, err := a.ask(question+"\n"+force, footer, "--print-query", "--expect=ctrl-d")
+	answer, err := a.ask(question+"\n"+force, footer, "--ghost="+ghost, "--print-query", "--expect=ctrl-d")
 	if errors.Is(err, Err) {
 		return nil
 	}
@@ -947,7 +976,7 @@ func (a *app) remove(target string) error {
 	// ctrl-d prints its name on a line after the query, which a typed query cannot do.
 	answer, key, _ := strings.Cut(answer, "\n")
 	forced := key == "ctrl-d"
-	if !forced && answer != r.w.Name {
+	if !forced && !r.confirmed(answer) {
 		return nil
 	}
 	return a.removeConfirmed(target, r, forced)
@@ -991,7 +1020,7 @@ func (a *app) prepareRemoval(target string) (removal, error) {
 		path = p.Workspace
 	}
 	if strings.HasPrefix(target, "%") {
-		p, err := a.paneInfo(target)
+		p, err := a.stopTarget(target)
 		if err != nil {
 			return removal{}, err
 		}
@@ -1669,13 +1698,7 @@ func (a *app) agentRows(scope string) ([]row, error) {
 		if scope != "" && mainOf(p.Workspace) != scope {
 			continue
 		}
-		name := p.Session
-		for _, saved := range byPath[p.Workspace] {
-			if saved.PiID == "" && saved.PiName != "" && saved.PiName != saved.Name {
-				name = saved.PiName
-			}
-		}
-		r := makeRow(p.SessionID, name, "-", project(p.Workspace), "stopped", "session", "", "")
+		r := makeRow(p.SessionID, p.Session, "-", project(p.Workspace), "stopped", "session", "", "")
 		r.Session, r.Path, r.Root = p.Session, p.Workspace, cmp.Or(mainOf(p.Workspace), p.Workspace)
 		rows = append(rows, r)
 	}

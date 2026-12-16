@@ -31,12 +31,12 @@ empty editor to return to it. The list uses Pi’s session name when available.
 | Key | Action |
 | --- | --- |
 | `up` / `down`, then `Enter` | Open or resume a session |
-| `->` | Preview an agent and reply without switching sessions |
+| `Space` or `->` | From empty input, preview the agent and type a reply; `Enter` sends |
 | `/` | Search sessions |
 | `Ctrl-N` | Create a session by name or `name@base` |
 | `Ctrl-O` | Open a shell in the worktree |
 | `Ctrl-X`, then `y` and `Enter` | Stop Pi and keep the worktree and branch under Not running |
-| `Ctrl-D` | Remove the worktree and branch after confirmation |
+| `Ctrl-D` | Remove the worktree and branch; confirm with `y`, `yes` or the workspace name, then `Enter` |
 | `?` | Show all shortcuts |
 
 **Pressing `Ctrl-D` again forces removal** and can discard local changes and unmerged commits.
@@ -49,10 +49,12 @@ When Pi starts in tmux, the extension saves its session name, ID and directory i
 `$XDG_STATE_HOME/pimux/sessions.json` (by default `~/.local/state/pimux/sessions.json`).
 This includes manually started sessions, even outside Git. Pi sessions sharing a
 directory or tmux session are tracked and pinned separately by their full Pi IDs.
-Enter resumes the selected session; `pi --continue` is used only for an unambiguous
-workspace without an ID. Removal still applies to the whole worktree. Directories
-outside the managed layout and ordinary worktrees on a different branch can be
-resumed but not removed.
+Enter resumes only the selected ID, never the most recent session in a directory.
+If an older Pi pane has no ID, run `/reload` in Pi before stopping it. For an
+unidentified stopped workspace, open the session manually in Pi first.
+
+Removal applies to the whole worktree. Directories outside the managed layout
+and ordinary worktrees on a different branch can be resumed but not removed.
 
 For a compact picker, use **tmux prefix + a** or `pimux --fzf` (requires fzf 0.74+ and `tput`).
 
