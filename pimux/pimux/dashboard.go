@@ -395,7 +395,6 @@ var sectionNotes = [...]string{
 
 var dashboardKeys = [][2]string{
 	{"enter", "start a session on the typed task, else open the row"},
-	{"⇧ enter", "start a new line in the task"},
 	{"ctrl-g", "edit the task in $EDITOR"},
 	{"ctrl-n", "type a session name instead: name or name@base"},
 	{"/", "search the list, from an empty input"},
@@ -407,9 +406,8 @@ var dashboardKeys = [][2]string{
 	{"ctrl-s", "by status or by directory; enter folds a group or directory"},
 	{"ctrl-t", "pin the session, or unpin it"},
 	{"ctrl-r", "refresh"},
-	{"↑ ↓", "select"},
-	{"space/→", "peek and reply to the selected agent from an empty input"},
-	{"← →", "move; ctrl-←/→ by word; home/end or ctrl-a/e to line ends"},
+	{"up/down", "select"},
+	{"space/left", "peek and reply to the selected agent from an empty input"},
 	{"esc", "close the peek, clear the input, leave a prompt, or go back"},
 	{"ctrl-c", "quit the dashboard"},
 }
