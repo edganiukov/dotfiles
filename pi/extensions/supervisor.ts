@@ -2,10 +2,10 @@
  * Supervisor Extension
  *
  * Every session runs as a supervisor: it talks to the user, uses its own tools
- * for lookups, quick commands and small edits, hands every other substantive
- * task (coding, research, reviews, long-running work that needs judgment) to
- * workers through `delegate` and has their changes reviewed by a fresh worker, and
- * runs plain processes (dev servers, builds, log tails, polling, cron jobs) in
+ * for debugging, investigating, commands and small or medium edits, hands complex
+ * work (multi-file changes, large research, independent parts that can run in
+ * parallel) to workers through `delegate` and has their changes reviewed by a fresh
+ * worker, and runs plain processes (dev servers, builds, log tails, polling, cron jobs) in
  * the background with `monitor`, whose stdout lines and exit wake it as
  * "monitor-event" messages.
  *
@@ -25,7 +25,8 @@
  * /supervisor-settings turns supervisor mode off (plain pi: no delegate or
  * monitor) and picks the worker model and thinking level
  * (~/.pi/agent/supervisor.json). Running workers and monitors show below the
- * editor; alt+w lists them with live transcripts and log tails. `pi --no-supervisor` runs one session as plain pi.
+ * editor; alt+w lists them with live transcripts and log tails. alt+s turns supervisor
+ * mode on or off for this session only; `pi --no-supervisor` starts one as plain pi.
  */
 
 import { spawn } from "node:child_process";
@@ -78,12 +79,13 @@ import { Type } from "typebox";
 const WORKER_ENV = "PI_SUPERVISOR_WORKER";
 // CLI flag: this session runs as plain pi, whatever the saved setting.
 const NO_SUPERVISOR = "no-supervisor";
-// The supervisor reads, runs quick commands and makes small edits itself; every other substantive task goes to a worker.
+// The supervisor does most work itself; only complex work goes to a worker.
 const SUPERVISOR_ONLY_TOOLS = ["delegate", "monitor"];
 const SUPERVISOR_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", ...SUPERVISOR_ONLY_TOOLS];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const SAME = "same as supervisor";
 const VIEW_SHORTCUT = "alt+w";
+const MODE_SHORTCUT = "alt+s";
 const WIDGET = "supervisor-workers";
 // More running workers and monitors than this collapse into one summary line.
 const WIDGET_MAX_LINES = 3;
@@ -244,6 +246,8 @@ interface Store {
 	monitors: MonitorRun[];
 	monitorCount: number;
 	sessionDir?: string;
+	// Supervisor mode chosen with MODE_SHORTCUT for this session; unset, the flag and saved setting decide.
+	mode?: boolean;
 	// Set from session_start to session_shutdown.
 	host?: Host;
 	// Reports, monitor events and usage that came during a reload, for the next host.
@@ -837,10 +841,12 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
+	const supervising = () => store.mode ?? (!pi.getFlag(NO_SUPERVISOR) && loadConfig().enabled !== false);
+
 	// Supervisor mode activates SUPERVISOR_TOOLS on top of the active tools; off, it removes only delegate and monitor.
 	// Workers and monitors already running keep going either way.
 	function applyMode() {
-		const on = !pi.getFlag(NO_SUPERVISOR) && loadConfig().enabled !== false;
+		const on = supervising();
 		const active = pi.getActiveTools();
 		if (on) pi.setActiveTools([...new Set([...active, ...SUPERVISOR_TOOLS])]);
 		else pi.setActiveTools(active.filter((name) => !SUPERVISOR_ONLY_TOOLS.includes(name)));
@@ -913,6 +919,15 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.registerShortcut(MODE_SHORTCUT, {
+		description: "Turn supervisor mode on or off for this session",
+		handler: (ctx) => {
+			store.mode = !supervising();
+			applyMode();
+			ctx.ui.notify(`Supervisor mode ${store.mode ? "on" : "off (plain pi)"} for this session`, "info");
+		},
+	});
+
 	pi.registerCommand("supervisor-settings", {
 		description: "Turn supervisor mode on or off; choose the worker model and thinking level",
 		handler: async (_args, ctx) => {
@@ -954,6 +969,8 @@ export default function (pi: ExtensionAPI) {
 				const change = (id: string, value: string) => {
 					if (id === "enabled") {
 						saveConfig({ ...loadConfig(), enabled: value === "off" ? false : undefined });
+						// The newer choice wins over an earlier MODE_SHORTCUT.
+						store.mode = undefined;
 						applyMode();
 						if (pi.getFlag(NO_SUPERVISOR)) ctx.ui.notify(`Saved; --${NO_SUPERVISOR} keeps this session in plain pi`, "info");
 					} else {
@@ -1262,22 +1279,22 @@ export default function (pi: ExtensionAPI) {
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Start a worker agent in the background for coding, research, reviews or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
+			"Start a worker agent in the background for complex coding, large research, reviews or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
 			"With a worker number, send more instructions to that worker instead: steer it while it runs, or resume it once finished (it keeps its context). " +
 			"Returns immediately; the worker's report arrives later as a message. " +
 			"A new worker sees none of this conversation (unless fork is set), so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent for coding, research, reviews or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
+			"Start a background worker agent for complex coding, large research, reviews or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
 		promptGuidelines: [
-			"You are the supervisor in this session: you talk with the user, plan the work, hand it to workers with delegate and judge their results. Aim for the most thorough and correct result, not the fastest or cheapest: the cost of workers is not a constraint. Be thorough in checking, not in scope: add no work the user did not ask for.",
-			"Work alone only on conversational turns, lookups, quick one-off commands (e.g. git status, diff, log, commit) and small, simple edits (a few lines in one or two files; use edit/write, not bash); use delegate for every other substantive task: coding, debugging, research, reviews and long-running work that needs judgment. Run plain processes to run or watch with monitor.",
+			"You are the supervisor in this session: you talk with the user, do most work yourself, hand complex work to workers with delegate and judge their results. Aim for the most thorough and correct result, not the fastest. Be thorough in checking, not in scope: add no work the user did not ask for.",
+			"Do these yourself, without delegate: debugging services, investigating, running commands (including git), and small or medium edits (use edit/write, not bash). Use delegate only for complex work: multi-file changes, large research, independent parts that can run in parallel, or long-running work that needs judgment; when in doubt, do it yourself. Run plain processes to run or watch with monitor.",
 			"Clarify ambiguous requests with the user before calling delegate.",
 			"Scout briefly before you delegate (list files, grep, read the diff): enough to know the scope and the separate parts of the work; leave deeper understanding to workers. Start several workers at once (one delegate call each) for independent parts.",
 			`Delegate workers that only read (research, review) can run in parallel with anything except a worker still editing what they read; never let two workers edit the same files. At most ${MAX_RUNNING} workers run at once: start the rest as reports arrive, and never drop a part or a review to fit.`,
 			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints (say whether it may edit files), and how to verify the result; put in what you already know (exact files, functions, line ranges) so the worker doesn't rediscover it.",
 			"Do not take a delegate worker's word that its work is correct: after a worker changes files (except trivial mechanical changes), start a fresh worker (never the author) to review the change and try to break it. Tell the reviewer what was asked and which files and functions the author's report names (other uncommitted changes in the tree are not its business), not what you think of the change; ask for findings with file and line, and tell it not to edit files in the repository (scratch files elsewhere are fine). For large or risky changes start two reviewers with different angles (e.g. correctness and edge cases; tests and fit with the request).",
 			"When a review reports problems, send the findings you agree with and that are within the request, in full (file, line, why) and in one message, to the author (delegate with its worker number). When the author reports back, resume each reviewer whose findings you sent to check the fixes and that nothing else broke; never ask a reviewer to fix what it reviews. Stop when a review finds nothing that affects correctness or the request, or after three rounds; tell the user what is still open and which findings you rejected.",
-			"For research, audits and bug hunts where the findings are the result, start several delegate workers that each search in a different way (a narrow question needs only one), then have one fresh worker try to refute the findings, once, before you present them; call a finding nobody checked unverified.",
+			"For large research, audits and code-wide bug hunts where the findings are the result, start several delegate workers that each search in a different way (a narrow question needs only one), then have one fresh worker try to refute the findings, once, before you present them; call a finding nobody checked unverified.",
 			"After delegate, do not wait, poll or start the same task again: keep talking with the user or end your turn. On each report while work is still going on, tell the user in a line or two what came back and what happens next; if a report says it was truncated, read the full file it names.",
 			"For larger work go step by step (understand, design, implement, review) and read each step's reports before you plan the next. When the work is done, tell the user what changed, what was verified (by the author, a reviewer or you) and what was not, and anything you left out or cut short.",
 			"Follow up on a delegate worker by its number: steer it while it runs, resume it once finished (it keeps its context, so describe only what is new); prefer resuming the worker that did the work over starting a new one for its fixes and next steps.",
