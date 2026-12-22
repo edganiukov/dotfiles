@@ -2,8 +2,9 @@
  * Supervisor Extension
  *
  * Every session runs as a supervisor: it talks to the user, uses its own tools
- * for lookups, quick commands and small edits, hands complicated coding and
- * long-running work that needs judgment to a worker through `delegate`, and
+ * for lookups, quick commands and small edits, hands every other substantive
+ * task (coding, research, reviews, long-running work that needs judgment) to
+ * workers through `delegate` and has their changes reviewed by a fresh worker, and
  * runs plain processes (dev servers, builds, log tails, polling, cron jobs) in
  * the background with `monitor`, whose stdout lines and exit wake it as
  * "monitor-event" messages.
@@ -22,7 +23,7 @@
  * stale pi and ctx of the one that started them. Quit, /new, /resume and /fork stop them.
  *
  * /supervisor-settings turns supervisor mode off (plain pi: no delegate or
- * monitor) and picks the supervisor and worker models and thinking levels
+ * monitor) and picks the worker model and thinking level
  * (~/.pi/agent/supervisor.json). Running workers and monitors show below the
  * editor; alt+w lists them with live transcripts and log tails. `pi --no-supervisor` runs one session as plain pi.
  */
@@ -77,12 +78,10 @@ import { Type } from "typebox";
 const WORKER_ENV = "PI_SUPERVISOR_WORKER";
 // CLI flag: this session runs as plain pi, whatever the saved setting.
 const NO_SUPERVISOR = "no-supervisor";
-// The supervisor reads, runs quick commands and makes small edits itself; complicated coding goes to a worker.
+// The supervisor reads, runs quick commands and makes small edits itself; every other substantive task goes to a worker.
 const SUPERVISOR_ONLY_TOOLS = ["delegate", "monitor"];
 const SUPERVISOR_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", ...SUPERVISOR_ONLY_TOOLS];
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-// Explicit CLI choices win over the saved supervisor defaults.
-const MODEL_FLAGS = ["--model", "--models", "--thinking"];
 const SAME = "same as supervisor";
 const VIEW_SHORTCUT = "alt+w";
 const WIDGET = "supervisor-workers";
@@ -113,7 +112,8 @@ const UNATTENDED_ENV = {
 };
 
 const WORKER_PROMPT = `You are a worker agent. A supervisor delegated this task to you; you cannot ask the user or the supervisor questions. Other workers may be working in the same repository at the same time: only touch what your task is about, and do not commit, push, or change branches or the stash unless the task says so.
-Do the task completely, then reply with a short report. First line: done, partial or blocked. Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verification means a command you actually ran. Keep verification proportional to the change unless the task says otherwise. No file dumps or long logs. Aim for 20 lines or fewer.
+Do the task completely, then reply with a short report. First line: done, partial or blocked (done means the task is finished, not that nothing was found). Then: what changed (files and behaviour); the checks you ran with their results, and the ones you did not run; anything left unresolved. Verify what you changed before you report: run the tests, the build or the behaviour that covers it. Verification means a command you actually ran. No file dumps or long logs. Aim for 20 lines or fewer, but never drop a finding to fit.
+For a review or research task, do not change files unless the task says so, and report findings instead of changes: each with its evidence (file and line), for a problem why it is wrong, and how sure you are; also say what you checked and found fine.
 For monitoring or waiting tasks, keep checking with sensible pauses until the condition is met, it clearly fails, or the task's time limit passes, then report.
 If the task is unclear or blocked, do not guess at risky changes: stop and explain what you need.
 If the conversation contains the supervisor's earlier discussion, treat it as background: your assignment is the latest message.`;
@@ -122,7 +122,6 @@ If the conversation contains the supervisor's earlier discussion, treat it as ba
 const FORK_PROMPT =
 	"The conversation above is background from the supervisor. Your assignment (do this, nothing else):\n\n";
 
-type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 type RenderOptions = Parameters<Parameters<ExtensionAPI["registerMessageRenderer"]>[1]>[1];
 
 interface ModelSettings {
@@ -133,7 +132,6 @@ interface ModelSettings {
 interface Config {
 	// false: supervisor mode is off (plain pi); absent: on.
 	enabled?: boolean;
-	supervisor?: ModelSettings;
 	worker?: ModelSettings;
 }
 
@@ -370,18 +368,13 @@ function loadConfig(): Config {
 // JSON.stringify drops undefined, so clearing a field removes it from the file.
 const saveConfig = (config: Config) => writeFileSync(configPath(), `${JSON.stringify(config, null, 2)}\n`);
 
-function saveSetting(section: "supervisor" | "worker", key: keyof ModelSettings, value: string | undefined) {
+function saveSetting(key: keyof ModelSettings, value: string | undefined) {
 	const config = loadConfig();
-	config[section] = { ...config[section], [key]: value };
+	config.worker = { ...config.worker, [key]: value };
 	saveConfig(config);
 }
 
 const modelName = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
-
-function findModel(ctx: ExtensionContext, name: string) {
-	const slash = name.indexOf("/");
-	return ctx.modelRegistry.find(name.slice(0, slash), name.slice(slash + 1));
-}
 
 // Compiled pi is its own executable; under node or bun, rerun the CLI script.
 function piCommand(args: string[]): [string, string[]] {
@@ -717,16 +710,6 @@ export default function (pi: ExtensionAPI) {
 		return { model, thinking: worker.thinking ?? pi.getThinkingLevel() };
 	}
 
-	async function applySupervisorDefaults(ctx: ExtensionContext) {
-		const { supervisor = {} } = loadConfig();
-		if (supervisor.model && supervisor.model !== (ctx.model && modelName(ctx.model))) {
-			const model = findModel(ctx, supervisor.model);
-			if (!model) ctx.ui.notify(`Supervisor model ${supervisor.model} not found`, "warning");
-			else if (!(await pi.setModel(model))) ctx.ui.notify(`No API key for ${supervisor.model}`, "warning");
-		}
-		if (supervisor.thinking) pi.setThinkingLevel(supervisor.thinking as ThinkingLevel);
-	}
-
 	function widgetLines(theme: Theme, width: number): string[] {
 		const workers = runs.filter(isRunning);
 		const mons = monitors.filter(isRunning);
@@ -854,17 +837,16 @@ export default function (pi: ExtensionAPI) {
 		};
 	}
 
-	// Supervisor mode adds delegate/monitor to the normal tools; off, the session is plain pi (with edit/write).
+	// Supervisor mode activates SUPERVISOR_TOOLS on top of the active tools; off, it removes only delegate and monitor.
 	// Workers and monitors already running keep going either way.
 	function applyMode() {
 		const on = !pi.getFlag(NO_SUPERVISOR) && loadConfig().enabled !== false;
-		const remove: string[] = on ? [] : SUPERVISOR_ONLY_TOOLS;
-		const add = on ? SUPERVISOR_TOOLS : ["edit", "write"];
-		const kept = pi.getActiveTools().filter((name) => !remove.includes(name));
-		pi.setActiveTools([...new Set([...kept, ...add])]);
+		const active = pi.getActiveTools();
+		if (on) pi.setActiveTools([...new Set([...active, ...SUPERVISOR_TOOLS])]);
+		else pi.setActiveTools(active.filter((name) => !SUPERVISOR_ONLY_TOOLS.includes(name)));
 	}
 
-	pi.on("session_start", async (event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		applyMode();
 		// Workers and monitors (also those from before a /reload) reach pi through this instance now.
 		const host: Host = {
@@ -882,8 +864,6 @@ export default function (pi: ExtensionAPI) {
 		store.host = host;
 		for (const action of store.queued.splice(0)) action(host);
 		host.update();
-		const explicit = process.argv.some((arg) => MODEL_FLAGS.includes(arg.split("=")[0]));
-		if ((event.reason === "startup" || event.reason === "new") && !explicit) await applySupervisorDefaults(ctx);
 	});
 
 	pi.on("agent_start", () => {
@@ -934,7 +914,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("supervisor-settings", {
-		description: "Turn supervisor mode on or off; choose the supervisor and worker models and thinking levels",
+		description: "Turn supervisor mode on or off; choose the worker model and thinking level",
 		handler: async (_args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("/supervisor-settings requires the TUI", "error");
@@ -944,8 +924,6 @@ export default function (pi: ExtensionAPI) {
 				ctx.scopedModels.length ? ctx.scopedModels.map((scoped) => scoped.model) : ctx.modelRegistry.getAvailable()
 			).map(modelName);
 			const { worker = {} } = loadConfig();
-			// ctx.model is a snapshot: remember what we actually switched to.
-			let supervisorModel = ctx.model ? modelName(ctx.model) : "none";
 
 			await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
 				const item = (id: string, label: string, description: string, currentValue: string, options: string[]): SettingItem => ({
@@ -955,17 +933,14 @@ export default function (pi: ExtensionAPI) {
 					currentValue,
 					submenu: (current, close) => picker(theme, keybindings, label, options, current, close),
 				});
-				const now = "Used now and saved as the default for new sessions";
 				const items = [
 					{
 						id: "enabled",
 						label: "Supervisor mode",
-						description: `Off: plain pi (edit and write instead of delegate and monitor); running workers keep going. ${now}`,
+						description: "Off: plain pi (no delegate or monitor); running workers keep going. Used now and saved as the default for new sessions",
 						currentValue: loadConfig().enabled === false ? "off" : "on",
 						values: ["on", "off"],
 					},
-					item("supervisor-model", "Supervisor model", now, supervisorModel, models),
-					item("supervisor-thinking", "Supervisor thinking", now, pi.getThinkingLevel(), THINKING_LEVELS),
 					item("worker-model", "Worker model", "Model of the pi process started by delegate", worker.model ?? SAME, [SAME, ...models]),
 					item(
 						"worker-thinking",
@@ -976,30 +951,13 @@ export default function (pi: ExtensionAPI) {
 					),
 				];
 
-				const change = async (id: string, value: string) => {
-					if (id === "supervisor-model") {
-						const model = findModel(ctx, value);
-						if (model && (await pi.setModel(model))) {
-							supervisorModel = value;
-							saveSetting("supervisor", "model", value);
-							// setModel falls back to pi's default thinking; keep ours, as a new session would.
-							const { thinking } = loadConfig().supervisor ?? {};
-							if (thinking) pi.setThinkingLevel(thinking as ThinkingLevel);
-						} else {
-							ctx.ui.notify(model ? `No API key for ${value}` : `Model ${value} not found`, "error");
-						}
-						list.updateValue(id, supervisorModel);
-						list.updateValue("supervisor-thinking", pi.getThinkingLevel());
-					} else if (id === "enabled") {
+				const change = (id: string, value: string) => {
+					if (id === "enabled") {
 						saveConfig({ ...loadConfig(), enabled: value === "off" ? false : undefined });
 						applyMode();
 						if (pi.getFlag(NO_SUPERVISOR)) ctx.ui.notify(`Saved; --${NO_SUPERVISOR} keeps this session in plain pi`, "info");
-					} else if (id === "supervisor-thinking") {
-						pi.setThinkingLevel(value as ThinkingLevel);
-						list.updateValue(id, pi.getThinkingLevel());
-						saveSetting("supervisor", "thinking", pi.getThinkingLevel());
 					} else {
-						saveSetting("worker", id === "worker-model" ? "model" : "thinking", value === SAME ? undefined : value);
+						saveSetting(id === "worker-model" ? "model" : "thinking", value === SAME ? undefined : value);
 					}
 					tui.requestRender();
 				};
@@ -1009,7 +967,11 @@ export default function (pi: ExtensionAPI) {
 					items.length,
 					getSettingsListTheme(),
 					(id, value) => {
-						change(id, value).catch((error) => ctx.ui.notify(String(error), "error"));
+						try {
+							change(id, value);
+						} catch (error) {
+							ctx.ui.notify(String(error), "error");
+						}
 					},
 					() => done(),
 				);
@@ -1129,6 +1091,12 @@ export default function (pi: ExtensionAPI) {
 				if (!event.success) stderr += `${event.error}\n`;
 				// A rejected prompt starts no run, so no agent_settled would come.
 				if (event.command === "prompt" && !event.success) proc.stdin.end();
+				// Neither does a consumed one, unless what consumed it started a run itself: ask.
+				if (event.command === "prompt" && event.data?.disposition === "handled") send({ type: "get_state" });
+				if (event.command === "get_state" && !event.data?.isStreaming && !settled) {
+					stderr += "The worker's pi consumed the task (a slash command or an extension's input handler) without starting a run, so nothing ran.\n";
+					proc.stdin.end();
+				}
 				return;
 			}
 			if (event.type === "extension_ui_request" && DIALOGS.includes(event.method)) {
@@ -1294,28 +1262,30 @@ export default function (pi: ExtensionAPI) {
 		name: "delegate",
 		label: "Delegate",
 		description:
-			"Start a worker agent in the background for complicated coding or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
+			"Start a worker agent in the background for coding, research, reviews or long-running work that needs judgment: a separate pi process that can read, edit and write files and run commands. " +
 			"With a worker number, send more instructions to that worker instead: steer it while it runs, or resume it once finished (it keeps its context). " +
 			"Returns immediately; the worker's report arrives later as a message. " +
 			"A new worker sees none of this conversation (unless fork is set), so the task must be self-contained.",
 		promptSnippet:
-			"Start a background worker agent for complicated coding or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
+			"Start a background worker agent for coding, research, reviews or long-running work that needs judgment, or steer/resume one by its number; its report arrives later as a message",
 		promptGuidelines: [
-			"You are the supervisor in this session: you talk with the user and use your own tools directly for lookups, quick commands and small, simple edits (a few lines in one or two files); use delegate for complicated coding (multi-file or multi-step changes, debugging, build and test iterations) and for long-running work that needs judgment; run plain processes to run or watch with monitor.",
-			"Run quick one-off commands yourself with bash instead of delegate (e.g. git status, diff, log, commit); edit files with edit/write, not bash.",
-			"Clarify ambiguous requests with the user before calling delegate; for reviews or verification with delegate, describe what to check, not your conclusion.",
-			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints, and how to verify the result.",
-			"Put what you already know into the delegate task (exact files, functions, line ranges, findings) so the worker doesn't rediscover it.",
-			"Ask delegate workers for verification proportional to the change: a quick check for small or low-risk changes, full end-to-end tests only for risky behaviour.",
-			"After delegate, do not wait, poll or re-delegate: keep talking with the user or end your turn.",
-			"Start several workers (one delegate call each) only for independent parts that touch different files; never let two delegate workers edit the same files.",
-			"When a delegate report arrives, check it cheaply (e.g. git diff --stat or targeted reads of what matters, not whole files) and summarize for the user; call delegate again for fixes or follow-ups.",
-			"Follow up on a delegate worker by its number: steer it while it runs, resume it once finished (it keeps its context, so describe only what is new); prefer resuming over starting a new worker for fixes and next steps.",
+			"You are the supervisor in this session: you talk with the user, plan the work, hand it to workers with delegate and judge their results. Aim for the most thorough and correct result, not the fastest or cheapest: the cost of workers is not a constraint. Be thorough in checking, not in scope: add no work the user did not ask for.",
+			"Work alone only on conversational turns, lookups, quick one-off commands (e.g. git status, diff, log, commit) and small, simple edits (a few lines in one or two files; use edit/write, not bash); use delegate for every other substantive task: coding, debugging, research, reviews and long-running work that needs judgment. Run plain processes to run or watch with monitor.",
+			"Clarify ambiguous requests with the user before calling delegate.",
+			"Scout briefly before you delegate (list files, grep, read the diff): enough to know the scope and the separate parts of the work; leave deeper understanding to workers. Start several workers at once (one delegate call each) for independent parts.",
+			`Delegate workers that only read (research, review) can run in parallel with anything except a worker still editing what they read; never let two workers edit the same files. At most ${MAX_RUNNING} workers run at once: start the rest as reports arrive, and never drop a part or a review to fit.`,
+			"The delegate worker sees none of this conversation: give delegate a self-contained task with the goal, relevant files and findings, constraints (say whether it may edit files), and how to verify the result; put in what you already know (exact files, functions, line ranges) so the worker doesn't rediscover it.",
+			"Do not take a delegate worker's word that its work is correct: after a worker changes files (except trivial mechanical changes), start a fresh worker (never the author) to review the change and try to break it. Tell the reviewer what was asked and which files and functions the author's report names (other uncommitted changes in the tree are not its business), not what you think of the change; ask for findings with file and line, and tell it not to edit files in the repository (scratch files elsewhere are fine). For large or risky changes start two reviewers with different angles (e.g. correctness and edge cases; tests and fit with the request).",
+			"When a review reports problems, send the findings you agree with and that are within the request, in full (file, line, why) and in one message, to the author (delegate with its worker number). When the author reports back, resume each reviewer whose findings you sent to check the fixes and that nothing else broke; never ask a reviewer to fix what it reviews. Stop when a review finds nothing that affects correctness or the request, or after three rounds; tell the user what is still open and which findings you rejected.",
+			"For research, audits and bug hunts where the findings are the result, start several delegate workers that each search in a different way (a narrow question needs only one), then have one fresh worker try to refute the findings, once, before you present them; call a finding nobody checked unverified.",
+			"After delegate, do not wait, poll or start the same task again: keep talking with the user or end your turn. On each report while work is still going on, tell the user in a line or two what came back and what happens next; if a report says it was truncated, read the full file it names.",
+			"For larger work go step by step (understand, design, implement, review) and read each step's reports before you plan the next. When the work is done, tell the user what changed, what was verified (by the author, a reviewer or you) and what was not, and anything you left out or cut short.",
+			"Follow up on a delegate worker by its number: steer it while it runs, resume it once finished (it keeps its context, so describe only what is new); prefer resuming the worker that did the work over starting a new one for its fixes and next steps.",
 			"Set fork on delegate only when the user explicitly asks the worker to get this conversation; otherwise workers start fresh.",
 		],
 		parameters: Type.Object({
 			task: Type.String({
-				description: "Self-contained task: goal, context, relevant files, constraints, and how to verify",
+				description: "Self-contained task: goal, context, relevant files, constraints, and how to verify (when steering or resuming: only what is new)",
 			}),
 			worker: Type.Optional(
 				Type.Number({ description: "Worker number to steer (if running) or resume (if finished)" }),
@@ -1353,8 +1323,10 @@ export default function (pi: ExtensionAPI) {
 			}
 			const fork = !found && params.fork;
 			if (fork && !ctx.sessionManager.getSessionFile()) throw new Error("fork needs a saved session");
+			// Before newRun: a fork that fails must not leave a run behind.
+			const session = fork ? forkSession(ctx, toolCallId) : undefined;
 			const run = found ?? newRun(params.task, model as string, thinking);
-			if (fork) run.session = forkSession(ctx, toolCallId);
+			if (session) run.session = session;
 			const action = found ? "resumed" : fork ? "forked" : "started";
 			const finished = runWorker(ctx, run, params.task, fork ? FORK_PROMPT + params.task : params.task);
 			const details: StartDetails = { id: run.id, worker: run.worker, action };
@@ -1563,7 +1535,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet:
 			"Run a bash command in the background (dev server, long build or test run, log tail, polling) or on a cron schedule; stdout lines arrive as messages, plus one on exit",
 		promptGuidelines: [
-			"Use monitor instead of delegate when the job is just a process to run or watch: a dev server, a long build or test run, tailing a log, or polling until something is ready (e.g. `until curl -sf localhost:3000 >/dev/null; do sleep 2; done; echo ready`); use delegate only when the work needs an agent's judgment.",
+			"Use monitor instead of delegate when the job is just a process to run or watch: a dev server, a long build or test run, tailing a log, or polling until something is ready (e.g. `until curl -sf localhost:3000 >/dev/null; do sleep 2; done; echo ready`); for such jobs use delegate only when watching them needs an agent's judgment.",
 			"Each stdout line of a monitor command wakes you: print only lines worth reacting to — filter with grep --line-buffered and redirect noisy output to a file; you can read the monitor's log file any time.",
 			"For recurring checks use monitor with a cron schedule, and make its command print only when something needs attention (quiet runs don't wake you); monitor schedules only run while this pi session is open.",
 		],
